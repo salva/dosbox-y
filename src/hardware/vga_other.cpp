@@ -1482,8 +1482,12 @@ void POD_Save_VGA_Other( std::ostream& stream )
 
 void POD_Load_VGA_Other( std::istream& stream )
 {
+    auto staged_other=vga.other;
+    auto staged_hue=hue_offset;
+    auto staged_cga=cga16_val;
+    auto staged_herc=herc_pal;
 	// - pure struct data
-	READ_POD( &vga.other, vga.other );
+	READ_POD( &staged_other, staged_other );
 
 	//****************************************
 	//****************************************
@@ -1491,7 +1495,12 @@ void POD_Load_VGA_Other( std::istream& stream )
 	// static globals
 
 	// - system + user data
-	READ_POD( &hue_offset, hue_offset );
-	READ_POD( &cga16_val, cga16_val );
-	READ_POD( &herc_pal, herc_pal );
+	READ_POD( &staged_hue, staged_hue );
+	READ_POD( &staged_cga, staged_cga );
+	READ_POD( &staged_herc, staged_herc );
+    if (!stream) return;
+    vga.other=staged_other;
+    hue_offset=staged_hue;
+    cga16_val=staged_cga;
+    herc_pal=staged_herc;
 }

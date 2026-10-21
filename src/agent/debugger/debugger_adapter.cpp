@@ -1,3 +1,4 @@
+#include "config.h"
 #if defined(C_DEBUG) && defined(C_DOSBOX_AGENT)
 #include "dosbox.h"
 #include "agent/debugger_adapter.h"
@@ -6,6 +7,8 @@
 #if C_DEBUG
 #include "cpu.h"
 #include "debug.h"
+#include "../../debug/debug_common.h"
+#include "native_control_owner.h"
 #include "dos_inc.h"
 #include "mem.h"
 #include "paging.h"
@@ -24,13 +27,19 @@ namespace dosbox_agent {
 
 namespace {
 
-bool RequireEmulationThread(std::string* error)
+bool RequireEmulationThread(std::string* error, bool effect = true)
 {
-    if (AGENT_EmulationQueue().IsBoundToCurrentThread())
-        return true;
-    if (error != NULL)
-        *error = "Debugger access was not dispatched on the emulation thread";
-    return false;
+    if (!AGENT_EmulationQueue().IsBoundToCurrentThread()) {
+        if (error != NULL)
+            *error = "Debugger access was not dispatched on the emulation thread";
+        return false;
+    }
+    if (effect && (!NativeControl::rawEffectAllowed() || DEBUG_ContinuationUnavailable())) {
+        if (error != NULL)
+            *error = "Native control unavailable or owned";
+        return false;
+    }
+    return true;
 }
 
 void SetAccessError(MemoryAccessError* access_error,
@@ -240,10 +249,10 @@ bool DebuggerAdapter::Continue(std::string* error) const
         return false;
 
 #if C_DEBUG
-    DEBUG_AgentClearLastBreakpoint();
-    char command[] = "RUN";
-    if (ParseCommand(command))
+    if (DEBUG_ResumeNativeExecution(NativeDebug::Frontend::Agent,false,false,DEBUG_AttachNativeExecution(NativeDebug::Frontend::Agent,0))) {
+        DEBUG_AgentClearLastBreakpoint();
         return true;
+    }
 
     if (error != NULL)
         *error = "Debugger rejected RUN";
@@ -353,22 +362,23 @@ bool DebuggerAdapter::GetRegisters(RegisterSnapshot* registers, std::string* err
         return false;
 
 #if C_DEBUG
-    registers->eax = reg_eax;
-    registers->ebx = reg_ebx;
-    registers->ecx = reg_ecx;
-    registers->edx = reg_edx;
-    registers->esi = reg_esi;
-    registers->edi = reg_edi;
-    registers->ebp = reg_ebp;
-    registers->esp = reg_esp;
-    registers->cs = SegValue(cs);
-    registers->ds = SegValue(ds);
-    registers->es = SegValue(es);
-    registers->fs = SegValue(fs);
-    registers->gs = SegValue(gs);
-    registers->ss = SegValue(ss);
-    registers->instruction_pointer = reg_eip;
-    registers->flags = static_cast<std::uint32_t>(reg_flags);
+    const auto snapshot = Debugger_GetRegisters();
+    registers->eax = snapshot.eax;
+    registers->ebx = snapshot.ebx;
+    registers->ecx = snapshot.ecx;
+    registers->edx = snapshot.edx;
+    registers->esi = snapshot.esi;
+    registers->edi = snapshot.edi;
+    registers->ebp = snapshot.ebp;
+    registers->esp = snapshot.esp;
+    registers->cs = snapshot.cs;
+    registers->ds = snapshot.ds;
+    registers->es = snapshot.es;
+    registers->fs = snapshot.fs;
+    registers->gs = snapshot.gs;
+    registers->ss = snapshot.ss;
+    registers->instruction_pointer = snapshot.eip;
+    registers->flags = snapshot.flags;
     registers->cpu_mode = !cpu.pmode ? "real" : ((reg_flags & FLAG_VM) ? "v86" : "protected");
     return true;
 #else
@@ -434,6 +444,10 @@ bool DebuggerAdapter::WriteMemory(const MemoryAddress& address,
         return false;
 
 #if C_DEBUG
+    if (!DEBUG_AdmitNativeEffect(DEBUG_AttachNativeExecution(NativeDebug::Frontend::Agent,0))) {
+        if (error != NULL) *error = "Selected debugger session refuses memory mutation";
+        return false;
+    }
     if (access_error != NULL)
         *access_error = MemoryAccessError();
     std::vector<std::uint32_t> resolved_addresses;
@@ -479,7 +493,7 @@ bool DebuggerAdapter::CreateBreakpoint(const BreakpointKind kind,
         return false;
     current_value = probe[0];
 
-    std::uintptr_t handle = 0;
+    std::uint64_t handle = 0;
     if (kind == BreakpointKind::Execution) {
         if (address.space != MemorySpace::Segmented) {
             if (error != NULL)
@@ -535,7 +549,7 @@ bool DebuggerAdapter::CreateBreakpoint(const BreakpointKind kind,
 
 bool DebuggerAdapter::DeleteBreakpoint(const NativeBreakpoint& breakpoint, std::string* error) const
 {
-    if (!RequireAvailable(error) || !RequireEmulationThread(error))
+    if (!RequireAvailable(error) || !RequireEmulationThread(error, false))
         return false;
 
 #if C_DEBUG
@@ -550,7 +564,7 @@ bool DebuggerAdapter::DeleteBreakpoint(const NativeBreakpoint& breakpoint, std::
 #endif
 }
 
-std::uintptr_t DebuggerAdapter::ConsumeLastBreakpointHandle() const
+std::uint64_t DebuggerAdapter::ConsumeLastBreakpointHandle() const
 {
 #if C_DEBUG
     return DEBUG_AgentConsumeLastBreakpoint();
@@ -573,14 +587,13 @@ bool DebuggerAdapter::ExecuteDiagnosticCommand(const std::string& command,
         return false;
     }
 
-    std::vector<char> mutable_command(command.begin(), command.end());
-    mutable_command.push_back('\0');
     if (!DEBUG_AgentBeginOutputCapture()) {
         if (error != NULL)
             *error = "Debugger output capture is already active";
         return false;
     }
-    const bool accepted = ParseCommand(&mutable_command[0]);
+    const bool accepted = DEBUG_ExecuteSessionCommand(command.c_str(),
+        DEBUG_AttachNativeExecution(NativeDebug::Frontend::Agent,0));
     *raw_output = DEBUG_AgentEndOutputCapture();
     if (!accepted && error != NULL)
         *error = "Debugger rejected diagnostic command";
@@ -670,7 +683,7 @@ bool DebuggerAdapter::ReadTrace(std::vector<TraceSample>* samples,
 
 bool DebuggerAdapter::StopTrace(std::size_t* event_count, std::string* error) const
 {
-    if (!RequireAvailable(error) || !RequireEmulationThread(error) || event_count == NULL)
+    if (!RequireAvailable(error) || !RequireEmulationThread(error, false) || event_count == NULL)
         return false;
 
 #if C_HEAVY_DEBUG

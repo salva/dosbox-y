@@ -158,8 +158,12 @@ uint16_t DOS_GetMemAllocStrategy() {
 	return memAllocStrategy;
 }
 
+bool DOS_ValidateMemAllocStrategy(uint16_t strat) {
+    return (strat&0x3f)<3;
+}
+
 bool DOS_SetMemAllocStrategy(uint16_t strat) {
-	if ((strat&0x3f)<3) {
+	if (DOS_ValidateMemAllocStrategy(strat)) {
 		memAllocStrategy = strat;
 		return true;
 	}
@@ -847,4 +851,111 @@ void POD_Load_DOS_Memory( std::istream& stream )
 {
 	// - pure data
 	READ_POD( &memAllocStrategy, memAllocStrategy );
+}
+
+// Native allocator geometry is not guest RAM. Require identical destination
+// layout before interpreting saved MCB chains; never import configuration here.
+bool DOS_CheckpointMemoryGeometry(std::string &bytes,bool capture) {
+    if(UMB_START_SEG>65535u || !CONV_MAX_SEG)return false;
+    std::string value("DMG1",4);
+    auto put=[&](uint32_t v){value.push_back(char(v));value.push_back(char(v>>8));};
+    put(CONV_MAX_SEG);put(static_cast<uint32_t>(UMB_START_SEG));
+#if !defined(OSFREE)
+    if(first_umb_size && uint32_t(first_umb_seg)+first_umb_size>0x10000u)return false;
+    put(first_umb_seg);put(first_umb_size);
+#else
+    put(0);put(0);
+#endif
+    if(capture){bytes.swap(value);return true;}
+    return bytes==value;
+}
+
+// Read-only validation of the MCB chain consumed by the allocator. A saved RAM
+// consumer may use this same bounded walker with its immutable byte reader;
+// validating current RAM during capture does not validate a future load image.
+template<class ReadByte>
+static bool DOS_CheckpointMcbChain(uint16_t first,ReadByte read,uint16_t target=0,bool *reached=nullptr,uint32_t *end=nullptr) {
+    if(!first)return false;
+    if(reached)*reached=false;
+    if(end)*end=0;
+    uint32_t segment=first;
+    for(;;) {
+        if(reached && segment==target)*reached=true;
+        const uint32_t at=segment*16u;
+        uint8_t type=0,lo=0,hi=0;
+        if(!read(at,type) || !read(at+3u,lo) || !read(at+4u,hi) ||
+           (type!='M' && type!='Z'))return false;
+        const uint32_t next=segment+1u+uint32_t(lo)+(uint32_t(hi)<<8);
+        // All arithmetic is wide; never wrap into a preceding guest header.
+        // Zero-sized MCBs still advance one paragraph and are legitimate.
+        if(next>0x10000u)return false;
+        if(type=='Z'){if(end)*end=next;return true;}
+        if(next==0x10000u)return false;
+        segment=next;
+    }
+}
+
+// The shared semantic preflight is independent of current guest memory. Load
+// coordinators must supply decoded saved roots/linkage and saved bytes, never
+// substitute the destination's currently valid chain for an untrusted image.
+template<class ReadByte>
+static bool DOS_CheckpointMcbState(uint16_t first,uint16_t umb,unsigned linked,ReadByte read) {
+#if !defined(OSFREE)
+    if(linked>1 || (umb!=0xffff && umb!=UMB_START_SEG) ||
+       (umb==0xffff && linked))return false;
+    bool reached=false;uint32_t low_end=0;
+    if(!DOS_CheckpointMcbChain(first,read,umb,&reached,&low_end))return false;
+    if(umb!=0xffff) {
+        // An unlinked upper chain remains independently consumed by allocation
+        // and process free. It must not be hidden behind a valid low-chain Z.
+        uint32_t upper_end=0;
+        if(reached!=(linked!=0) || !DOS_CheckpointMcbChain(umb,read,0,nullptr,&upper_end))return false;
+        // Both chains can be structurally valid while the low terminal block
+        // covers the detached upper header or payload. They are independent
+        // allocation domains only when their complete half-open extents do not
+        // overlap. Equality at the boundary is the normal unlinked layout.
+        if(!linked && uint32_t(first)<upper_end && uint32_t(umb)<low_end)return false;
+    }
+    return true;
+#else
+    return DOS_CheckpointMcbChain(first,read);
+#endif
+}
+
+
+bool DOS_CheckpointMcbImage(const uint8_t *bytes,size_t size,uint16_t first,uint16_t umb,unsigned linked) {
+    if(!bytes || size>0x100000u)return false;
+    return DOS_CheckpointMcbState(first,umb,linked,[&](uint32_t at,uint8_t &value) {
+        if(at>=size)return false;
+        value=bytes[at];return true;
+    });
+}
+
+// Decode roots from the same immutable info-block bytes as the MCB image.
+// expected_first comes from the decoded DOS payload, not live destination RAM.
+bool DOS_CheckpointMcbImageInfo(const uint8_t *bytes,size_t size,uint16_t info_segment,uint16_t expected_first) {
+    if(!bytes || !info_segment || size>0x100000u)return false;
+    const size_t base=size_t(info_segment)*16u;
+    const size_t first_at=base+offsetof(DOS_InfoBlock::sDIB,firstMCB);
+    const size_t umb_at=base+offsetof(DOS_InfoBlock::sDIB,startOfUMBChain);
+    const size_t link_at=base+offsetof(DOS_InfoBlock::sDIB,chainingUMB);
+    if(first_at>=size || size-first_at<2 || umb_at>=size || size-umb_at<2 || link_at>=size)return false;
+    const uint16_t first=uint16_t(bytes[first_at])|(uint16_t(bytes[first_at+1])<<8);
+    const uint16_t umb=uint16_t(bytes[umb_at])|(uint16_t(bytes[umb_at+1])<<8);
+    if(first!=expected_first)return false;
+    return DOS_CheckpointMcbImage(bytes,size,first,umb,bytes[link_at]);
+}
+
+bool DOS_CheckpointCurrentMcbChain() {
+    if(dos_kernel_disabled || dos_infoblock.GetFirstMCB()!=dos.firstMCB)return false;
+#if !defined(OSFREE)
+    const uint16_t umb=dos_infoblock.GetStartOfUMBChain();
+    const unsigned linked=dos_infoblock.GetUMBChainState();
+#else
+    const uint16_t umb=0xffff;const unsigned linked=0;
+#endif
+    return DOS_CheckpointMcbState(dos.firstMCB,umb,linked,[](uint32_t at,uint8_t &value) {
+        if(at>=0x100000u)return false;
+        value=mem_readb(at);return true;
+    });
 }

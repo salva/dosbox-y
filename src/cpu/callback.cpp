@@ -17,10 +17,12 @@
  */
 
 #include <assert.h>
+#include "machine_service.h"
 #include <string.h>
 #include <cstdint>
 
 #include "callback.h"
+#include <stdexcept>
 #include "logging.h"
 #include "bios.h"
 #include "cpu.h"
@@ -227,14 +229,29 @@ void CALLBACK_RunRealInt_retcsip(uint8_t intnum,Bitu &rcs,Bitu &rip) {
 	SegSet16(cs,oldcs);
 }
 
-void CALLBACK_RunRealInt(uint8_t intnum) {
+static void CALLBACK_RunRealIntOwned(uint8_t intnum,MachineService::Kind kind) {
 	uint32_t oldeip=reg_eip;
 	uint16_t oldcs=SegValue(cs);
+    const uint16_t oldss=SegValue(ss);const uint32_t oldesp=reg_esp;
+    const bool audit=kind==MachineService::Kind::ShellExecGuest;
+    extern unsigned int last_callback;const unsigned int saved_callback=last_callback;
+    if(audit)LOG_MSG("Shell EXEC callback before id=%u",saved_callback);
+    if(audit)LOG_MSG("Shell EXEC continuation before cs=%04x eip=%08x ss=%04x esp=%08x",oldcs,oldeip,oldss,oldesp);
 	reg_eip=CB_SOFFSET+(CB_MAX*CB_SIZE)+(intnum*6U);
 	SegSet16(cs,CB_SEG);
-	DOSBOX_RunMachine();
+	DOSBOX_RunMachine(kind);
 	reg_eip=oldeip;
 	SegSet16(cs,oldcs);
+    if(audit)LOG_MSG("Shell EXEC callback restored id=%u",last_callback);
+    if(audit)LOG_MSG("Shell EXEC continuation restored cs=%04x eip=%08x ss=%04x esp=%08x",SegValue(cs),reg_eip,SegValue(ss),reg_esp);
+}
+
+void CALLBACK_RunRealInt(uint8_t intnum) {
+    CALLBACK_RunRealIntOwned(intnum,MachineService::Kind::Unclassified);
+}
+void CALLBACK_RunShellExec() {
+    assert(reg_ax==0x4b00);
+    CALLBACK_RunRealIntOwned(0x21,MachineService::Kind::ShellExecGuest);
 }
 
 namespace {
@@ -827,6 +844,87 @@ void CALLBACK_RemoveSetup(Bitu callback) {
 	for (uint8_t i = 0;i < CB_SIZE;i++) {
 		phys_writeb(CALLBACK_PhysPointer(callback)+i ,(uint8_t) 0x00);
 	}
+}
+
+bool CALLBACK_RebindRestoredRaw(Bitu &current_slot,uint16_t saved_slot,
+                                CallBack_Handler handler,bool apply) {
+    if(!handler || !current_slot || current_slot>=CB_MAX ||
+       !saved_slot || saved_slot>=CB_MAX ||
+       CallBack_Handlers[current_slot]!=handler)return false;
+    if(current_slot!=saved_slot && (CallBack_Handlers[saved_slot]!=&illegal_handler ||
+                                   CallBack_Description[saved_slot]))return false;
+    if(!apply || current_slot==saved_slot)return true;
+    CallBack_Handlers[saved_slot]=handler;
+    CallBack_Description[saved_slot]=CallBack_Description[current_slot];
+    CallBack_Handlers[current_slot]=&illegal_handler;
+    CallBack_Description[current_slot]=nullptr;
+    current_slot=saved_slot;
+    return true;
+}
+
+bool CALLBACK_HandlerObject::VectorBindingRestored(uint16_t &slot,uint8_t vector,RealPt &previous,
+                                                    CallBack_Handler handler,bool capture,bool apply) {
+    if(!installed || m_type!=SETUP || !vectorhandler.installed ||
+       vectorhandler.interrupt!=vector || !handler || !m_callback ||
+       m_callback>=CB_MAX || CallBack_Handlers[m_callback]!=handler)return false;
+    if(capture) {
+        slot=uint16_t(m_callback);previous=vectorhandler.old_vector;return true;
+    }
+    // Admit every possible refusal before native transfer. Current IVT can be
+    // guest-hooked; comparing it with a canonical stub would be incorrect.
+    if(!CALLBACK_RebindRestoredRaw(m_callback,slot,handler,false))return false;
+    if(!apply)return true;
+    if(!CALLBACK_RebindRestoredRaw(m_callback,slot,handler,true))
+        throw std::logic_error("callback vector binding lost after preflight");
+    vectorhandler.old_vector=previous;
+    return true;
+}
+
+bool CALLBACK_HandlerObject::RebindRestored(uint16_t slot,CallBack_Handler handler,bool apply) {
+    const RestoredBinding binding={this,slot,handler};
+    return RebindRestoredSet(&binding,1,apply);
+}
+
+bool CALLBACK_HandlerObject::RebindRestoredSet(const RestoredBinding *bindings,size_t count,bool apply) {
+    if(count>CB_MAX || (count && !bindings))return false;
+    bool sources[CB_MAX]={},targets[CB_MAX]={};
+    char *descriptions[CB_MAX]={};Bitu *coordinates[CB_MAX]={};
+    for(size_t i=0;i<count;++i) {
+        const auto &b=bindings[i];
+        if(bool(b.owner)==bool(b.raw_slot) || !b.handler)return false;
+        if(b.owner) {
+            if(!b.owner->installed || b.owner->m_type!=SETUP ||
+               b.owner->vectorhandler.installed!=b.vector_owned ||
+               (b.vector_owned && b.owner->vectorhandler.interrupt!=b.vector))return false;
+            coordinates[i]=&b.owner->m_callback;
+        } else {
+            if(b.vector_owned)return false;
+            coordinates[i]=b.raw_slot;
+        }
+        const auto source=*coordinates[i];
+        if(!source || source>=CB_MAX || CallBack_Handlers[source]!=b.handler ||
+           !b.slot || b.slot>=CB_MAX || sources[source] || targets[b.slot])return false;
+        sources[source]=true;targets[b.slot]=true;
+        descriptions[i]=CallBack_Description[source];
+    }
+    for(size_t i=0;i<count;++i) {
+        const auto slot=bindings[i].slot;
+        if(!sources[slot] && (CallBack_Handlers[slot]!=&illegal_handler || CallBack_Description[slot]))return false;
+    }
+    if(!apply)return true;
+    // Admit the complete mixed native inventory before any effect. Clear all
+    // sources first, so raw/vector/object cycles do not depend on owner order.
+    // No allocation, guest IVT/stub writes, Setup, or guest execution here.
+    for(size_t i=0;i<count;++i) {
+        const auto slot=*coordinates[i];
+        CallBack_Handlers[slot]=&illegal_handler;CallBack_Description[slot]=nullptr;
+    }
+    for(size_t i=0;i<count;++i) {
+        const auto &b=bindings[i];CallBack_Handlers[b.slot]=b.handler;
+        CallBack_Description[b.slot]=descriptions[i];*coordinates[i]=b.slot;
+        if(b.vector_owned)b.owner->vectorhandler.old_vector=b.previous_vector;
+    }
+    return true;
 }
 
 void CALLBACK_HandlerObject::Uninstall(){

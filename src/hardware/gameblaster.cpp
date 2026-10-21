@@ -19,6 +19,8 @@
 #include "dosbox.h"
 #include "inout.h"
 #include "mixer.h"
+#include "mixer_logical.h"
+#include "cms_state.h"
 #include "mem.h"
 #include "hardware.h"
 #include "setup.h"
@@ -126,6 +128,7 @@ private:
 	MixerObject MixerChan;
 
 public:
+    bool standalone=false;
 	CMS(Section* configuration):Module_base(configuration) {
 		Section_prop * section = static_cast<Section_prop *>(configuration);
 		Bitu sampleRate = (Bitu)section->Get_int( "oplrate" );
@@ -136,6 +139,7 @@ public:
 		// sometimes used for detection.
 		const char * sbtype=section->Get_string("sbtype");
 		if (!strcasecmp(sbtype,"gb")) {
+            standalone=true;
 			DetWriteHandler.Install( cmsBase + 4, write_cms_detect, IO_MB, 12 );
 			DetReadHandler.Install(cmsBase,read_cms_detect,IO_MB,16);
 		}
@@ -166,6 +170,10 @@ public:
 
 
 static CMS* test = NULL;
+
+// Observational installed-device inventory; no payload qualification.
+bool CMS_CheckpointAbsent() { return test==nullptr; }
+
    
 void CMS_Init(Section* sec) {
     if (test == NULL)
@@ -180,6 +188,62 @@ void CMS_ShutDown(Section* sec) {
 }
 
 // save state support
+// Compose both logical chips and destination-owned channel before mutation.
+bool CMS_LogicalBytes(std::string &bytes,bool install,bool encode) {
+    if(!test || !cms_chan || !device[0] || !device[1])return false;
+    std::string chips[2],channel;
+    uint32_t ticks=lastWriteTicks;uint8_t detect=cms_detect_register;
+    if(encode){
+        if(!device[0]->LogicalBytes(chips[0],false,true) ||
+           !device[1]->LogicalBytes(chips[1],false,true) ||
+           !MIXER_ChannelLogicalBytes(*cms_chan,channel,false,true))return false;
+        bytes="CM01";
+        auto word=[&](uint32_t v){for(unsigned j=0;j<4;++j)bytes.push_back(char(v>>(8*j)));};
+        word(cmsBase);word(ticks);bytes.push_back(char(detect));
+        for(auto &chip:chips){word(uint32_t(chip.size()));bytes+=chip;}
+        bytes+=channel;return true;
+    }
+    if(bytes.size()<13 || bytes.compare(0,4,"CM01"))return false;
+    size_t at=4;
+    auto word=[&](uint32_t &v){if(bytes.size()-at<4)return false;
+        v=0;for(unsigned j=0;j<4;++j)v|=uint32_t(static_cast<unsigned char>(bytes[at+j]))<<(8*j);
+        at+=4;return true;};
+    uint32_t base=0;if(!word(base)||base!=cmsBase||!word(ticks))return false;
+    detect=static_cast<unsigned char>(bytes[at++]);
+    for(auto &chip:chips){uint32_t length=0;if(!word(length)||length>bytes.size()-at)return false;
+        chip=bytes.substr(at,length);at+=length;}
+    channel=bytes.substr(at);MixerChannel staged=*cms_chan;
+    if(!device[0]->LogicalBytes(chips[0],false,false) ||
+       !device[1]->LogicalBytes(chips[1],false,false) ||
+       !MIXER_ChannelLogicalBytes(staged,channel,true,false))return false;
+    if(install){
+        if(!device[0]->LogicalBytes(chips[0],true,false) ||
+           !device[1]->LogicalBytes(chips[1],true,false))return false;
+        *cms_chan=staged;lastWriteTicks=ticks;cms_detect_register=detect;
+    }
+    return true;
+}
+
+// Active-only public record: an absent lifecycle is not an empty profile.
+bool CMS_FileRecord(std::string &bytes,bool install,bool encode) {
+    if(machine!=MCH_VGA || !test || cmsBase>0xfff0)return false;
+    for(unsigned j=0;j<4;++j)
+        if(io_writehandlers[0][cmsBase+j]!=write_cms)return false;
+    if(test->standalone){
+        for(unsigned j=4;j<16;++j)
+            if(io_writehandlers[0][cmsBase+j]!=write_cms_detect)return false;
+        for(unsigned j=0;j<16;++j)
+            if(io_readhandlers[0][cmsBase+j]!=read_cms_detect)return false;
+    }
+    if(encode){
+        std::string payload;if(!CMS_LogicalBytes(payload,false,true))return false;
+        bytes="CF01";bytes.push_back(test->standalone?1:0);bytes+=payload;return true;
+    }
+    if(bytes.size()<5 || bytes.compare(0,4,"CF01") ||
+       static_cast<unsigned char>(bytes[4])!=(test->standalone?1:0))return false;
+    auto payload=bytes.substr(5);return CMS_LogicalBytes(payload,install,false);
+}
+
 void POD_Save_Gameblaster( std::ostream& stream )
 {
 	const char pod_name[32] = "CMS";

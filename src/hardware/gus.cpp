@@ -2209,6 +2209,7 @@ class GUS:public Module_base{
 		MixerObject MixerChanMax;
 		bool gus_enable;
 	public:
+		bool CheckpointEnabled() const { return gus_enable; }
 		GUS(Section* configuration):Module_base(configuration){
 			int x;
 
@@ -2598,6 +2599,10 @@ class GUS:public Module_base{
 };
 
 static GUS* test = NULL;
+
+// Observational installed-device inventory; no payload qualification.
+bool GUS_CheckpointAbsent() { return !test || !test->CheckpointEnabled(); }
+
 
 void GUS_DOS_Shutdown() {
 	if (test != NULL) test->DOS_Shutdown();

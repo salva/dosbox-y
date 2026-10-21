@@ -146,11 +146,15 @@ class DmaChannel {
 		Bitu Read(Bitu want, uint8_t * buffer);
 		Bitu Write(Bitu want, uint8_t * buffer);
 
+		bool LogicalBytes(std::string &bytes,bool install,bool encode);
 		void SaveState( std::ostream& stream );
 		void LoadState( std::istream& stream );
 };
 
+bool DMA_LogicalBytes(std::string &bytes, bool install, bool encode);
+
 class DmaController {
+        friend bool DMA_LogicalBytes(std::string &, bool, bool, std::function<bool()> *);
 	private:
 		uint8_t ctrlnum;
 		bool flipflop;
@@ -177,6 +181,7 @@ class DmaController {
 		void WriteControllerReg(Bitu reg,Bitu val,Bitu len);
 		Bitu ReadControllerReg(Bitu reg,Bitu len);
 
+		bool LogicalBytes(std::string &bytes, bool install, bool encode);
 		void SaveState( std::ostream& stream );
 		void LoadState( std::istream& stream );
 };

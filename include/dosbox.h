@@ -27,6 +27,7 @@
 #include <algorithm>
 #include <functional>
 #include <map>
+#include <memory>
 #include <sstream>
 #include <vector>
 
@@ -208,7 +209,16 @@ void                    MSG_Add(const char*,const char*);      // Add messages t
 const char*             MSG_Get(char const *);                 // Get messages from the internal languagefile
 std::string             formatString(const char* format, ...); // Generates a formatted string using a format specifier and variable arguments.
 
-void					DOSBOX_RunMachine();
+namespace MachineService { enum class Kind; }
+#if C_DEBUG_LUA
+void Debugger_LeanStartup();
+#endif
+void DOSBOX_RunMachine(); // unclassified by default
+// Consume a decoder callback at the normal machine boundary, preserving
+// callback identity and nonrecursive page-fault policy for every caller.
+Bitu DOSBOX_DispatchCallback(Bits callback);
+Bits DOSBOX_DispatchDecoder();
+void DOSBOX_RunMachine(MachineService::Kind kind);
 void					DOSBOX_SetLoop(LoopHandler * handler);
 void					DOSBOX_SetNormalLoop();
 
@@ -363,21 +373,304 @@ public:
 
     void save   (size_t slot);       //throw (Error)
     void load   (size_t slot) const; //throw (Error)
+    // Process-local, bounded snapshots of the existing registered components.
+    // Trusted internal bytes only: no archive/path/flagged-file restore.
+    typedef std::map<std::string, std::string> Checkpoint;
+    // DYLS component array only (count + sorted name/schema/length/CRC32).
+    // Input must be completed strict capture bytes with exact owner schemas.
+    // Does not qualify components or construct profile/drive/program metadata.
+    static bool fileComponentRecords(const Checkpoint &parts,
+                                    const std::map<std::string,uint32_t> &schemas,
+                                    std::string &out);
+    // Resolve strict schema identities at the registered payload owners, never
+    // infer them from registry names or legacy serializer success.
+    bool registeredFileComponentRecords(const Checkpoint &parts, std::string &out) const;
+    struct FileManifestFile { std::string path, sha256; uint64_t size=0; };
+    struct FileManifestDrive {
+        uint8_t letter=0;
+        std::string host_path;
+        std::vector<FileManifestFile> files;
+    };
+    // Inventory actual plain host files under a canonical absolute directory.
+    // stop must report cancellation/deadline; checked throughout traversal/read.
+    // Mount read-only admission and later revalidation remain the live owner's job.
+    static bool captureFileManifestDrive(uint8_t letter, const std::string &path,
+                                        const std::function<bool()> &stop,
+                                        FileManifestDrive &out);
+    static bool validateFileManifestDrive(const FileManifestDrive &expected,
+                                         const std::function<bool()> &stop);
+    // DYLS v2 / machine-description schema 1. Representation is not native
+    // profile admission: callers must resolve and qualify the actual machine.
+    struct FileMachineValue {
+        std::string name;
+        enum class Type : uint8_t { boolean=1, unsigned_integer=2, text=3 };
+        Type type=Type::text;
+        uint64_t number=0;
+        std::string text;
+    };
+    struct FileMachineOwner {
+        std::string instance, model;
+        uint32_t model_schema=0;
+        bool hardware=false;
+        std::vector<FileMachineValue> configuration;
+    };
+    struct FileMachineResource {
+        std::string owner, kind; // port, memory, irq, dma; half-open ranges
+        uint64_t start=0, length=0;
+    };
+    struct FileMachineBinding {
+        std::string owner, record, path, installer;
+        uint32_t schema=0; // top-level schema; nested path uses model schema
+    };
+    struct FileMachineDescription {
+        uint32_t schema=0;
+        std::string profile;
+        std::vector<FileMachineOwner> owners;
+        // Directed topology edges: source instance, connection name, target.
+        struct Link { std::string source, connection, target; };
+        std::vector<Link> links;
+        std::vector<FileMachineResource> resources;
+        std::vector<FileMachineBinding> bindings;
+    };
+    struct FileManifestIdentity {
+        FileMachineDescription machine;
+        std::string build_sha256; // raw32, not hexadecimal
+        uint8_t pointer_width=0, endian=0;
+        std::vector<FileManifestDrive> drives;
+        std::string program, program_sha256; // drive-qualified path/raw32
+    };
+    // Resolve a successful-open receipt against completed drive inventory.
+    // Output changes only on a unique exact match; never guess basename/alias.
+    static bool resolveFileManifestProgram(const std::string &program,
+        const std::vector<FileManifestDrive> &drives, std::string &sha256);
+    // Bootstrap external namespace subset: plain ASCII 8.3, no generated aliases.
+    // Inventory provenance/actual read-only mounts remain the caller's gate.
+    static bool bootstrapFileDependencies(const FileManifestIdentity &identity);
+    // Explicit DYLS v2 encoding, not runtime/profile validation. Missing machine
+    // description rejects; never infer a machine from a profile/build label.
+    // Caller qualifies actual configuration and immutable drive inventories.
+    bool fileManifest(const FileManifestIdentity &identity, const Checkpoint &parts,
+                      std::string &out) const;
+    // Source-side admission: supplied description must match freshly composed
+    // native owners before payload validation/publication. Dependencies must
+    // already be pinned by the caller; this does not grant profile readiness.
+    bool resolvedFileManifest(const FileManifestIdentity &identity,
+                              const Checkpoint &parts, std::string &out) const;
+    // Canonical bounded semantic preflight against a caller-pinned destination
+    // dependency/release identity and freshly composed actual native owners.
+    // Does not scan/admit mounts, qualify a profile, install, or grant readiness.
+    // Unknown/missing/extra records refuse before payload validation callbacks.
+    bool preflightFileManifest(const std::string &manifest,
+                              const FileManifestIdentity &resolved,
+                              const Checkpoint &parts) const;
+    // Strict selected-profile transaction. All semantic preflight precedes the
+    // mutation boundary; check is exact-frame/lease/deadline authority, sampled
+    // before and between effects. false is permitted ONLY before mutation.
+    // Once mutation begins any refusal/exception throws FileInstallFatal; caller
+    // MUST dispose the guest before returning to suspended EXEC/callback stacks.
+    struct FileInstallFatal {};
+    bool installFileManifest(const std::string &manifest,
+                             const FileManifestIdentity &resolved,
+                             const Checkpoint &parts,
+                             const std::function<bool()> &check);
+    // Compose the actual enabled registry; output remains unchanged if any
+    // native owner cannot describe its hardware/logical children and bindings.
+    // Explicit selected-profile composition. Bootstrap is a distinct fresh
+    // machine, never an alias for lean1; selection does not grant readiness.
+    static bool fileMachineProfileKnown(const std::string &profile);
+    // Closed bootstrap model catalogue only; actual supplements/structural
+    // composition and payload/dependency qualification remain separate gates.
+    static bool bootstrapFileMachineCatalogue(const FileMachineDescription &machine);
+    bool describeFileMachine(FileMachineDescription &out,
+        const std::string &profile="exec-real-ro.lean1",
+        std::string *rejected_component=nullptr) const;
+
+    bool checkpointSave(Checkpoint &parts, size_t limit);
+    bool checkpointLoad(const Checkpoint &parts);
+    // Emulator-thread staging primitive for the strict file job owner. Admission,
+    // exclusive lease, deadlines and publication remain the caller's duties.
+    class Capture {
+    public:
+        enum class Result { pending, complete, failed };
+        Capture(const Capture &) = delete;
+        Capture &operator=(const Capture &) = delete;
+        Capture(Capture &&other);
+        Capture &operator=(Capture &&) = delete;
+        bool qualificationCurrent() const; // completed strict bytes retain original owner schemas
+        Result step(); // at most one existing registered component per call
+        const Checkpoint &parts() const { return bytes; }
+    private:
+        friend class SaveState;
+        Capture(SaveState &owner, size_t limit, bool file_payload);
+        SaveState &owner;
+        size_t limit, total = 0, index = 0;
+        bool file_payload;
+        std::vector<std::string> names;
+        std::map<std::string,uint32_t> schemas; // bound at first strict step, not admission
+        Checkpoint bytes;
+        Result state = Result::pending;
+    };
+    Capture beginCapture(size_t limit, bool file_payload = false) { return Capture(*this, limit, file_payload); }
+    // Write a private staging ZIP to an already exclusively created regular FD.
+    // No paths, publication, manifest admission or guest mutation here. Caller
+    // retains FD ownership and must dispose failed output; unsupported off POSIX.
+    // Borrows immutable captured bytes and FD until destruction. Construction
+    // validates only; each step writes at most one entry (or closes the ZIP).
+    class ArchiveWrite {
+    public:
+        using Result = Capture::Result;
+        ArchiveWrite(int fd, const Checkpoint &parts,
+                     const std::string &manifest, size_t file_limit,
+                     const std::string &manifest_entry = "manifest.json");
+        ~ArchiveWrite();
+        ArchiveWrite(const ArchiveWrite &) = delete;
+        ArchiveWrite &operator=(const ArchiveWrite &) = delete;
+        Result step();
+    private:
+        struct Impl;
+        std::unique_ptr<Impl> impl;
+    };
+    static bool writeCaptureArchive(int fd, const Checkpoint &parts,
+                                    const std::string &manifest, size_t file_limit);
+    // Native preflight cursor: at most one ZIP entry per step, caller-held FD.
+    class ArchiveRead {
+    public:
+        using Result = Capture::Result;
+        ArchiveRead(int fd, const std::vector<std::string> &names,
+                    size_t file_limit, size_t raw_limit,
+                    const std::string &manifest_entry = "manifest.json");
+        ~ArchiveRead();
+        ArchiveRead(const ArchiveRead &) = delete;
+        ArchiveRead &operator=(const ArchiveRead &) = delete;
+        Result step();
+        const Checkpoint &parts() const;
+        const std::string &manifest() const;
+        // Exact owned archive image used for decoding; complete results only.
+        bool identity(std::string &sha256,uint64_t &size) const;
+    private:
+        struct Impl;
+        std::unique_ptr<Impl> impl;
+    };
+    // Internal ZIP decoding only, never component mutation. Exact names supplied
+    // by native manifest admission; outputs unchanged on any failure.
+    static bool readCaptureArchive(int fd, const std::vector<std::string> &names,
+                    Checkpoint &parts, std::string &manifest, size_t file_limit,
+                    size_t raw_limit);
+    enum class ArchivePublication { denied, published, published_cleanup_failed,
+                                    published_durability_unknown,
+                                    published_cleanup_failed_durability_unknown };
+    // Caller holds exclusive staging/root ownership. Both are basenames under
+    // an admitted directory FD; publish never replaces an existing destination.
+    static ArchivePublication publishCaptureArchive(int root_fd, int staging_fd,
+                            const std::string &staging, const std::string &name,
+                            size_t file_limit);
+
+
+
+    // Admitted native save pipeline. Caller holds stopped-machine lease and
+    // owns root/staging FDs/names through terminal settlement. No authority is
+    // acquired here. One stage/component per emulator service turn.
+    class ArchiveSave {
+    public:
+        enum class Stage { serialize, metadata, write, verify, publish, done };
+        enum class Result { pending, saved, failed, canceled };
+        ArchiveSave(SaveState &owner, int root_fd, int staging_fd,
+                    const std::string &staging, const std::string &name,
+                    const std::string &manifest, size_t file_limit, size_t raw_limit);
+        // Metadata is constructed only from the completed stable capture. Called
+        // once on a separate native turn, never from admission or a serializer.
+        using ManifestBuilder = std::function<bool(const Checkpoint &, std::string &)>;
+        ArchiveSave(SaveState &owner, int root_fd, int staging_fd,
+                    const std::string &staging, const std::string &name,
+                    ManifestBuilder builder, size_t file_limit, size_t raw_limit,
+                    const std::string &manifest_entry = "manifest.dyls");
+        ~ArchiveSave();
+        ArchiveSave(const ArchiveSave &) = delete;
+        ArchiveSave &operator=(const ArchiveSave &) = delete;
+        Result step();
+        void cancel(); // observed only between native stages
+        Stage stage() const;
+        ArchivePublication publication() const;
+    private:
+        struct Impl;
+        std::unique_ptr<Impl> impl;
+    };
+
     bool isEmpty(size_t slot) const;
     void removeState(size_t slot) const;
     std::string getName(size_t slot, bool nl=false) const;
 
     //initialization: register relevant components on program startup
+    // A prepared, transaction-owned one-use installer. Native owners override
+    // preparation where resource retention is required. The base adapter only
+    // retains validated bytes; it does NOT certify native resource staging.
+    struct FileInstallStage {
+        virtual ~FileInstallStage() noexcept = default;
+        virtual bool commit() = 0;
+    };
     struct Component
     {
         virtual ~Component() noexcept = default;
         virtual void getBytes(std::ostream& stream) = 0;
         virtual void setBytes(std::istream& stream) = 0;
+        // Strict capture is opt-in, independently of schema/readiness claims.
+        // Never dispatch to a legacy serializer (which may contain native state
+        // or have effects) merely because an owner omitted its strict encoder.
+        virtual void getFileBytes(std::ostream& stream) { stream.setstate(std::ios::failbit); }
+        // Strict decoders must validate the complete record before any mutation.
+        // Default denies: legacy setBytes is not a file-schema validator.
+        // Zero means no declared strict schema. A nonzero ID alone does not
+        // qualify a payload: fileStateRejection must also permit this capture.
+        virtual uint32_t fileSchema() const { return 0; }
+        // Description capability is separate from strict payload qualification.
+        // Unknown owners deny, never invent a one-record/one-device descriptor.
+        virtual bool describeFileMachine(FileMachineDescription&) const { return false; }
+
+        virtual bool validateFileBytes(const std::string&) const { return false; }
+        virtual bool installFileBytes(const std::string&) { return false; }
+        virtual std::unique_ptr<FileInstallStage> prepareFileInstall(const std::string&);
+        // Immutable completed capture dependencies, before publication. This
+        // does not replace each owner's native qualification/record validation.
+        virtual bool validateCapturedFiles(const std::map<std::string,std::string>&) const { return true; }
+
+
+        // Strict file persistence must be certified by the component's actual
+        // logical payload owner, never inferred from a healthy legacy stream.
+        // Empty means supported now; otherwise return a stable readiness reason.
+        virtual const char *fileStateRejection() const { return "strict_payload_unqualified"; }
+        // Cheap held-capture policy check AFTER full qualification. May omit
+        // payload traversal only: caller retains an unchanged stopped machine,
+        // immutable validated bytes and exact schema/registry. Default preserves
+        // full readiness for owners without that explicit separation.
+        virtual const char *fileCaptureRetentionRejection() const { return fileStateRejection(); }
+
+
     };
+
+    std::vector<std::string> componentNames() const {
+        std::vector<std::string> result;
+        for (const auto &item : components) result.push_back(item.first);
+        return result;
+    }
+
+    std::vector<std::string> fileStateRejections() const {
+        std::vector<std::string> reasons;
+        if(duplicate_component_identity)reasons.push_back("duplicate_component_identity");
+        for(const auto &item : components) {
+            const char *reason=item.second.comp.fileStateRejection();
+            if(!reason)reason="strict_payload_unqualified";
+            if(!*reason && !item.second.comp.fileSchema())
+                reason="strict_component_schema_unavailable";
+            if(*reason)reasons.push_back(item.first+":"+reason);
+        }
+        return reasons;
+    }
 
     void registerComponent(const std::string& uniqueName, Component& comp); //comp must have global lifetime!
 
 private:
+    bool encodeFileManifest(const FileManifestIdentity&, const Checkpoint&,
+                            std::string&, bool validate_payloads) const;
     SaveState() {}
     SaveState(const SaveState&);
     SaveState& operator=(const SaveState&);
@@ -390,6 +683,7 @@ private:
 
     typedef std::map<std::string, CompData> CompEntry;
     CompEntry components;
+    bool duplicate_component_identity=false;
 };
 
 

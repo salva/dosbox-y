@@ -44,5 +44,11 @@ void TIMER_AddTick(void);
 /* Functions for the system control port 61h */
 bool TIMER_GetOutput2();
 void TIMER_SetGate2(bool in);
+// Native staged PT01 owner codec. Preflight (install=false, encode=false)
+// is effect-free; encode stages output and install commits only a complete record.
+// This does not qualify the installed event graph or confer file readiness.
+bool TIMER_LogicalBytes(std::string &bytes, bool install, bool encode);
+// Observational only: selected IBM gate, no clock advance or I/O.
+bool TIMER_CheckpointGate2Matches(bool gate);
 
 #endif

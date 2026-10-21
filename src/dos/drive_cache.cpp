@@ -24,6 +24,8 @@
 #include "cross.h"
 
 // STL stuff
+#include <memory>
+#include <limits>
 #include <vector>
 #include <iterator>
 #include <algorithm>
@@ -94,6 +96,10 @@ DOS_Drive_Cache::~DOS_Drive_Cache(void) {
 }
 
 void DOS_Drive_Cache::Clear(void) {
+    // Cache invalidation resets allocation while guest saved DTAs can survive.
+    // Preserve observed terminal slots and reject unknown reuse history rather
+    // than infer those saved identities became harmless.
+    if(CheckpointLiveSearches() || CheckpointTerminalSearches())checkpoint_history_known=false;
     DeleteFileInfo(dirBase); dirBase = nullptr;
     nextFreeFindFirst   = 0;
     for (uint32_t i=0; i<MAX_OPENDIRS; i++) dirSearch[i] = nullptr;
@@ -943,7 +949,15 @@ bool DOS_Drive_Cache::SetResult(CFileInfo* dir, char* &result, char* &lresult, B
 bool DOS_Drive_Cache::FindFirst(char* path, uint16_t& id) {
     uint16_t  dirID;
     // Cache directory in
-    if (!OpenDir(path,dirID)) return false;
+    // An exception during creation can leave allocator/copy side effects without
+    // a returned guest slot. Do not later certify that history as a clean cache.
+    // Preserve original exception/guest behavior; only readiness becomes unknown.
+    struct CreationGuard {
+        bool &known;bool completed=false;
+        ~CreationGuard() {if(!completed)known=false;}
+    } creation{checkpoint_history_known};
+    if (!OpenDir(path,dirID)) {creation.completed=true;return false;}
+
 
     //Find a free slot.
     //If the next one isn't free, move on to the next, if none is free => reset and assume the worst
@@ -960,6 +974,7 @@ bool DOS_Drive_Cache::FindFirst(char* path, uint16_t& id) {
     if (local_findcounter == MAX_OPENDIRS) { //Here is the reset from above.
         // no free slot found...
         LOG(LOG_DOSMISC,LOG_ERROR)("DIRCACHE: FindFirst/Next: All slots full. Resetting");
+        checkpoint_history_known=false; // forced replacement can alias saved DTAs
         // Clear the internal list then.
         dirFindFirstID = 0;
         this->nextFreeFindFirst = 1; //the next free one after this search
@@ -970,6 +985,8 @@ bool DOS_Drive_Cache::FindFirst(char* path, uint16_t& id) {
         }
 
     }
+    if(checkpoint_terminal[dirFindFirstID])checkpoint_history_known=false;
+    checkpoint_terminal[dirFindFirstID]=false;
     dirFindFirst[dirFindFirstID] = new CFileInfo();
     dirFindFirst[dirFindFirstID]-> nextEntry    = 0;
 
@@ -989,6 +1006,7 @@ bool DOS_Drive_Cache::FindFirst(char* path, uint16_t& id) {
 
 //  LOG(LOG_DOSMISC,LOG_ERROR)("DIRCACHE: FindFirst : %s (ID:%02X)",path,dirFindFirstID);
     id = dirFindFirstID;
+    creation.completed=true;
     return true;
 }
 
@@ -1001,6 +1019,7 @@ bool DOS_Drive_Cache::FindNext(uint16_t id, char* &result, char* &lresult) {
     if (!SetResult(dirFindFirst[id], result, lresult, dirFindFirst[id]->nextEntry)) {
         // free slot
         DeleteFileInfo(dirFindFirst[id]); dirFindFirst[id] = nullptr;
+        checkpoint_terminal[id]=true;
         return false;
     }
     return true;
@@ -1021,4 +1040,213 @@ void DOS_Drive_Cache::DeleteFileInfo(CFileInfo *dir) {
     if (dir)
         ClearFileInfo(dir);
     delete dir;
+}
+
+// Logical cache tree, including ordered child ownership and long-name aliases.
+// Pointer values, struct padding and host directory enumeration are never saved.
+bool DOS_Drive_Cache::CheckpointTreeBytes(const CFileInfo *root,std::string &out) {
+    std::vector<const CFileInfo*> nodes;
+    if(root)nodes.push_back(root);
+    for(size_t at=0;at<nodes.size();at++) {
+        const auto *node=nodes[at];
+        if(node->fileList.size()>UINT32_MAX || node->longNameList.size()>UINT32_MAX)return false;
+        for(const auto *child:node->fileList) {
+            if(!child || std::find(nodes.begin(),nodes.end(),child)!=nodes.end())return false;
+            nodes.push_back(child);
+            if(nodes.size()>UINT32_MAX)return false;
+        }
+        for(size_t i=0;i<node->longNameList.size();i++) {
+            const auto *alias=node->longNameList[i];
+            if(std::find(node->fileList.begin(),node->fileList.end(),alias)==node->fileList.end() ||
+               std::find(node->longNameList.begin(),node->longNameList.begin()+i,alias)!=node->longNameList.begin()+i)return false;
+        }
+    }
+    std::string bytes("CT01",4);
+    const auto word=[&](uint64_t value,unsigned count) {
+        for(unsigned i=0;i<count;i++)bytes.push_back(char((value>>(i*8))&255));
+    };
+    word(nodes.size(),4);
+    for(const auto *node:nodes) {
+        const auto *original=static_cast<const char*>(memchr(node->orgname,0,sizeof(node->orgname)));
+        const auto *shortend=static_cast<const char*>(memchr(node->shortname,0,sizeof(node->shortname)));
+        if(!original || !shortend || node->id>MAX_OPENDIRS)return false;
+        word(original-node->orgname,4);bytes.append(node->orgname,original-node->orgname);
+        word(shortend-node->shortname,4);bytes.append(node->shortname,shortend-node->shortname);
+        word(node->isOverlayDir,1);word(node->isDir,1);word(node->id,2);
+        word(node->nextEntry,8);word(node->shortNr,8);
+        word(node->fileList.size(),4);word(node->longNameList.size(),4);
+        for(const auto *child:node->fileList)
+            word(std::find(nodes.begin(),nodes.end(),child)-nodes.begin(),4);
+        for(const auto *alias:node->longNameList)
+            word(std::find(nodes.begin(),nodes.end(),alias)-nodes.begin(),4);
+    }
+    out.swap(bytes);return true;
+}
+
+bool DOS_Drive_Cache::CheckpointInstallTree(const std::string &bytes,CFileInfo *&root,bool apply) {
+    if(bytes.size()<8 || bytes.compare(0,4,"CT01"))return false;
+    size_t at=4;
+    const auto word=[&](unsigned count,uint64_t &value) {
+        if(count>bytes.size()-at)return false;
+        value=0;for(unsigned i=0;i<count;i++)value|=uint64_t(static_cast<unsigned char>(bytes[at++]))<<(8*i);
+        return true;
+    };
+    uint64_t count=0;if(!word(4,count) || count>(bytes.size()-8)/36)return false;
+    struct Record {
+        std::unique_ptr<CFileInfo> node;
+        std::vector<uint32_t> children,aliases;
+    };
+    std::vector<Record> records(static_cast<size_t>(count));
+    std::vector<bool> owned(static_cast<size_t>(count),false);
+    for(size_t index=0;index<count;index++) {
+        auto &record=records[index];record.node.reset(new CFileInfo);
+        auto &node=*record.node;
+        const auto text=[&](char *destination,size_t capacity) {
+            uint64_t length=0;if(!word(4,length) || length>=capacity || length>bytes.size()-at ||
+                bytes.find('\0',at)<at+length)return false;
+            memset(destination,0,capacity);memcpy(destination,bytes.data()+at,static_cast<size_t>(length));
+            at+=static_cast<size_t>(length);return true;
+        };
+        if(!text(node.orgname,sizeof(node.orgname)) || !text(node.shortname,sizeof(node.shortname)))return false;
+        uint64_t overlay=0,directory=0,id=0,next=0,shortnr=0,children=0,aliases=0;
+        if(!word(1,overlay) || !word(1,directory) || !word(2,id) || !word(8,next) || !word(8,shortnr) ||
+           !word(4,children) || !word(4,aliases) || overlay>1 || directory>1 || id>MAX_OPENDIRS ||
+           next>std::numeric_limits<Bitu>::max() || shortnr>std::numeric_limits<Bitu>::max() ||
+           children>(bytes.size()-at)/4 || aliases>(bytes.size()-at)/4-children)return false;
+        node.isOverlayDir=overlay!=0;node.isDir=directory!=0;node.id=static_cast<uint16_t>(id);
+        node.nextEntry=static_cast<Bitu>(next);node.shortNr=static_cast<Bitu>(shortnr);
+        for(size_t i=0;i<children;i++) {
+            uint64_t child=0;if(!word(4,child) || child<=index || child>=count || owned[child])return false;
+            owned[child]=true;record.children.push_back(static_cast<uint32_t>(child));
+        }
+        for(size_t i=0;i<aliases;i++) {
+            uint64_t alias=0;if(!word(4,alias) || alias>=count ||
+               std::find(record.children.begin(),record.children.end(),alias)==record.children.end() ||
+               std::find(record.aliases.begin(),record.aliases.end(),alias)!=record.aliases.end())return false;
+            record.aliases.push_back(static_cast<uint32_t>(alias));
+        }
+        // Reserve all pointer storage while nodes remain independently owned.
+        // No destructor can recursively delete a staged sibling on failure.
+        node.fileList.reserve(record.children.size());node.longNameList.reserve(record.aliases.size());
+    }
+    if(at!=bytes.size())return false;
+    for(size_t i=1;i<count;i++)if(!owned[i])return false;
+    if(!apply)return true;
+    for(auto &record:records) {
+        for(auto child:record.children)record.node->fileList.push_back(records[child].node.get());
+        for(auto alias:record.aliases)record.node->longNameList.push_back(records[alias].node.get());
+    }
+    CFileInfo *replacement=records.empty()?nullptr:records[0].node.get();
+    for(auto &record:records)record.node.release();
+    auto *old=root;root=replacement;delete old;
+    return true;
+}
+
+DOS_Drive_Cache::CheckpointCacheState::~CheckpointCacheState() { delete root; }
+
+bool DOS_Drive_Cache::CheckpointCacheBytes(std::string &out) const {
+    if(!checkpoint_history_known || CheckpointLiveSearches() || srchNr>=MAX_OPENDIRS ||
+       nextFreeFindFirst>=MAX_OPENDIRS || unsigned(sortDirType)>DIRALPHABETICALREV)return false;
+    std::string tree;if(!CheckpointTreeBytes(dirBase,tree) || tree.size()>UINT32_MAX)return false;
+    std::vector<const CFileInfo*> nodes;
+    if(dirBase)nodes.push_back(dirBase);
+    for(size_t i=0;i<nodes.size();i++)
+        nodes.insert(nodes.end(),nodes[i]->fileList.begin(),nodes[i]->fileList.end());
+    std::string bytes("DC01",4);
+    auto word=[&](uint32_t value){for(unsigned i=0;i<4;i++)bytes.push_back(char(value>>(8*i)));};
+    auto text=[&](const char *value,size_t capacity) {
+        auto *end=static_cast<const char*>(memchr(value,0,capacity));if(!end)return false;
+        word(static_cast<uint32_t>(end-value));bytes.append(value,end-value);return true;
+    };
+    if(!text(basePath,sizeof(basePath)) || !text(dirPath,sizeof(dirPath)) ||
+       !text(save_path,sizeof(save_path)) || !text(save_expanded,sizeof(save_expanded)) ||
+       !text(label,sizeof(label)))return false;
+    bytes.push_back(dirFirstTime);bytes.push_back(updatelabel);bytes.push_back(char(sortDirType));
+    word(srchNr);word(nextFreeFindFirst);word(static_cast<uint32_t>(tree.size()));bytes+=tree;
+    auto reference=[&](const CFileInfo *node) {
+        if(!node){word(UINT32_MAX);return true;}
+        auto found=std::find(nodes.begin(),nodes.end(),node);if(found==nodes.end())return false;
+        word(static_cast<uint32_t>(found-nodes.begin()));return true;
+    };
+    if(!reference(save_dir))return false;
+    for(unsigned i=0;i<MAX_OPENDIRS;i++) {
+        if(!reference(dirSearch[i]))return false;
+        // Each node's native routing id must identify that same slot.
+        if(dirSearch[i] && dirSearch[i]->id!=i)return false;
+        bytes.push_back(dirSearchName[i]);bytes.push_back(checkpoint_terminal[i]);
+    }
+    for(auto *node:nodes)if(node->id<MAX_OPENDIRS && dirSearch[node->id]!=node)return false;
+    out.swap(bytes);return true;
+}
+
+bool DOS_Drive_Cache::CheckpointPrepareCache(const std::string &bytes,CheckpointCacheState &out) const {
+    if(!checkpoint_history_known || CheckpointLiveSearches() || bytes.size()<4 || bytes.compare(0,4,"DC01"))return false;
+    CheckpointCacheState staged;
+    size_t at=4;
+    auto word=[&](uint32_t &value) {
+        if(bytes.size()-at<4)return false;
+        value=0;for(unsigned i=0;i<4;i++)value|=uint32_t(static_cast<unsigned char>(bytes[at++]))<<(8*i);
+        return true;
+    };
+    auto text=[&](char *value,size_t capacity) {
+        uint32_t length=0;if(!word(length) || length>=capacity || length>bytes.size()-at ||
+            bytes.find('\0',at)<at+length)return false;
+        memcpy(value,bytes.data()+at,length);value[length]=0;at+=length;return true;
+    };
+    if(!text(staged.base,sizeof(staged.base)) || !text(staged.path,sizeof(staged.path)) ||
+       !text(staged.saved_path,sizeof(staged.saved_path)) || !text(staged.expanded,sizeof(staged.expanded)) ||
+       !text(staged.volume,sizeof(staged.volume)))return false;
+    // Paths remain coupled to the exact existing mount; no remount or rewrite.
+    if(!memchr(basePath,0,sizeof(basePath)) || strcmp(staged.base,basePath) || bytes.size()-at<3)return false;
+    const unsigned first=static_cast<unsigned char>(bytes[at++]),update=static_cast<unsigned char>(bytes[at++]),
+        sort=static_cast<unsigned char>(bytes[at++]);
+    uint32_t search=0,next=0,length=0;
+    if(first>1 || update>1 || sort>DIRALPHABETICALREV || !word(search) || !word(next) || !word(length) ||
+       search>=MAX_OPENDIRS || next>=MAX_OPENDIRS || length>bytes.size()-at)return false;
+    if(!CheckpointInstallTree(bytes.substr(at,length),staged.root,true))return false;
+    at+=length;
+    std::vector<CFileInfo*> nodes;
+    if(staged.root)nodes.push_back(staged.root);
+    for(size_t i=0;i<nodes.size();i++)
+        nodes.insert(nodes.end(),nodes[i]->fileList.begin(),nodes[i]->fileList.end());
+    auto reference=[&](CFileInfo *&node) {
+        uint32_t index=0;if(!word(index))return false;
+        if(index==UINT32_MAX){node=nullptr;return true;}
+        if(index>=nodes.size())return false;
+        node=nodes[index];return true;
+    };
+    if(!reference(staged.saved))return false;
+    for(unsigned i=0;i<MAX_OPENDIRS;i++) {
+        if(!reference(staged.routing[i]) || bytes.size()-at<2 ||
+           (staged.routing[i] && staged.routing[i]->id!=i))return false;
+        staged.names[i]=bytes[at++];const unsigned terminal=static_cast<unsigned char>(bytes[at++]);
+        if(terminal>1)return false;staged.terminal[i]=terminal!=0;
+    }
+    if(at!=bytes.size())return false;
+    for(auto *node:nodes)if(node->id<MAX_OPENDIRS && staged.routing[node->id]!=node)return false;
+    staged.first=first!=0;staged.update=update!=0;staged.sort=static_cast<TDirSort>(sort);
+    staged.search=static_cast<uint16_t>(search);staged.next=static_cast<uint16_t>(next);
+    // All rejection and allocation precedes the output ownership transfer.
+    std::swap(out.root,staged.root);out.saved=staged.saved;
+    memcpy(out.routing,staged.routing,sizeof(out.routing));memcpy(out.names,staged.names,sizeof(out.names));
+    memcpy(out.path,staged.path,sizeof(out.path));memcpy(out.base,staged.base,sizeof(out.base));
+    memcpy(out.saved_path,staged.saved_path,sizeof(out.saved_path));memcpy(out.expanded,staged.expanded,sizeof(out.expanded));
+    memcpy(out.volume,staged.volume,sizeof(out.volume));memcpy(out.terminal,staged.terminal,sizeof(out.terminal));
+    out.first=staged.first;out.update=staged.update;out.sort=staged.sort;out.search=staged.search;out.next=staged.next;
+    out.prepared=true;
+    return true;
+}
+
+void DOS_Drive_Cache::CheckpointCommitCache(CheckpointCacheState &state) noexcept {
+    if(!state.prepared)return;
+    state.prepared=false;
+    // Caller retains the stopped owner lease and complete aggregate preflight.
+    // The stage takes the old tree, so disposal occurs after all owner commits.
+    std::swap(dirBase,state.root);save_dir=state.saved;
+    memcpy(dirSearch,state.routing,sizeof(dirSearch));memcpy(dirSearchName,state.names,sizeof(dirSearchName));
+    memcpy(dirPath,state.path,sizeof(dirPath));memcpy(basePath,state.base,sizeof(basePath));
+    memcpy(save_path,state.saved_path,sizeof(save_path));memcpy(save_expanded,state.expanded,sizeof(save_expanded));
+    memcpy(label,state.volume,sizeof(label));memcpy(checkpoint_terminal,state.terminal,sizeof(checkpoint_terminal));
+    dirFirstTime=state.first;updatelabel=state.update;sortDirType=state.sort;srchNr=state.search;
+    nextFreeFindFirst=state.next;checkpoint_history_known=true;
 }

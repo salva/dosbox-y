@@ -1,3 +1,5 @@
+#include <vector>
+#include <utility>
 /*
  *  Copyright (C) 2002-2021  The DOSBox Team
  *
@@ -19,6 +21,10 @@
 #include <assert.h>
 
 #include "dosbox.h"
+#if C_DEBUG
+#include "native_control_owner.h"
+#endif
+#include "bios.h"
 #include "keyboard.h"
 #include "logging.h"
 #include "support.h"
@@ -720,6 +726,8 @@ static void write_p60(Bitu port,Bitu val,Bitu iolen) {
     }
 }
 
+// Speaker-owned observational checkpoint predicate (no timed I/O).
+bool PCSPEAKER_CheckpointGatesMatch(bool clock_gate,bool output_gate);
 static uint8_t port_61_data = 0;
 
 static Bitu read_p61(Bitu, Bitu) {
@@ -1902,7 +1910,20 @@ static void KEYBOARD_TickHandler(void) {
 
 void APM_Suspend_Wakeup_Key(void);
 
+uint64_t KEYBOARD_NativeInputTuple() {
+    return uint64_t(keyb.scanset) | (uint64_t(keyb.cb_xlat)<<8) |
+        (uint64_t(keyb.active)<<9) | (uint64_t(keyb.scanning)<<10) | (uint64_t(keyb.reset)<<11);
+}
+
+bool KEYBOARD_NativeInputProfile() {
+    return !IS_PC98_ARCH && machine!=MCH_PCJR && keyb.active && keyb.scanning &&
+        !keyb.reset && keyb.cb_xlat;
+}
+
 void KEYBOARD_AddKey(KBD_KEYS keytype,bool pressed) {
+#if C_DEBUG
+    if(!NativeControl::rawEffectAllowed())return;
+#endif
     /* If the BIOS has put the system into APM suspend, let certain keys wake it up again.
      * Send on RELEASE so that the key isn't also typed into the guest OS. */
     if (!pressed && (keytype == KBD_space))
@@ -3019,11 +3040,38 @@ void KEYBOARD_Reset() {
 void *KEYBOARD_TransferBuffer_PIC_Event = (void*)((uintptr_t)KEYBOARD_TransferBuffer);
 void *KEYBOARD_TickHandler_PIC_Timer = (void*)((uintptr_t)KEYBOARD_TickHandler);
 
+bool KEYBOARD_CheckpointNeutral();
+
 namespace
 {
 class SerializeKeyboard : public SerializeGlobalPOD
 {
 public:
+    uint32_t fileSchema() const override {return 2;} // 21-byte record: selected scan-code set 1 or 2
+    bool describeFileMachine(SaveState::FileMachineDescription &description) const override {
+        if(machine!=MCH_VGA || KEYDELAY!=pic_tickindex_t(0.300f))return false;
+        SaveState::FileMachineOwner owner;
+        owner.instance="keyboard0";owner.model="dosbox-x.ibm-8042";
+        owner.model_schema=1;owner.hardware=true;
+        auto policy=[&](const char *name,bool enabled) {
+            SaveState::FileMachineValue value;value.name=name;
+            value.type=SaveState::FileMachineValue::Type::boolean;value.number=enabled;
+            owner.configuration.push_back(value);
+        };
+        policy("allow_output_reset",allow_keyb_reset);
+        policy("aux_enabled",keyb.enable_aux);
+        SaveState::FileMachineValue aux;
+        aux.name="aux_model";aux.type=SaveState::FileMachineValue::Type::unsigned_integer;
+        aux.number=keyb.ps2mouse.type;owner.configuration.push_back(aux);
+        description.owners.push_back(std::move(owner));
+        description.resources.push_back({"keyboard0","port",0x60,2});
+        description.resources.push_back({"keyboard0","port",0x64,1});
+        description.links.push_back({"keyboard0","irq1","pic0"});
+        if(keyb.enable_aux)description.links.push_back({"keyboard0","irq12","pic0"});
+        description.bindings.push_back({"keyboard0","Keyboard","","keyboard0",2});
+        return true;
+    }
+
     SerializeKeyboard() : SerializeGlobalPOD("Keyboard")
     {
         registerPOD(keyb.buffer);
@@ -3041,5 +3089,159 @@ public:
         registerPOD(keyb.scheduled);
         registerPOD(port_61_data);
     }
+    const char *filePayloadRejection() const {
+        // This logical file payload covers the selected VGA/8042 profile,
+        // not PC-98/PCjr's separate input owners or other machine layouts.
+        // Refuse before consulting IBM BIOS coordinates on another machine.
+        if(machine!=MCH_VGA)return "keyboard_machine_profile_mismatch";
+        if(!KEYBOARD_CheckpointNeutral())return "keyboard_not_neutral";
+        if(!TIMER_CheckpointGate2Matches(bool(port_61_data&1)) ||
+           !PCSPEAKER_CheckpointGatesMatch(bool(port_61_data&1),bool(port_61_data&2)))
+            return "keyboard_port61_dependency_mismatch";
+        if((keyb.scanset!=1 && keyb.scanset!=2) || !keyb.cb_xlat || keyb.cb_override_inhibit ||
+           keyb.cb_irq12 || keyb.enable_aux || keyb.auxactive)
+            return "keyboard_profile_mismatch";
+        if(keyb.led_state>7 ||
+           (keyb.repeat.pause!=250 && keyb.repeat.pause!=500 &&
+            keyb.repeat.pause!=750 && keyb.repeat.pause!=1000))
+            return "keyboard_logical_state_invalid";
+        static const unsigned rates[]={33,37,42,46,50,54,58,63,67,75,83,92,100,
+            109,118,125,133,149,167,182,200,217,233,250,270,303,333,370,400,435,476,500};
+        for(auto rate:rates)if(keyb.repeat.rate==rate)return "";
+        return "keyboard_logical_state_invalid";
+    }
+    const char *fileStateRejection() const override {
+        // Qualified neutral translated VGA/8042 subset only. The same native
+        // queue/event, BIOS ring, selected scan-set and PIT/speaker dependency
+        // checks guard capture and import; no pending input is discarded.
+        // Runtime coverage: Z-K-KEYBOARD-NATIVE-INPUT-CONTINUATION.
+        return filePayloadRejection();
+    }
+    struct FileRecord {
+        bool irq1,sys,active,scanning;
+        uint8_t leds,p60,port61;
+        unsigned pause,rate;
+        uint8_t scanset;
+    };
+    static bool decodeFileBytes(const std::string& bytes,FileRecord& decoded) {
+        if(bytes.size()!=21)return false;
+        const auto u8=[&](size_t i){return static_cast<unsigned char>(bytes[i]);};
+        for(size_t i=0;i<4;i++)if(u8(i)>1)return false;
+        if(u8(4)>7 || (u8(15)!=1 && u8(15)!=2) || u8(16)!=1)return false;
+        for(size_t i=17;i<21;i++)if(u8(i))return false;
+        const auto u32=[&](size_t i) {
+            unsigned v=0;for(unsigned j=0;j<4;j++)v|=unsigned(u8(i+j))<<(8*j);
+            return v;
+        };
+        const unsigned pause=u32(7),rate=u32(11);
+        if(pause!=250 && pause!=500 && pause!=750 && pause!=1000)return false;
+        static const unsigned rates[]={33,37,42,46,50,54,58,63,67,75,83,92,100,
+            109,118,125,133,149,167,182,200,217,233,250,270,303,333,370,400,435,476,500};
+        bool valid_rate=false;for(auto v:rates)if(rate==v)valid_rate=true;
+        if(!valid_rate)return false;
+        decoded={bool(u8(0)),bool(u8(1)),bool(u8(2)),bool(u8(3)),
+                 uint8_t(u8(4)),uint8_t(u8(5)),uint8_t(u8(6)),pause,rate,uint8_t(u8(15))};
+        return true;
+    }
+    bool validateFileBytes(const std::string& bytes) const override {
+        FileRecord decoded{};return decodeFileBytes(bytes,decoded);
+    }
+    static bool commitFileRecord(const FileRecord &decoded) {
+        // Validation is complete before writes. Destination neutrality belongs
+        // here too: never discard a live keyboard operation to make import fit.
+        if(machine!=MCH_VGA || !KEYBOARD_CheckpointNeutral() ||
+           (keyb.scanset!=1 && keyb.scanset!=2) || !keyb.cb_xlat ||
+           // Ordinary port writes also change PIT/speaker continuation. Until
+           // the outer logical restore coordinates those owners, never change
+           // either gate by assigning only this latch (nor call timed I/O here).
+           ((port_61_data ^ decoded.port61) & 3) ||
+           !TIMER_CheckpointGate2Matches(bool(decoded.port61&1)) ||
+           !PCSPEAKER_CheckpointGatesMatch(bool(decoded.port61&1),bool(decoded.port61&2)) ||
+           keyb.enable_aux || keyb.auxactive || keyb.cb_irq12 || keyb.cb_override_inhibit)
+            return false;
+        keyb.cb_irq1=decoded.irq1;keyb.cb_sys=decoded.sys;
+        keyb.active=decoded.active;keyb.scanning=decoded.scanning;
+        keyb.led_state=decoded.leds;keyb.p60data=decoded.p60;port_61_data=decoded.port61;
+        keyb.repeat.pause=decoded.pause;keyb.repeat.rate=decoded.rate;
+        keyb.scanset=decoded.scanset;keyb.cb_xlat=true;keyb.cb_override_inhibit=false;
+        keyb.cb_irq12=false;keyb.enable_aux=false;keyb.auxactive=false;
+        // Neutral unused queue positions are destination reconstruction, not
+        // stale source buffers or a call that queues data/raises an IRQ.
+        memset(keyb.buffer,0,sizeof(keyb.buffer));
+        memset(keyb.buf8042,0,sizeof(keyb.buf8042));
+        keyb.pos=0;keyb.buf8042_pos=0;keyb.repeat.wait=0;keyb.pending_key_state=false;
+        return true;
+    }
+    bool installFileBytes(const std::string &bytes) override {
+        FileRecord decoded{};
+        return decodeFileBytes(bytes,decoded) && commitFileRecord(decoded);
+    }
+    std::unique_ptr<SaveState::FileInstallStage> prepareFileInstall(const std::string &bytes) override {
+        struct Stage final : SaveState::FileInstallStage {
+            FileRecord decoded{};bool used=false;
+            bool commit() noexcept override {
+                if(used)return false;used=true;
+                return commitFileRecord(decoded);
+            }
+        };
+        auto stage=std::unique_ptr<Stage>(new Stage);
+        if(!decodeFileBytes(bytes,stage->decoded))return {};
+        return std::unique_ptr<SaveState::FileInstallStage>(stage.release());
+    }
+    void getFileBytes(std::ostream& stream) override {
+        // Separate from legacy POD: no native enum/size_t/padding or omitted
+        // controller settings. Strict file owner calls only at neutral boundary.
+        if(*filePayloadRejection()) {stream.setstate(std::ios::failbit);return;}
+        const auto u8=[&](unsigned v){stream.put(static_cast<char>(v));};
+        const auto u32=[&](unsigned v){for(unsigned i=0;i<4;i++)u8((v>>(8*i))&255);};
+        u8(keyb.cb_irq1);u8(keyb.cb_sys);u8(keyb.active);u8(keyb.scanning);
+        u8(unsigned(keyb.led_state));u8(keyb.p60data);u8(port_61_data);
+        u32(unsigned(keyb.repeat.pause));u32(unsigned(keyb.repeat.rate));
+        u8(keyb.scanset);u8(keyb.cb_xlat);u8(keyb.cb_override_inhibit);
+        u8(keyb.cb_irq12);u8(keyb.enable_aux);u8(keyb.auxactive);
+    }
+
 } dummy;
+}
+
+bool KEYBOARD_CheckpointNeutral() {
+    // An empty output buffer is not a neutral controller: an outstanding command,
+    // pending transfer or BIOS-held modifier can change the next guest input.
+    // Lock toggles remain logical state; only currently held/partial input rejects.
+    bool transfer_pending=false;
+    if(!PIC_CheckpointEventPending(KEYBOARD_TransferBuffer,transfer_pending) || transfer_pending)
+        return false;
+    const uint8_t flags1=mem_readb(BIOS_KEYBOARD_FLAGS1);
+    const uint8_t flags2=mem_readb(BIOS_KEYBOARD_FLAGS2);
+    const uint8_t flags3=mem_readb(BIOS_KEYBOARD_FLAGS3);
+    // Empty is meaningful only for a usable BIOS ring. Equal corrupt pointers
+    // otherwise pass neutrality but the next BIOS enqueue wraps/aliases memory.
+    const uint16_t start=mem_readw(BIOS_KEYBOARD_BUFFER_START);
+    const uint16_t end=mem_readw(BIOS_KEYBOARD_BUFFER_END);
+    const uint16_t head=mem_readw(BIOS_KEYBOARD_BUFFER_HEAD);
+    const uint16_t tail=mem_readw(BIOS_KEYBOARD_BUFFER_TAIL);
+    const bool ring_valid=!(start&1) && !(end&1) && !(head&1) &&
+        start<end && unsigned(end)-start>=4 && head>=start && head<end;
+
+    return keyb.command==CMD_NONE && keyb.aux_command==ACMD_NONE &&
+        !keyb.reset && !keyb.used && !keyb.buf8042_len &&
+        keyb.pending_key==-1 && keyb.repeat.key==KBD_NONE &&
+        !keyb.scheduled && !keyb.p60changed && !keyb.auxchanged &&
+        !keyb.leftalt_pressed && !keyb.rightalt_pressed &&
+        !keyb.leftctrl_pressed && !keyb.rightctrl_pressed &&
+        !keyb.leftshift_pressed && !keyb.rightshift_pressed &&
+        !(flags1 & 0x0f) && !(flags2 & 0xff) && !(flags3 & 0x0f) &&
+        !mem_readb(BIOS_KEYBOARD_TOKEN) &&
+        ring_valid && head==tail;
+}
+
+// Stable strict IO02 handler identities; no native pointers enter archive.
+void IO_CheckpointRegistry_src_hardware_keyboard_cpp(std::vector<std::pair<IO_ReadHandler*,uint16_t>> &reads,
+        std::vector<std::pair<IO_WriteHandler*,uint16_t>> &writes) {
+    reads.push_back({read_p64,10});
+    reads.push_back({read_p61,11});
+    reads.push_back({read_p60,12});
+    writes.push_back({write_p61,11});
+    writes.push_back({write_p64,12});
+    writes.push_back({write_p60,13});
 }

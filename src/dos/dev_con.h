@@ -71,6 +71,145 @@ uint8_t DefaultANSIAttr() {
 class device_CON : public DOS_Device {
 public:
 	device_CON();
+	struct key_change {
+		uint16_t	src;
+		uint16_t	dst;
+	};
+    // Strict selected-profile admission, separate from the general logical
+    // codec so richer legacy/native fixtures do not imply route qualification.
+    bool CheckpointSelectedRoute() const {
+        if(machine!=MCH_VGA || IS_DOSV || isDBCSCP())return false;
+#if C_TTF
+        if(ttf_dosv)return false;
+#endif
+        // BIOS text geometry can legitimately differ from the mode table:
+        // INT10_LoadFont(reload) and INT10 graphics font services update BDA
+        // rows without changing CurMode. Validate both domains, not equality;
+        // cached ANSI dimensions are also preserved until their next use.
+        if(!CurMode || !CurMode->twidth || CurMode->twidth>256 ||
+           !CurMode->theight || CurMode->theight>256)return false;
+        const unsigned columns=real_readw(BIOSMEM_SEG,BIOSMEM_NB_COLS);
+        const unsigned rows=unsigned(real_readb(BIOSMEM_SEG,BIOSMEM_NB_ROWS))+1;
+        if(!columns || columns>256 || !rows || rows>256)return false;
+        return !ansi.pc98rab && !ansi.pc98rparen &&
+            !dev_con_pos && !dev_con_max && !pc98_column_over &&
+            !con_sjis.b1 && !con_sjis.b2 &&
+            !con_sjis.fullwidth && !con_sjis.doublewide;
+    }
+    struct CheckpointStage {
+        friend class device_CON;
+    private:
+        std::string bytes;
+        std::vector<key_change> keys;
+        const void *owner=nullptr;
+    public:
+        CheckpointStage()=default;
+        CheckpointStage(const CheckpointStage&)=delete;
+        CheckpointStage &operator=(const CheckpointStage&)=delete;
+    };
+    bool CheckpointPrepare(const std::string &bytes,CheckpointStage &stage) {
+        stage.owner=nullptr;
+        if(!CheckpointInstall(bytes,false))return false;
+        std::string owned=bytes;
+        // Decode keys before admission; commit swaps the native preallocated vector.
+        std::vector<key_change> keys;
+        keys.reserve((bytes.size()-113)/4);
+        for(size_t at=113;at<bytes.size();at+=4) {
+            uint32_t key=0;for(unsigned i=0;i<4;i++)key|=uint32_t(static_cast<unsigned char>(bytes[at+i]))<<(8*i);
+            key_change native{};native.src=uint16_t(key);native.dst=uint16_t(key>>16);keys.push_back(native);
+        }
+        stage.bytes.swap(owned);stage.keys.swap(keys);stage.owner=this;
+        return true;
+    }
+    bool CheckpointBytes(std::string &out) const {
+        // Capture only logical console state. Never inherit DOS_File's legacy
+        // descriptor/seek codec as a substitute for the parser and key map.
+        if(ansi.numberofarg>=NUMBER_ANSI_DATA ||
+           !ansi.nrows || ansi.nrows>256 || !ansi.ncols || ansi.ncols>256 ||
+           ansi.savecol>=ansi.ncols || ansi.saverow>=ansi.nrows ||
+           (binary!=0 && binary!=DeviceInfoFlags::Binary) ||
+           dev_con_pos>dev_con_max || dev_con_max>sizeof(dev_con_readbuf) ||
+           key_map.size()>256)return false;
+        std::string bytes;
+        bytes.reserve(113);
+        const auto u8=[&](unsigned v){bytes.push_back(static_cast<char>(v));};
+        const auto u16=[&](unsigned v){u8(v&255);u8((v>>8)&255);};
+        bytes.append("CON4",4);
+        u8(readcache);u8(lasthat);
+        u8(ansi.installed);u8(ansi.esc);u8(ansi.sci);u8(ansi.equcurp);
+        u8(ansi.pc98rab);u8(ansi.pc98rparen);u8(ansi.enabled);u8(ansi.attr);
+        for(unsigned i=0;i<NUMBER_ANSI_DATA;i++)u8(ansi.data[i]);
+        u8(ansi.numberofarg);u16(ansi.nrows);u16(ansi.ncols);
+        u8(ansi.savecol);u8(ansi.saverow);u8(ansi.warned);u8(ansi.key);
+        u16(binary);
+        const uint32_t keys=static_cast<uint32_t>(key_map.size());
+        u16(keys&65535);u16(keys>>16);
+        u8(dev_con_pos);u8(dev_con_max);
+        for(unsigned char byte:dev_con_readbuf)u8(byte);
+        u8(con_sjis.b1);u8(con_sjis.b2);u8(con_sjis.fullwidth);u8(con_sjis.doublewide);
+        u8(pc98_column_over);u16(last_int16_code);
+        u8(del_flag?1:0);
+        for(const auto &key:key_map){u16(key.src);u16(key.dst);}
+        out.swap(bytes);return true;
+    }
+    bool CheckpointCommit(CheckpointStage &stage) {
+        const bool owned=stage.owner==this;stage.owner=nullptr;
+        return owned && CheckpointInstallPrepared(stage.bytes,true,&stage.keys);
+    }
+    bool CheckpointInstall(const std::string &bytes,bool apply) {
+        return CheckpointInstallPrepared(bytes,apply,nullptr);
+    }
+    bool CheckpointInstallPrepared(const std::string &bytes,bool apply,std::vector<key_change> *prepared) {
+        if(bytes.size()<113 || bytes.compare(0,4,"CON4"))return false;
+        size_t pos=4;
+        const auto u8=[&](){return static_cast<unsigned char>(bytes[pos++]);};
+        const auto u16=[&](){unsigned v=u8();return v|(unsigned(u8())<<8);};
+        // Validate all boolean encodings before assigning to native bools.
+        for(unsigned i: {5u,6u,7u,8u,9u,10u,11u,12u,31u,32u})
+            if(static_cast<unsigned char>(bytes[i])>1)return false;
+        const uint8_t cache=u8();const bool hat=u8();
+        decltype(ansi) parser{};
+        parser.installed=u8();parser.esc=u8();parser.sci=u8();parser.equcurp=u8();
+        parser.pc98rab=u8();parser.pc98rparen=u8();parser.enabled=u8();parser.attr=u8();
+        for(unsigned i=0;i<NUMBER_ANSI_DATA;i++)parser.data[i]=u8();
+        parser.numberofarg=u8();parser.nrows=u16();parser.ncols=u16();
+        parser.savecol=u8();parser.saverow=u8();parser.warned=u8();parser.key=u8();
+        const unsigned mode=u16(),low=u16(),high=u16();
+        const uint32_t count=uint32_t(low)|(uint32_t(high)<<16);
+        const unsigned pending_pos=u8(),pending_max=u8();
+        unsigned char pending[64];for(auto &byte:pending)byte=u8();
+        if(pending_pos>pending_max || pending_max>sizeof(pending))return false;
+        const unsigned sjis_b1=u8(),sjis_b2=u8(),sjis_full=u8(),sjis_double=u8(),column=u8();
+        const uint16_t last_key=u16();
+        // Decoder continuation depends on configured DEL trail-byte policy.
+        // Match it before staging or mutation; never switch configuration.
+        if(u8()!=unsigned(del_flag))return false;
+        if(sjis_full>1 || sjis_double>1 || column>1)return false;
+        if(parser.numberofarg>=NUMBER_ANSI_DATA ||
+           !parser.nrows || parser.nrows>256 || !parser.ncols || parser.ncols>256 ||
+           parser.savecol>=parser.ncols || parser.saverow>=parser.nrows ||
+           (mode!=0 && mode!=DeviceInfoFlags::Binary) ||
+           count>256 || count!=(bytes.size()-113)/4 || (bytes.size()-113)%4)return false;
+        // Validation alone performs no allocation or mutation. Install stages
+        // allocation before any writes; vector swap commits without callbacks.
+        if(!apply)return true;
+        std::vector<key_change> keys;
+        if(prepared) {
+            if(prepared->size()!=count)return false;
+            keys.swap(*prepared);
+        } else keys.reserve(count);
+        for(uint32_t i=0;i<count;i++) {
+            key_change key{};key.src=u16();key.dst=u16();if(!prepared)keys.push_back(key);
+        }
+        readcache=cache;lasthat=hat;ansi=parser;binary=mode;key_map.swap(keys);
+        dev_con_pos=pending_pos;dev_con_max=pending_max;
+        memcpy(dev_con_readbuf,pending,sizeof(pending));
+        con_sjis.b1=sjis_b1;con_sjis.b2=sjis_b2;
+        con_sjis.fullwidth=sjis_full!=0;con_sjis.doublewide=sjis_double!=0;
+        pc98_column_over=column!=0;last_int16_code=last_key;
+        return true;
+    }
+
 	bool Read(uint8_t * data,uint16_t * size) override;
 	bool Write(const uint8_t * data,uint16_t * size) override;
 	bool Seek(uint32_t * pos,uint32_t type) override;
@@ -100,8 +239,8 @@ public:
 private:
 	void ClearAnsi(void);
 	void Output(uint8_t chr);
-	uint8_t readcache;
-	bool lasthat;
+	uint8_t readcache=0;
+	bool lasthat=false;
 	struct ansi { /* should create a constructor, which would fill them with the appropriate values */
         bool installed;     // ANSI.SYS is installed (and therefore escapes are handled)
 		bool esc;
@@ -119,13 +258,9 @@ private:
 		uint8_t saverow;
 		bool warned;
 		bool key;
-	} ansi;
-	uint16_t binary;
+	} ansi{};
+	uint16_t binary=0;
 
-	struct key_change {
-		uint16_t	src;
-		uint16_t	dst;
-	};
 	std::vector<struct key_change> key_map;
 
     // ESC M
@@ -1652,6 +1787,10 @@ device_CON::device_CON() {
 
 	ansi.enabled=false;
 	ansi.attr=DefaultANSIAttr();
+    // Seed a valid IBM ANSI cache before the first geometry-refreshing escape.
+    // The cache is logical continuation state, not a live mode/BDA mirror.
+    ansi.ncols=80;
+    ansi.nrows=25;
     if (IS_PC98_ARCH) {
         // NTS: On real hardware, the BIOS does NOT manage the console at all.
         //      TTY handling is entirely handled by MS-DOS.

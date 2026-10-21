@@ -256,6 +256,7 @@ void Voodoo_UpdateScreenStart() {
 }
 
 void Voodoo_Output_Enable(bool enabled) {
+    VOODOO_MarkMemoryAccessed();
 	if (v->output_on != enabled) {
 		v->output_on = enabled;
 		Voodoo_UpdateScreenStart();
@@ -307,10 +308,12 @@ void Voodoo_Shut_Down() {
 }
 
 void Voodoo_PCI_InitEnable(Bitu val) {
+    VOODOO_MarkMemoryAccessed();
 	v->pci.init_enable = (UINT32)val;
 }
 
 void Voodoo_PCI_Enable(bool enable) {
+    VOODOO_MarkMemoryAccessed();
 	v->clock_enabled = enable;
 	CPU_Core_Dyn_X86_SaveDHFPUState();
 	Voodoo_UpdateScreenStart();
@@ -319,4 +322,8 @@ void Voodoo_PCI_Enable(bool enable) {
 
 PageHandler* Voodoo_GetPageHandler() {
 	return voodoo_pagehandler;
+}
+
+bool VOODOO_DormantInterfaceReady() {
+    return !vdraw.override_on && !vdraw.screen_update_requested && !vdraw.screen_update_pending;
 }

@@ -67,6 +67,9 @@ void GFX_RestoreMode(void);
 void GFX_Start(void);
 void GFX_Stop(void);
 void GFX_SwitchFullScreen(void);
+#include <string>
+bool GFX_SurfaceLogicalBytes(std::string&,bool,bool,uint8_t*&,Bitu&,size_t=0,bool=true,Bitu * =nullptr);
+bool GFX_IsUpdating(void);
 bool GFX_StartUpdate(uint8_t * & pixels,Bitu & pitch);
 void GFX_EndUpdate( const uint16_t *changedLines );
 void GFX_GetSize(int &width, int &height, bool &fullscreen);

@@ -1,3 +1,4 @@
+#include <array>
 /*
  *  Copyright (C) 2002-2021  The DOSBox Team
  *
@@ -1455,6 +1456,69 @@ void PAGING_Init() {
 }
 
 // save state support
+// Keep live low-memory translations distinct from DMA's cached EMS aperture.
+// No host TLB pointers/handlers are serialized. Other paging state belongs to
+// the CPU owner; this record alone must never qualify that owner.
+bool PAGING_FirstMBLogicalBytes(std::string &bytes,bool install,bool encode) {
+    const size_t length=4+LINK_START*4;
+    if(encode){
+        std::string out="PM01";out.reserve(length);
+        for(unsigned i=0;i<LINK_START;++i)
+            for(unsigned j=0;j<4;++j)out.push_back(char(paging.firstmb[i]>>(8*j)));
+        bytes.swap(out);return true;
+    }
+    if(bytes.size()!=length||bytes.compare(0,4,"PM01"))return false;
+    uint32_t staged[LINK_START]={};
+    for(unsigned i=0;i<LINK_START;++i)
+        for(unsigned j=0;j<4;++j)
+            staged[i]|=uint32_t(static_cast<unsigned char>(bytes[4+i*4+j]))<<(8*j);
+    if(install){
+        // Destination-owned cached host addresses cannot survive a map change.
+        PAGING_ClearTLB();
+        for(unsigned i=0;i<LINK_START;++i)paging.firstmb[i]=staged[i];
+    }
+    return true;
+}
+
+// Natural fully-unwound file boundary only: active page-fault execution
+// includes saved decoder/lazy flags on the C++ stack, not just PF_Entry bytes.
+bool PAGING_LogicalBytes(std::string &bytes,bool install,bool encode,std::function<bool()> *prepared) {
+    if(pf_queue.used)return false;
+    std::string out="PG01",map;size_t at=4;bool ok=true;
+    if(!encode&&(bytes.size()<4||bytes.compare(0,4,"PG01")))return false;
+    auto field=[&](uint32_t &value,unsigned width){
+        if(encode){for(unsigned j=0;j<width;++j)out.push_back(char(value>>(8*j)));}
+        else {value=0;if(at>bytes.size()||width>bytes.size()-at){ok=false;return;}
+            for(unsigned j=0;j<width;++j)value|=uint32_t(static_cast<unsigned char>(bytes[at++]))<<(8*j);}
+    };
+    uint32_t cr3=paging.cr3,cr2=paging.cr2,enabled=paging.enabled,wp=paging.wp;
+    field(cr3,4);field(cr2,4);field(enabled,1);field(wp,1);
+    if(!ok||enabled>1||wp>1)return false;
+    if(encode){
+        // base is derived by PAGING_SetDirBase; refuse incoherent source.
+        if(paging.base.page!=(cr3>>12)||paging.base.addr!=(cr3&~0xfffu))return false;
+        if(!PAGING_FirstMBLogicalBytes(map,false,true))return false;
+        out+=map;bytes.swap(out);return true;
+    }
+    map=bytes.substr(at);
+    if(!PAGING_FirstMBLogicalBytes(map,false,false))return false;
+    if(install || prepared){
+        std::array<uint32_t,LINK_START> firstmb{};
+        for(unsigned i=0;i<LINK_START;++i)for(unsigned j=0;j<4;++j)
+            firstmb[i]|=uint32_t(uint8_t(map[4+i*4+j]))<<(8*j);
+        auto apply=[=](){
+            if(pf_queue.used)return false;
+            PAGING_ClearTLB();
+            for(unsigned i=0;i<LINK_START;++i)paging.firstmb[i]=firstmb[i];
+            paging.cr3=cr3;paging.cr2=cr2;paging.enabled=enabled!=0;paging.wp=wp!=0;
+            paging.base.page=cr3>>12;paging.base.addr=cr3&~0xfffu;
+            return true;
+        };
+        if(prepared)*prepared=std::move(apply);else return apply();
+    }
+    return true;
+}
+
 void POD_Save_CPU_Paging( std::ostream& stream )
 {
 	WRITE_POD( &paging.cr3, paging.cr3 );

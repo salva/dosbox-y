@@ -122,7 +122,7 @@ Bitu INT10_Handler(void) {
 					DOSV_FillScreen();
 			}
 		}
-		Mouse_AfterNewVideoMode(true);
+		Mouse_AfterNewVideoMode(true,4);
 		break;
 	case 0x01:								/* Set TextMode Cursor Shape */
 		INT10_SetCursorShape(reg_ch,reg_cl);
@@ -459,7 +459,7 @@ graphics_chars:
 			LOG(LOG_INT10,LOG_ERROR)("Function 11:Unsupported character generator call %2X",reg_al);
 			break;
 		}
-		if ((reg_al&0xf0)==0x10) Mouse_AfterNewVideoMode(false);
+		if ((reg_al&0xf0)==0x10) Mouse_AfterNewVideoMode(false,5);
 		break;
 	case 0x12:								/* alternate function select */
 		if (!IS_EGAVGA_ARCH && machine != MCH_MCGA)
@@ -827,7 +827,7 @@ CX	640x480	800x600	  1024x768/1280x1024
 			Mouse_BeforeNewVideoMode(true);
 			reg_al=0x4f;
 			reg_ah=VESA_SetSVGAMode(reg_bx);
-			Mouse_AfterNewVideoMode(true);
+			Mouse_AfterNewVideoMode(true,6);
 			break;
 		case 0x03:							/* Get videomode */
 			reg_al=0x4f;
@@ -1937,12 +1937,152 @@ void INT10_Startup(Section *sec) {
 void INT10_Init() {
 }
 
+#include "int10_mode_record.h"
+#include <functional>
+bool INT10_ModeTablesLogicalBytes(std::string &,bool,bool,std::function<bool()> *prepared=nullptr);
+extern unsigned int vbe_window_size,vbe_window_granularity;
+extern bool vbe_window_size_literal;
+
 //save state support
 namespace
 {
 class SerializeInt10 : public SerializeGlobalPOD
 {
+    VideoModeBlock restored_mode{};
 public:
+    bool describeFileMachine(SaveState::FileMachineDescription &description) const override {
+        if(machine!=MCH_VGA)return false;
+        SaveState::FileMachineOwner owner;
+        owner.instance="int10_0";owner.model="dosbox-x.video-bios-service";
+        owner.model_schema=1;owner.hardware=false;
+        auto policy=[&](const char *name,bool enabled) {
+            SaveState::FileMachineValue value;value.name=name;
+            value.type=SaveState::FileMachineValue::Type::boolean;value.number=enabled;
+            owner.configuration.push_back(value);
+        };
+        // Resolved BIOS interface policies, not current mode or host resources.
+        policy("vesa_nolfb",int10.vesa_nolfb);
+        policy("vesa_oldvbe",int10.vesa_oldvbe);
+        policy("vesa_oldvbe10",int10.vesa_oldvbe10);
+        policy("vesa_vbe3",int10.vesa_vbe3);
+        // Generated ROM layout is resolved service configuration. Native
+        // callbacks/mode-list pointers are rebuilt, never stored as addresses.
+        auto number=[&](const char *name,uint64_t n) {
+            SaveState::FileMachineValue value;value.name=name;
+            value.type=SaveState::FileMachineValue::Type::unsigned_integer;value.number=n;
+            owner.configuration.push_back(value);
+        };
+        // Resolved effective BIOS window configuration, also consumed by CPU
+        // aperture reconstruction. Compare before semantic payload installation;
+        // never silently borrow a different destination window policy.
+        number("vbe_window_size",vbe_window_size);
+        number("vbe_window_granularity",vbe_window_granularity);
+        policy("vbe_window_size_literal",vbe_window_size_literal);
+        number("rom_font_8_first",int10.rom.font_8_first);
+        number("rom_font_8_second",int10.rom.font_8_second);
+        number("rom_font_13",int10.rom.font_13);
+        number("rom_font_14",int10.rom.font_14);
+        number("rom_font_16",int10.rom.font_16);
+        number("rom_font_14_alternate",int10.rom.font_14_alternate);
+        number("rom_font_16_alternate",int10.rom.font_16_alternate);
+        number("rom_font_19",int10.rom.font_19);
+        number("rom_static_state",int10.rom.static_state);
+        number("rom_video_save_pointers",int10.rom.video_save_pointers);
+        number("rom_video_dynamic_save_area",int10.rom.video_dynamic_save_area);
+        number("rom_video_parameter_table",int10.rom.video_parameter_table);
+        number("rom_video_save_pointer_table",int10.rom.video_save_pointer_table);
+        number("rom_video_dcc_table",int10.rom.video_dcc_table);
+        number("rom_oemstring",int10.rom.oemstring);
+        number("rom_vesa_modes",int10.rom.vesa_modes);
+        number("rom_wait_retrace",int10.rom.wait_retrace);
+        number("rom_set_window",int10.rom.set_window);
+        number("rom_pmode_interface",int10.rom.pmode_interface);
+        number("rom_pmode_interface_size",int10.rom.pmode_interface_size);
+        number("rom_pmode_interface_start",int10.rom.pmode_interface_start);
+        number("rom_pmode_interface_window",int10.rom.pmode_interface_window);
+        number("rom_pmode_interface_palette",int10.rom.pmode_interface_palette);
+        number("rom_vesa_alloc_modes",int10.rom.vesa_alloc_modes);
+        number("rom_used",int10.rom.used);
+        description.owners.push_back(std::move(owner));
+        description.links.push_back({"int10_0","memory","memory0"});
+        description.links.push_back({"int10_0","video","vga0"});
+        description.bindings.push_back({"int10_0","Int10","","int10_0",3});
+        return true;
+    }
+    uint32_t fileSchema() const override {return 3;} // IT03 selected BIOS mode, mutable tables and service latches
+    void getFileBytes(std::ostream &out) override {
+        if(!out)return;
+        if(machine!=MCH_VGA){out.setstate(std::ios::failbit);return;}
+        VideoModeBlock selected=CurMode?*CurMode:VideoModeBlock{};
+        bool present=CurMode!=nullptr;std::string mode;
+        if(!INT10_ModeRecord(mode,false,true,selected,present)){out.setstate(std::ios::failbit);return;}
+        std::string tables;
+        if(!INT10_ModeTablesLogicalBytes(tables,false,true)){out.setstate(std::ios::failbit);return;}
+        out.write("IT03",4);out.put(char(int10.vesa_setmode));
+        out.put(char(int10.vesa_setmode>>8));out.put(char(int10.text_row));
+        out.write(mode.data(),std::streamsize(mode.size()));
+        out.write(tables.data(),std::streamsize(tables.size()));
+    }
+    bool validateFileBytes(const std::string &bytes) const override {
+        if(bytes.size()<7+INT10_ModeRecordSize || bytes.compare(0,4,"IT03"))return false;
+        auto mode=bytes.substr(7,INT10_ModeRecordSize);VideoModeBlock selected{};bool present=false;
+        auto tables=bytes.substr(7+INT10_ModeRecordSize);
+        if(!INT10_ModeRecord(mode,true,false,selected,present) ||
+           !INT10_ModeTablesLogicalBytes(tables,false,false))return false;
+        uint32_t binding=0;for(unsigned b=0;b<4;++b)binding|=uint32_t(static_cast<unsigned char>(tables[4+b]))<<(8*b);
+        if(!binding)return !present;
+        if(!present)return false;
+        if(binding==UINT32_MAX)return true;
+        return tables.compare(8+size_t(binding-1)*INT10_ModeRecordSize,
+                              INT10_ModeRecordSize,mode)==0;
+    }
+    bool installFileBytes(const std::string &bytes) override {
+        if(machine!=MCH_VGA || !validateFileBytes(bytes))return false;
+        auto mode=bytes.substr(7,INT10_ModeRecordSize);VideoModeBlock selected{};bool present=false;
+        if(!INT10_ModeRecord(mode,true,false,selected,present))return false;
+        auto tables=bytes.substr(7+INT10_ModeRecordSize);
+        // Table codec stages all decoding before its first store. Selected
+        // descriptor is installed after table success; preserve table alias.
+        if(!INT10_ModeTablesLogicalBytes(tables,true,false))return false;
+        // Binding is explicit even if the destination already selected that entry.
+        uint32_t binding=0;for(unsigned b=0;b<4;++b)binding|=uint32_t(static_cast<unsigned char>(tables[4+b]))<<(8*b);
+        restored_mode=selected;
+        if(binding==UINT32_MAX)CurMode=present?&restored_mode:nullptr;
+        int10.vesa_setmode=static_cast<unsigned char>(bytes[4]) |
+            (uint16_t(static_cast<unsigned char>(bytes[5]))<<8);
+        int10.text_row=static_cast<unsigned char>(bytes[6]);
+        return true;
+    }
+    const char *fileStateRejection() const override {
+        if(machine!=MCH_VGA)return "int10_runtime_profile_mismatch";
+        std::ostringstream out(std::ios::binary);
+        const_cast<SerializeInt10*>(this)->getFileBytes(out);
+        if(!out.good() || !validateFileBytes(out.str()))
+            return "int10_logical_state_rejected";
+        return "";
+    }
+    std::unique_ptr<SaveState::FileInstallStage> prepareFileInstall(const std::string &bytes) override {
+        struct Stage final : SaveState::FileInstallStage {
+            std::function<bool()> tables;VideoModeBlock selected{};VideoModeBlock *restored=nullptr;
+            bool present=false,used=false;uint32_t binding=0;uint16_t mode=0;uint8_t row=0;
+            bool commit() noexcept override {
+                if(used)return false;used=true;
+                if(machine!=MCH_VGA)return false;
+                if(!tables())return false;
+                *restored=selected;
+                if(binding==UINT32_MAX)CurMode=present?restored:nullptr;
+                int10.vesa_setmode=mode;int10.text_row=row;return true;
+            }
+        };
+        if(machine!=MCH_VGA || !validateFileBytes(bytes))return {};
+        auto stage=std::unique_ptr<Stage>(new Stage);stage->restored=&restored_mode;
+        auto mode=bytes.substr(7,INT10_ModeRecordSize),tables=bytes.substr(7+INT10_ModeRecordSize);
+        if(!INT10_ModeRecord(mode,true,false,stage->selected,stage->present) ||
+           !INT10_ModeTablesLogicalBytes(tables,false,false,&stage->tables))return {};
+        for(unsigned b=0;b<4;++b)stage->binding|=uint32_t(uint8_t(tables[4+b]))<<(8*b);
+        stage->mode=uint16_t(uint8_t(bytes[4]))|(uint16_t(uint8_t(bytes[5]))<<8);
+        stage->row=uint8_t(bytes[6]);return stage;
+    }
     SerializeInt10() : SerializeGlobalPOD("Int10")
     {
         registerPOD(int10);

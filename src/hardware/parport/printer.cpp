@@ -17,18 +17,26 @@
  */
 
 #include "printer.h"
+#include <new>
 
 #if C_PRINTER
 
 #include <math.h>
+#include <cmath>
+#include <memory>
+#include <type_traits>
+#include <limits>
+#include <cstring>
 #include <sys/stat.h>
 
 #include "logging.h"
 #include "setup.h"
 #include "mapper.h"
+#include "dosbox.h"
 #include "printer_if.h"
 #include "support.h"
 #include "cross.h"
+#include <cstdarg>
 #include "printer_charmaps.h"
 #include "control.h"
 #include "pic.h" // for timeout
@@ -45,7 +53,7 @@
 extern unsigned char DOSBoxTTFbi[48868];
 extern bool printfont;
 extern void resetFontSize();
-extern FT_Face GetTTFFace();
+extern FT_Face GetTTFFace(FT_Library,std::shared_ptr<std::vector<unsigned char>>&);
 #endif
 extern std::string GetDOSBoxXPath(bool withexe=false);
 extern bool CheckBoxDrawing(uint8_t c1, uint8_t c2, uint8_t c3, uint8_t c4);
@@ -74,6 +82,78 @@ static char confoutputDevice[50];
 static bool confmultipageOutput, shellhide;
 static int printdbcs;
 static std::string actstd, acterr;
+
+bool PRINTER_DescribeService(SaveState::FileMachineOwner &out) {
+    const size_t methodLength=strnlen(confoutputDevice,sizeof(confoutputDevice));
+    if(methodLength==sizeof(confoutputDevice) || printdbcs < -1 || printdbcs > 1)return false;
+    SaveState::FileMachineOwner model;
+    model.instance="printer0";model.model="dosbox-x.printer-service";
+    model.model_schema=3;model.hardware=false;
+    const auto number=[&](const char *name,uint64_t value,bool boolean=false){
+        SaveState::FileMachineValue field;field.name=name;field.number=value;
+        field.type=boolean?SaveState::FileMachineValue::Type::boolean:SaveState::FileMachineValue::Type::unsigned_integer;
+        model.configuration.push_back(field);
+    };
+    const auto text=[&](const char *name,const std::string &value){
+        SaveState::FileMachineValue field;field.name=name;field.text=value;
+        field.type=SaveState::FileMachineValue::Type::text;model.configuration.push_back(field);
+    };
+    // Nested payload capability is explicit in the resolved owner model. These
+    // are wire schemas, not evidence that the runtime profile is qualified.
+    text("engine_schema","PSc04");text("output_job_schema","PJo01");text("current_font_schema","PF02");
+    text("future_font_schema","PFr01");
+    number("dpi",confdpi);number("width_tenths_inch",confwidth);number("height_tenths_inch",confheight);
+    number("timeout_ms",printer_timout);number("multipage",confmultipageOutput,true);
+    number("shell_hide",shellhide,true);
+    text("dbcs_mode",printdbcs<0?"auto":(printdbcs?"on":"off"));
+    text("output_method",std::string(confoutputDevice,methodLength));
+    text("document_path",document_path);text("font_path",font_path);text("device",device);
+    text("action_default",actstd);text("action_error",acterr);
+    for(const auto &field:model.configuration)
+        if(field.type==SaveState::FileMachineValue::Type::text && field.text.find('\0')!=std::string::npos)return false;
+    out=std::move(model);return true;
+}
+
+// Resolved printer-service inputs. Does not construct a printer, open output,
+// invoke actions or schedule a timeout; owners install those contributions once.
+bool PRINTER_CheckpointConfig(std::string &bytes,bool capture,bool apply) {
+    if(capture){
+        const size_t methodLength=strnlen(confoutputDevice,sizeof(confoutputDevice));
+        if(methodLength==sizeof(confoutputDevice) || printdbcs < -1 || printdbcs > 1)return false;
+        std::string out("PSv01",5);
+        auto number=[&](uint64_t value,unsigned count){for(unsigned i=0;i<count;++i)out.push_back(char(value>>(8*i)));};
+        number(confdpi,2);number(confwidth,2);number(confheight,2);number(printer_timout,8);
+        number(confmultipageOutput,1);number(shellhide,1);number(printdbcs+1,1);
+        const std::string values[]={std::string(confoutputDevice,methodLength),document_path,font_path,device,actstd,acterr};
+        for(const auto &value:values){
+            if(value.size()>UINT32_MAX || value.find('\0')!=std::string::npos)return false;
+            number(value.size(),4);out+=value;
+        }
+        bytes.swap(out);return true;
+    }
+    if(bytes.size()<22 || bytes.compare(0,5,"PSv01"))return false;
+    size_t at=5;
+    auto number=[&](unsigned count){uint64_t value=0;for(unsigned i=0;i<count;++i)value|=uint64_t(uint8_t(bytes[at++]))<<(8*i);return value;};
+    const auto dpi=number(2),width=number(2),height=number(2),timeout=number(8);
+    const auto multipage=number(1),hide=number(1),dbcs=number(1);
+    if(timeout>std::numeric_limits<Bitu>::max() || multipage>1 || hide>1 || dbcs>2)return false;
+    std::string values[6];
+    for(auto &value:values){
+        if(bytes.size()-at<4)return false;
+        const auto size=number(4);
+        if(size>bytes.size()-at)return false;
+        value=bytes.substr(at,size);at+=size;
+        if(value.find('\0')!=std::string::npos)return false;
+    }
+    if(at!=bytes.size() || values[0].size()>=sizeof(confoutputDevice))return false;
+    if(apply){
+        confdpi=uint16_t(dpi);confwidth=uint16_t(width);confheight=uint16_t(height);printer_timout=Bitu(timeout);
+        confmultipageOutput=multipage!=0;shellhide=hide!=0;printdbcs=int(dbcs)-1;
+        memset(confoutputDevice,0,sizeof(confoutputDevice));memcpy(confoutputDevice,values[0].data(),values[0].size());
+        document_path.swap(values[1]);font_path.swap(values[2]);device.swap(values[3]);actstd.swap(values[4]);acterr.swap(values[5]);
+    }
+    return true;
+}
 
 void UpdateDefaultPrinterFont() {
     if (defaultPrinter!=NULL) {
@@ -129,6 +209,24 @@ void CPrinter::getPrinterContext() {
     if (PrintDlg(&pd)) printerDC = pd.hDC;
     else printerDC = NULL;
 #endif
+}
+
+CPrinter::CPrinter(RestoreDestination) {
+    // Failure leaves an empty, destructible destination. No global decoder reset.
+    if(FT_Init_FreeType(&FTlib))FTlib=nullptr;
+}
+
+std::unique_ptr<CPrinter> CPrinter::StageStateCore(const std::string &bytes) {
+    // Detached preparation has no live effects. Allocation refusal must use the
+    // same admission result as native construction failure, with RAII disposing
+    // any page/face/library already staged. Do not catch failures after install.
+    try {
+        std::unique_ptr<CPrinter> staged(new CPrinter(RestoreDestination{}));
+        if(!staged->FTlib || !staged->restoreStateCore(bytes,true))return nullptr;
+        return staged;
+    } catch(const std::bad_alloc &) {
+        return nullptr;
+    }
 }
 
 CPrinter::CPrinter(uint16_t dpi, uint16_t width, uint16_t height, char* output, bool multipageOutput) 
@@ -205,6 +303,27 @@ static uint32_t lasttick = 0;
 static uint8_t lastchar = 0, last2 = 0, last3 = 0;
 static bool lastlead = false, lastbox = true;
 static bool box2 = false, box3 = false;
+// Shared lead/box-drawing decoder history; tick is the original input timestamp,
+// not rebased on capture/restore. The clock owner restores its own coordinate.
+bool PRINTER_CheckpointInput(std::string &bytes,bool capture,bool apply) {
+    if(capture){
+        std::string output("PI01",4);
+        for(unsigned shift=0;shift<32;shift+=8)output.push_back(char(lasttick>>shift));
+        for(uint8_t value:{lastchar,last2,last3})output.push_back(char(value));
+        for(bool value:{lastlead,lastbox,box2,box3})output.push_back(char(value));
+        bytes.swap(output);return true;
+    }
+    if(bytes.size()!=15 || bytes.compare(0,4,"PI01"))return false;
+    for(unsigned i=11;i<15;++i)if(uint8_t(bytes[i])>1)return false;
+    uint32_t tick=0;
+    for(unsigned shift=0;shift<32;shift+=8)tick|=uint32_t(uint8_t(bytes[4+shift/8]))<<shift;
+    if(apply){
+        lasttick=tick;lastchar=uint8_t(bytes[8]);last2=uint8_t(bytes[9]);last3=uint8_t(bytes[10]);
+        lastlead=bytes[11]!=0;lastbox=bytes[12]!=0;box2=bytes[13]!=0;box3=bytes[14]!=0;
+    }
+    return true;
+}
+
 void CPrinter::resetPrinter()
 {
 		color = COLOR_BLACK;
@@ -257,13 +376,24 @@ void CPrinter::resetPrinter()
 
 CPrinter::~CPrinter(void)
 {
-	finishMultipage();
+    // Discard detached/private preparation without publishing output. Normal
+    // host-owned jobs retain the existing finish-on-destruction behavior.
+    if(!postScriptCleanupPath.empty()){
+        if(remove(postScriptCleanupPath.c_str()))
+            LOG_MSG("PRINTER: pending output cleanup failed: %s",postScriptCleanupPath.c_str());
+    }
+    if(postScriptJobPrivate && outputHandle){fclose(static_cast<FILE*>(outputHandle));outputHandle=nullptr;}
+    else finishMultipage();
 	if (page != NULL)
 	{
 		SDL_FreeSurface(page);
 		page = NULL;
-		FT_Done_FreeType(FTlib);
 	}
+    // A detached destination can own a library before it owns a page. Release
+    // the face before its backing bytes and the library on every lifecycle path.
+    if(curFont){FT_Done_Face(curFont);curFont=nullptr;}
+    checkpointFontBytes.reset();
+    if(FTlib){FT_Done_FreeType(FTlib);FTlib=nullptr;}
 #if defined (WIN32)
 	if (printerDC) DeleteDC(printerDC);
 #endif
@@ -298,24 +428,24 @@ void CPrinter::selectCodepage(uint16_t cp)
 		curMap[i] = mapToUse[i];
 }
 
-void CPrinter::updateFont()
-{
-	if (curFont != NULL) {
-		FT_Done_Face(curFont);
-		curFont = NULL;
-	}
-
+// One ordinary font resolver for runtime reload and future-resource inventory.
+// Search order, DBCS predicates and native open failures are intentionally shared.
+static bool PrinterUsesDBCSFontFallback() {
+    return (printdbcs==1 || (printdbcs==-1 && (isJEGAEnabled() || IS_DOSV ||
+            ((TTF_using() || showdbcs)
 #if defined(USE_TTF)
-    if (TTF_using()&&printfont) curFont = GetTTFFace();
-    if (curFont == NULL)
+             && dbcs_sbcs
 #endif
-    {
+            )))) && (IS_PC98_ARCH || isDBCSCP());
+}
 
+static FT_Face ResolvePrinterFont(FT_Library library,Typeface typeface,bool dbcs) {
+    FT_Face face=nullptr;
 	std::string fontName, basedir = font_path;
-    if (basedir.back()!='\\' && basedir.back()!='/')
+    if (!basedir.empty() && basedir.back()!='\\' && basedir.back()!='/')
         basedir += CROSS_FILESPLIT;
 
-    switch(LQtypeFace)
+    switch(typeface)
 	{
 	    case roman:
 		    fontName = basedir + "roman.ttf";
@@ -351,11 +481,7 @@ void CPrinter::updateFont()
             if (stat(fontName.c_str(),&wstat) && exepath.size()) fontName = exepath + CROSS_FILESPLIT + name;
         }
     }
-    if ((printdbcs==1 || (printdbcs==-1 && (isJEGAEnabled() || IS_DOSV || ((TTF_using() || showdbcs)
-#if defined(USE_TTF)
-    && dbcs_sbcs
-#endif
-    )))) && (IS_PC98_ARCH || isDBCSCP()) && stat(fontName.c_str(),&wstat)) {
+    if (dbcs && stat(fontName.c_str(),&wstat)) {
         fontName = basedir + "SarasaGothicFixed.ttf";
         if (stat(fontName.c_str(),&wstat)) {
             std::string configfont, resfont, name = fontName;
@@ -388,7 +514,7 @@ void CPrinter::updateFont()
         }
     }
 
-	if (FT_New_Face(FTlib, fontName.c_str(), 0, &curFont))
+	if (FT_New_Face(library, fontName.c_str(), 0, &face))
 	{
         std::string oldfont=fontName;
 #if defined(WIN32)
@@ -402,7 +528,7 @@ void CPrinter::updateFont()
 #else
         basedir = "/usr/share/fonts/";
 #endif
-        switch (LQtypeFace)
+        switch (typeface)
         {
             case roman:
 #if defined(WIN32)
@@ -443,17 +569,162 @@ void CPrinter::updateFont()
                 if(stat(fontName.c_str(),&wstat)) fontName = basedir + "truetype/liberation/LiberationSerif-Regular.ttf";
 #endif
         }
-        if (FT_New_Face(FTlib, fontName.c_str(), 0, &curFont)
+        if (FT_New_Face(library, fontName.c_str(), 0, &face)
 #if defined(USE_TTF)
-        && FT_New_Memory_Face(FTlib, DOSBoxTTFbi, sizeof(DOSBoxTTFbi), 0, &curFont)
+        && FT_New_Memory_Face(library, DOSBoxTTFbi, sizeof(DOSBoxTTFbi), 0, &face)
 #endif
         ) {
             //LOG(LOG_MISC,LOG_ERROR)("Unable to load font %s", fontName);
             LOG_MSG("Unable to load font %s (or %s)", oldfont.c_str(), fontName.c_str());
-            curFont = NULL;
+            face = NULL;
         }
 	}
+
+    return face;
+}
+
+static FT_Face ResolvePrinterFont(FT_Library library,Typeface typeface) {
+    return ResolvePrinterFont(library,typeface,PrinterUsesDBCSFontFallback());
+}
+
+// Future dependency contribution, not the selected-face PF02 snapshot. Canonical
+// family order: roman/default, sansserif, courier, script, ocra/ocrb. Each has
+// non-DBCS then DBCS search. Missing resources are explicit (zero byte length).
+// No font replacement, output, decoder reset or guest scheduling during capture.
+bool CPrinter::checkpointFutureFonts(std::string &bytes) const {
+    if(!FTlib)return false;
+    if(checkpointFutureFontBank){
+        std::string out("PFr01",5);
+        for(const auto &entry:*checkpointFutureFontBank){
+            if(entry.size()>UINT32_MAX)return false;
+            for(unsigned shift=0;shift<32;shift+=8)out.push_back(char(uint32_t(entry.size())>>shift));
+            out+=entry;
+        }
+        bytes.swap(out);return true;
     }
+    std::string out("PFr01",5);
+    const Typeface families[]={roman,sansserif,courier,script,ocra};
+    const auto capture=[&](FT_Face raw)->bool {
+        std::unique_ptr<std::remove_pointer<FT_Face>::type,decltype(&FT_Done_Face)> face(raw,FT_Done_Face);
+        uint64_t size=0;
+        if(face){
+            if(!face->stream || !face->stream->size)return false;
+            size=face->stream->size;
+            if(size>size_t(std::numeric_limits<FT_Long>::max()) || size>UINT32_MAX)return false;
+        }
+        for(unsigned shift=0;shift<32;shift+=8)out.push_back(char(uint32_t(size)>>shift));
+        if(!size)return true;
+        auto stream=face->stream;
+        const auto at=out.size();
+        if(size>out.max_size()-at)return false;
+        out.resize(at+size);
+        if(stream->read){
+            if(stream->read(stream,0,reinterpret_cast<unsigned char*>(&out[at]),size)!=size)return false;
+        }else{
+            if(!stream->base)return false;
+            memcpy(&out[at],stream->base,size);
+        }
+        return true;
+    };
+    for(auto family:families)for(bool dbcs:{false,true})
+        if(!capture(ResolvePrinterFont(FTlib,family,dbcs)))return false;
+    // Selected TTF factory can supersede every ordinary family at a future
+    // refresh. Capture separately even when the current face is ordinary.
+#if defined(USE_TTF)
+    std::shared_ptr<std::vector<unsigned char>> backing;
+    if(!capture(GetTTFFace(FTlib,backing)))return false;
+#else
+    if(!capture(nullptr))return false;
+#endif
+    bytes.swap(out);return true;
+}
+
+// Validate complete dependency bank using destination FreeType before replacing
+// the live bank. No future font is selected and no current face is changed here.
+static bool StagePrinterFutureFonts(const std::string &bytes,FT_Library library,
+                                   std::shared_ptr<std::vector<std::string>> &result) {
+    if(!library || bytes.size()<5 || bytes.compare(0,5,"PFr01"))return false;
+    auto bank=std::make_shared<std::vector<std::string>>();
+    bank->reserve(11);size_t at=5;
+    for(unsigned i=0;i<11;++i){
+        if(bytes.size()-at<4)return false;
+        uint32_t length=0;
+        for(unsigned shift=0;shift<32;shift+=8)length|=uint32_t(uint8_t(bytes[at++]))<<shift;
+        if(length>bytes.size()-at || length>size_t(std::numeric_limits<FT_Long>::max()))return false;
+        bank->push_back(bytes.substr(at,length));at+=length;
+        if(length){
+            FT_Face raw=nullptr;
+            const auto &entry=bank->back();
+            if(FT_New_Memory_Face(library,reinterpret_cast<const FT_Byte*>(entry.data()),FT_Long(length),0,&raw))return false;
+            std::unique_ptr<std::remove_pointer<FT_Face>::type,decltype(&FT_Done_Face)> face(raw,FT_Done_Face);
+            // An external attachment cannot be reconstructed from these bytes.
+            if(!face->charmap || !face->size)return false;
+        }
+    }
+    if(at!=bytes.size())return false;
+    result.swap(bank);
+    return true;
+}
+
+bool CPrinter::restoreFutureFonts(const std::string &bytes,bool apply) {
+    std::shared_ptr<std::vector<std::string>> bank;
+    if(!StagePrinterFutureFonts(bytes,FTlib,bank))return false;
+    if(apply)checkpointFutureFontBank.swap(bank);
+    return true;
+}
+
+void CPrinter::updateFont()
+{
+	if (curFont != NULL) {
+		FT_Done_Face(curFont);
+		curFont = NULL;
+	}
+    // Release memory-face backing only after its last native consumer is gone.
+    checkpointFontBytes.reset();
+
+    if(checkpointFutureFontBank){
+        unsigned family=0;
+        switch(LQtypeFace){
+            case sansserif:family=1;break;case courier:family=2;break;
+            case script:family=3;break;case ocra:case ocrb:family=4;break;
+            default:break;
+        }
+        unsigned index=2*family+unsigned(PrinterUsesDBCSFontFallback());
+        bool selectedTTF=false;
+#if defined(USE_TTF)
+        if(TTF_using() && printfont && !(*checkpointFutureFontBank)[10].empty()){
+            index=10;selectedTTF=true;
+        }
+#endif
+        const auto &entry=(*checkpointFutureFontBank)[index];
+        if(!entry.empty()){
+            auto backing=std::make_shared<std::vector<unsigned char>>(entry.begin(),entry.end());
+            if(!FT_New_Memory_Face(FTlib,backing->data(),FT_Long(backing->size()),0,&curFont)){
+                checkpointFontBytes.swap(backing);
+                if(selectedTTF)for(int i=0;i<curFont->num_charmaps;++i){
+                    auto map=curFont->charmaps[i];
+                    if((map->platform_id==3 && (map->encoding_id==1 || map->encoding_id==0)) ||
+                       (map->platform_id==2 && map->encoding_id==1) || map->platform_id==0){
+                        FT_Set_Charmap(curFont,map);break;
+                    }
+                }
+            }
+        }
+    }else{
+#if defined(USE_TTF)
+    if (TTF_using()&&printfont) curFont = GetTTFFace(FTlib,checkpointFontBytes);
+    if (curFont == NULL)
+#endif
+    {
+
+        curFont=ResolvePrinterFont(FTlib,LQtypeFace);
+    }
+
+    }
+
+    // Both ordinary and fallback resolution can fail. No native size/transform
+    // operation is valid without a face; leave the existing no-font input path.
+    if(!curFont)return;
 
 	double horizPoints = 10.5;
 	double vertPoints = 10.5;
@@ -1386,11 +1657,12 @@ static void PRINTER_EventHandler(Bitu param);
 
 void CPrinter::newPage(bool save, bool resetx)
 {
+    // Do not discard pending raster/cursor/timing state when native output
+    // acquisition or file creation refuses the page.
+    if(save && !outputPage())return;
 	PIC_RemoveEvents(PRINTER_EventHandler);
 	if (printer_timout)
         timeout_dirty=false;
-	if (save)
-		outputPage();
 	if (resetx)
         curX = leftMargin;
 	curY = topMargin;
@@ -1751,6 +2023,601 @@ void CPrinter::drawLine(Bitu fromx, Bitu tox, Bitu y, bool broken)
 	SDL_UnlockSurface(page);
 }
 
+// Page logical record: RGB palette and row-major indexed pixels. Pitch, padding,
+// SDL allocation and lock state are destination resources, never saved identity.
+// Inflight bit-image column history. Head position/dpi/color and page belong to
+// the composed engine, not this record; never replay setupBitImage on import.
+// Effective raster head, not command-derived defaults. Keep IEEE bit patterns:
+// inch positions are accumulated by native arithmetic and rounded at pixel use.
+// Effective page layout and tab history. Vertical count 255 is the reset
+// sentinel (VT acts as LF), distinct from zero (VT acts as CR).
+// Effective Unicode mapping can diverge from the selected codepage after ESC R.
+// Restore values, not selectCodepage replay which would erase those overrides.
+// Logical typography only. Rebinding a staged FT_Face is the composed owner's
+// responsibility; updateFont here would mutate effective actcpi and replay work.
+// Self-contained native font resource. No source pathname, native pointer or
+// updateFont replay. FreeType owns face/size/charmap; retained backing owns bytes.
+bool CPrinter::checkpointLogical(std::string &bytes) const {
+    std::string output("PCore01",7);
+    using Capture=bool(CPrinter::*)(std::string&)const;
+    const Capture captures[]={&CPrinter::checkpointHandshake,&CPrinter::checkpointParser,
+        &CPrinter::checkpointBitmap,&CPrinter::checkpointHead,&CPrinter::checkpointLayout,
+        &CPrinter::checkpointMapping,&CPrinter::checkpointTypography};
+    for(auto capture:captures){
+        std::string child;
+        if(!(this->*capture)(child) || child.size()>UINT32_MAX)return false;
+        const uint32_t size=uint32_t(child.size());
+        for(unsigned shift=0;shift<32;shift+=8)output.push_back(char(size>>shift));
+        output+=child;
+    }
+    bytes.swap(output);return true;
+}
+
+bool CPrinter::restoreLogical(const std::string &bytes,bool apply) {
+    if(bytes.size()<7 || bytes.compare(0,7,"PCore01"))return false;
+    using Install=bool(CPrinter::*)(const std::string&,bool);
+    const Install installs[]={&CPrinter::restoreHandshake,&CPrinter::restoreParser,
+        &CPrinter::restoreBitmap,&CPrinter::restoreHead,&CPrinter::restoreLayout,
+        &CPrinter::restoreMapping,&CPrinter::restoreTypography};
+    std::string children[7];size_t at=7;
+    for(unsigned i=0;i<7;++i){
+        if(bytes.size()-at<4)return false;
+        uint32_t size=0;
+        for(unsigned shift=0;shift<32;shift+=8)size|=uint32_t(uint8_t(bytes[at++]))<<shift;
+        if(size>bytes.size()-at)return false;
+        children[i]=bytes.substr(at,size);at+=size;
+        const Install install=installs[i];
+        if(!(this->*install)(children[i],false))return false;
+    }
+    if(at!=bytes.size())return false;
+    // All allocations and child checks precede mutation. These logical codecs
+    // assign fixed native storage only; resources are deliberately not included.
+    if(apply)for(unsigned i=0;i<7;++i){
+        const Install install=installs[i];
+        if(!(this->*install)(children[i],true))
+            E_Exit("Printer logical-core admission lost after mutation");
+    }
+    return true;
+}
+
+bool CPrinter::checkpointFont(std::string &bytes) const {
+    if(!curFont){bytes="PF02";return true;}
+    if(!curFont->stream || !curFont->size || !curFont->charmap)return false;
+    FT_Stream stream=curFont->stream;
+    if(!stream->size || stream->size>size_t(std::numeric_limits<FT_Long>::max()) ||
+       stream->size>std::numeric_limits<size_t>::max()-100)return false;
+    std::string output("PF02",4);
+    const auto put=[&](int64_t value){
+        for(unsigned shift=0;shift<64;shift+=8)output.push_back(char(uint64_t(value)>>shift));
+    };
+    FT_Matrix matrix;FT_Vector delta;FT_Get_Transform(curFont,&matrix,&delta);
+    put(curFont->face_index);put(FT_Get_Charmap_Index(curFont->charmap));
+    // Scalable faces consume effective scales; fixed strikes consume ppem.
+    put(FT_IS_SCALABLE(curFont)?curFont->size->metrics.x_scale:curFont->size->metrics.x_ppem);
+    put(FT_IS_SCALABLE(curFont)?curFont->size->metrics.y_scale:curFont->size->metrics.y_ppem);
+    put(matrix.xx);put(matrix.xy);put(matrix.yx);put(matrix.yy);put(delta.x);put(delta.y);
+    put(stream->size);output.resize(92+stream->size);
+    if(stream->read){
+        if(stream->read(stream,0,reinterpret_cast<unsigned char*>(&output[92]),stream->size)!=stream->size)return false;
+    }else{
+        if(!stream->base)return false;
+        memcpy(&output[92],stream->base,stream->size);
+    }
+    bytes.swap(output);return true;
+}
+
+// Backing is declared first so the native face is destroyed before its bytes.
+struct PrinterFontStage {
+    std::shared_ptr<std::vector<unsigned char>> backing;
+    std::unique_ptr<std::remove_pointer<FT_Face>::type,decltype(&FT_Done_Face)> face{nullptr,FT_Done_Face};
+};
+static bool StagePrinterFont(const std::string &bytes,FT_Library library,PrinterFontStage &result) {
+    if(bytes.size()<4 || bytes.compare(0,4,"PF02"))return false;
+    if(bytes.size()==4){
+        return true;
+    }
+    if(bytes.size()<92)return false;
+    int64_t values[11]={};
+    for(unsigned i=0;i<11;++i){
+        uint64_t bits=0;
+        for(unsigned shift=0;shift<64;shift+=8)bits|=uint64_t(uint8_t(bytes[4+8*i+shift/8]))<<shift;
+        memcpy(&values[i],&bits,8);
+        if(values[i]<std::numeric_limits<FT_Long>::min() || values[i]>std::numeric_limits<FT_Long>::max())return false;
+    }
+    if(values[0]<0 || values[1]<0 || values[2]<=0 || values[3]<=0 ||
+       values[10]<=0 || uint64_t(values[10])!=bytes.size()-92)return false;
+    auto backing=std::make_shared<std::vector<unsigned char>>(bytes.begin()+92,bytes.end());
+    FT_Face staged=nullptr;
+    if(FT_New_Memory_Face(library,backing->data(),FT_Long(backing->size()),FT_Long(values[0]),&staged))return false;
+    std::unique_ptr<std::remove_pointer<FT_Face>::type,decltype(&FT_Done_Face)> guard(staged,FT_Done_Face);
+    if(values[1]>=staged->num_charmaps || FT_Set_Charmap(staged,staged->charmaps[values[1]]))return false;
+    FT_Size_RequestRec request={FT_SIZE_REQUEST_TYPE_SCALES,FT_Long(values[2]),FT_Long(values[3]),0,0};
+    if(FT_IS_SCALABLE(staged)) {
+        if(FT_Request_Size(staged,&request))return false;
+    } else {
+        // Bitmap faces reject SCALES requests. Select the destination strike
+        // whose effective logical ppem match; never substitute a nearby size.
+        bool matched=false;
+        for(int i=0;i<staged->num_fixed_sizes;++i){
+            if(!FT_Select_Size(staged,i) && staged->size->metrics.x_ppem==values[2] &&
+               staged->size->metrics.y_ppem==values[3]){matched=true;break;}
+        }
+        if(!matched)return false;
+    }
+    // Reject a backend that cannot realize the saved effective scales exactly.
+    if(FT_IS_SCALABLE(staged) &&
+       (staged->size->metrics.x_scale!=values[2] || staged->size->metrics.y_scale!=values[3]))return false;
+    FT_Matrix matrix={FT_Fixed(values[4]),FT_Fixed(values[5]),FT_Fixed(values[6]),FT_Fixed(values[7])};
+    FT_Vector delta={FT_Pos(values[8]),FT_Pos(values[9])};FT_Set_Transform(staged,&matrix,&delta);
+    result.backing=std::move(backing);result.face.reset(guard.release());
+    return true;
+}
+
+bool CPrinter::restoreFont(const std::string &bytes,bool apply) {
+    PrinterFontStage staged;
+    if(!StagePrinterFont(bytes,FTlib,staged))return false;
+    if(apply){
+        if(curFont)FT_Done_Face(curFont);
+        curFont=staged.face.release();checkpointFontBytes.swap(staged.backing);
+    }
+    return true;
+}
+
+bool CPrinter::checkpointTypography(std::string &bytes) const {
+    std::string output("PT01",4);
+    output.push_back(char(style));output.push_back(char(style>>8));
+    output.push_back(char(score));output.push_back(char(printQuality));
+    output.push_back(char(LQtypeFace));output.push_back(char(multipoint));
+    for(double value:{cpi,actcpi,extraIntraSpace,multiPointSize,multicpi,hmi}){
+        uint64_t bits=0;memcpy(&bits,&value,8);
+        for(unsigned shift=0;shift<64;shift+=8)output.push_back(char(bits>>shift));
+    }
+    if(!const_cast<CPrinter*>(this)->restoreTypography(output,false))return false;
+    bytes.swap(output);return true;
+}
+
+bool CPrinter::restoreTypography(const std::string &bytes,bool apply) {
+    if(bytes.size()!=58 || bytes.compare(0,4,"PT01") || uint8_t(bytes[9])>1)return false;
+    const unsigned face=uint8_t(bytes[8]);
+    if(face>11 && face!=30 && face!=31)return false;
+    double values[6]={};
+    for(unsigned i=0;i<6;++i){
+        uint64_t bits=0;
+        for(unsigned shift=0;shift<64;shift+=8)bits|=uint64_t(uint8_t(bytes[10+8*i+shift/8]))<<shift;
+        memcpy(&values[i],&bits,8);
+        if(!std::isfinite(values[i]))return false;
+    }
+    if(apply){
+        style=uint16_t(uint8_t(bytes[4])|(unsigned(uint8_t(bytes[5]))<<8));
+        score=uint8_t(bytes[6]);printQuality=uint8_t(bytes[7]);
+        LQtypeFace=static_cast<Typeface>(face);multipoint=bytes[9]!=0;
+        cpi=values[0];actcpi=values[1];extraIntraSpace=values[2];
+        multiPointSize=values[3];multicpi=values[4];hmi=values[5];
+    }
+    return true;
+}
+
+bool CPrinter::checkpointMapping(std::string &bytes) const {
+    if(curCharTable>3 || (msb!=0 && msb!=1 && msb!=255))return false;
+    std::string output("PM01",4);
+    output.push_back(char(curCharTable));output.push_back(char(msb));
+    output.push_back(char(printUpperContr));
+    const auto put=[&](uint16_t value){output.push_back(char(value));output.push_back(char(value>>8));};
+    put(numPrintAsChar);
+    for(uint16_t value:charTables)put(value);
+    for(uint16_t value:curMap)put(value);
+    bytes.swap(output);return true;
+}
+
+bool CPrinter::restoreMapping(const std::string &bytes,bool apply) {
+    if(bytes.size()!=529 || bytes.compare(0,4,"PM01") || uint8_t(bytes[4])>3 ||
+       (uint8_t(bytes[5])!=0 && uint8_t(bytes[5])!=1 && uint8_t(bytes[5])!=255) ||
+       uint8_t(bytes[6])>1)return false;
+    const auto word=[&](unsigned at){return uint16_t(uint8_t(bytes[at])|(unsigned(uint8_t(bytes[at+1]))<<8));};
+    if(apply){
+        curCharTable=uint8_t(bytes[4]);msb=uint8_t(bytes[5]);printUpperContr=bytes[6]!=0;
+        numPrintAsChar=word(7);
+        for(unsigned i=0;i<4;++i)charTables[i]=word(9+2*i);
+        for(unsigned i=0;i<256;++i)curMap[i]=word(17+2*i);
+    }
+    return true;
+}
+
+bool CPrinter::checkpointLayout(std::string &bytes) const {
+    std::string output("PL02",4);
+    const auto put=[&](double value){
+        uint64_t bits=0;memcpy(&bits,&value,8);
+        for(unsigned shift=0;shift<64;shift+=8)output.push_back(char(bits>>shift));
+    };
+    for(double value:{topMargin,bottomMargin,rightMargin,leftMargin,pageWidth,
+                     pageHeight,defaultPageWidth,defaultPageHeight,lineSpacing,definedUnit})put(value);
+    output.push_back(char(numHorizTabs));output.push_back(char(numVertTabs));
+    for(double value:horiztabs)put(value);
+    for(double value:verttabs)put(value);
+    if(!const_cast<CPrinter*>(this)->restoreLayout(output,false))return false;
+    bytes.swap(output);return true;
+}
+
+bool CPrinter::restoreLayout(const std::string &bytes,bool apply) {
+    if(bytes.size()!=470 || bytes.compare(0,4,"PL02"))return false;
+    const unsigned horizontal=uint8_t(bytes[84]),vertical=uint8_t(bytes[85]);
+    if(horizontal>32 || (vertical>16 && vertical!=255))return false;
+    double values[58]={};
+    for(unsigned i=0;i<58;++i){
+        const unsigned at=i<10?4+8*i:86+8*(i-10);
+        uint64_t bits=0;
+        for(unsigned shift=0;shift<64;shift+=8)bits|=uint64_t(uint8_t(bytes[at+shift/8]))<<shift;
+        memcpy(&values[i],&bits,8);
+        if(!std::isfinite(values[i]))return false;
+    }
+    // Do not sort tabs or recompute geometry from defaults: consumers scan the
+    // retained order and commands may have changed margins independently.
+    if(apply){
+        topMargin=values[0];bottomMargin=values[1];rightMargin=values[2];leftMargin=values[3];
+        pageWidth=values[4];pageHeight=values[5];defaultPageWidth=values[6];
+        defaultPageHeight=values[7];lineSpacing=values[8];definedUnit=values[9];
+        numHorizTabs=uint8_t(horizontal);numVertTabs=uint8_t(vertical);
+        for(unsigned i=0;i<32;++i)horiztabs[i]=values[10+i];
+        for(unsigned i=0;i<16;++i)verttabs[i]=values[42+i];
+    }
+    return true;
+}
+
+bool CPrinter::checkpointHead(std::string &bytes) const {
+    static_assert(sizeof(double)==8 && std::numeric_limits<double>::is_iec559,
+                  "printer head requires IEEE binary64");
+    if(!std::isfinite(curX) || !std::isfinite(curY) || !dpi)return false;
+    std::string output("PH01",4);
+    for(double position:{curX,curY}){
+        uint64_t bits=0;memcpy(&bits,&position,8);
+        for(unsigned shift=0;shift<64;shift+=8)output.push_back(char(bits>>shift));
+    }
+    output.push_back(char(dpi));output.push_back(char(dpi>>8));
+    output.push_back(char(color));bytes.swap(output);return true;
+}
+
+bool CPrinter::restoreHead(const std::string &bytes,bool apply) {
+    if(bytes.size()!=23 || bytes.compare(0,4,"PH01"))return false;
+    double positions[2]={};
+    for(unsigned i=0;i<2;++i){
+        uint64_t bits=0;
+        for(unsigned shift=0;shift<64;shift+=8)
+            bits|=uint64_t(uint8_t(bytes[4+8*i+shift/8]))<<shift;
+        memcpy(&positions[i],&bits,8);
+        if(!std::isfinite(positions[i]))return false;
+    }
+    const uint16_t resolution=uint16_t(uint8_t(bytes[20])|(unsigned(uint8_t(bytes[21]))<<8));
+    if(!resolution)return false;
+    if(apply){curX=positions[0];curY=positions[1];dpi=resolution;color=uint8_t(bytes[22]);}
+    return true;
+}
+
+bool CPrinter::checkpointParser(std::string &bytes) const {
+    std::string output("PC01",4);
+    output.push_back(char(ESCCmd));output.push_back(char(ESCCmd>>8));
+    output.push_back(char(ESCSeen));output.push_back(char(FSSeen));
+    output.push_back(char(numParam));output.push_back(char(neededParam));
+    output.append(reinterpret_cast<const char*>(params),20);
+    output.push_back(char(densk));output.push_back(char(densl));
+    output.push_back(char(densy));output.push_back(char(densz));
+    // Counters bound the native params array; retain completed/stale params too:
+    // later command dispatch reads fixed positions, not only the pending prefix.
+    if(numParam>20 || neededParam>20)return false;
+    bytes.swap(output);return true;
+}
+
+bool CPrinter::restoreParser(const std::string &bytes,bool apply) {
+    if(bytes.size()!=34 || bytes.compare(0,4,"PC01") ||
+       uint8_t(bytes[6])>1 || uint8_t(bytes[7])>1 ||
+       uint8_t(bytes[8])>20 || uint8_t(bytes[9])>20)return false;
+    if(apply){
+        ESCCmd=uint16_t(uint8_t(bytes[4])|(unsigned(uint8_t(bytes[5]))<<8));
+        ESCSeen=bytes[6]!=0;FSSeen=bytes[7]!=0;
+        numParam=uint8_t(bytes[8]);neededParam=uint8_t(bytes[9]);
+        memcpy(params,bytes.data()+10,20);
+        densk=uint8_t(bytes[30]);densl=uint8_t(bytes[31]);
+        densy=uint8_t(bytes[32]);densz=uint8_t(bytes[33]);
+    }
+    return true;
+}
+
+bool CPrinter::checkpointBitmap(std::string &bytes) const {
+    std::string output("PB01",4);
+    for(unsigned n:{unsigned(bitGraph.horizDens),unsigned(bitGraph.vertDens),unsigned(bitGraph.remBytes)}){
+        output.push_back(char(n));output.push_back(char(n>>8));
+    }
+    output.push_back(char(bitGraph.adjacent));output.push_back(char(bitGraph.bytesColumn));
+    output.push_back(char(bitGraph.readBytesColumn));
+    output.append(reinterpret_cast<const char*>(bitGraph.column),6);
+    if(!const_cast<CPrinter*>(this)->restoreBitmap(output,false))return false;
+    bytes.swap(output);return true;
+}
+
+bool CPrinter::restoreBitmap(const std::string &bytes,bool apply) {
+    if(bytes.size()!=19 || bytes.compare(0,4,"PB01") || uint8_t(bytes[10])>1)return false;
+    auto staged=bitGraph;
+    auto word=[&](unsigned at){return uint16_t(uint8_t(bytes[at])|(unsigned(uint8_t(bytes[at+1]))<<8));};
+    staged.horizDens=word(4);staged.vertDens=word(6);staged.remBytes=word(8);
+    staged.adjacent=bytes[10]!=0;staged.bytesColumn=uint8_t(bytes[11]);
+    staged.readBytesColumn=uint8_t(bytes[12]);memcpy(staged.column,bytes.data()+13,6);
+    if(staged.bytesColumn>6 || staged.readBytesColumn>6)return false;
+    if(staged.remBytes && (!staged.horizDens || !staged.vertDens ||
+       !staged.bytesColumn || staged.readBytesColumn>=staged.bytesColumn))return false;
+    if(apply)bitGraph=staged;
+    return true;
+}
+
+bool CPrinter::checkpointPage(std::string &bytes) const {
+    if(!page || !page->format || page->format->BytesPerPixel!=1 ||
+       !page->format->palette || page->format->palette->ncolors!=256 ||
+       page->w<=0 || page->h<=0 || size_t(page->pitch)<size_t(page->w))return false;
+    const size_t width=size_t(page->w),height=size_t(page->h);
+    if(height>(std::numeric_limits<size_t>::max()-780)/width)return false;
+    std::string output("PP01",4);
+    for(unsigned value:{unsigned(page->w),unsigned(page->h)})
+        for(unsigned shift=0;shift<32;shift+=8)output.push_back(char(value>>shift));
+    for(unsigned i=0;i<256;++i){const auto &color=page->format->palette->colors[i];
+        output.push_back(char(color.r));output.push_back(char(color.g));output.push_back(char(color.b));}
+    output.resize(780+width*height); // allocate before locking native storage
+    if(SDL_LockSurface(page)!=0)return false;
+    for(size_t y=0;y<height;++y)
+        memcpy(&output[780+y*width],static_cast<const uint8_t*>(page->pixels)+y*page->pitch,width);
+    SDL_UnlockSurface(page);bytes.swap(output);return true;
+}
+
+static bool StagePrinterPage(const std::string &bytes,bool construct,
+        std::unique_ptr<SDL_Surface,decltype(&SDL_FreeSurface)> &result) {
+    if(bytes.size()<780 || bytes.compare(0,4,"PP01"))return false;
+    unsigned dimensions[2]={};
+    for(unsigned i=0;i<2;++i)for(unsigned shift=0;shift<32;shift+=8)
+        dimensions[i]|=unsigned(uint8_t(bytes[4+4*i+shift/8]))<<shift;
+    const size_t width=dimensions[0],height=dimensions[1];
+    if(!width || !height || width>unsigned(std::numeric_limits<int>::max()) ||
+       height>unsigned(std::numeric_limits<int>::max()) ||
+       height>(std::numeric_limits<size_t>::max()-780)/width ||
+       bytes.size()!=780+width*height)return false;
+    if(!construct)return true;
+    std::unique_ptr<SDL_Surface,decltype(&SDL_FreeSurface)> staged(
+        SDL_CreateRGBSurface(SDL_SWSURFACE,int(width),int(height),8,0,0,0,0),SDL_FreeSurface);
+    if(!staged || !staged->format || !staged->format->palette ||
+       staged->format->palette->ncolors!=256 || size_t(staged->pitch)<width)return false;
+    for(unsigned i=0;i<256;++i){auto &color=staged->format->palette->colors[i];
+        color.r=uint8_t(bytes[12+3*i]);color.g=uint8_t(bytes[13+3*i]);color.b=uint8_t(bytes[14+3*i]);}
+    if(SDL_LockSurface(staged.get())!=0)return false;
+    for(size_t y=0;y<height;++y)
+        memcpy(static_cast<uint8_t*>(staged->pixels)+y*staged->pitch,bytes.data()+780+y*width,width);
+    SDL_UnlockSurface(staged.get());
+    result.reset(staged.release());
+    return true;
+}
+
+bool CPrinter::restorePage(const std::string &bytes,bool apply) {
+    std::unique_ptr<SDL_Surface,decltype(&SDL_FreeSurface)> staged(nullptr,SDL_FreeSurface);
+    if(!StagePrinterPage(bytes,apply,staged))return false;
+    if(apply){SDL_Surface *old=page;page=staged.release();if(old)SDL_FreeSurface(old);}
+    return true;
+}
+
+bool CPrinter::checkpointResources(std::string &bytes) const {
+    std::string pixels,font;
+    if(!checkpointPage(pixels) || !checkpointFont(font) || pixels.size()>UINT32_MAX)return false;
+    std::string output("PRs01",5);
+    for(unsigned shift=0;shift<32;shift+=8)output.push_back(char(uint32_t(pixels.size())>>shift));
+    output+=pixels;output+=font;bytes.swap(output);return true;
+}
+
+bool CPrinter::restoreResources(const std::string &bytes,bool apply) {
+    if(bytes.size()<9 || bytes.compare(0,5,"PRs01"))return false;
+    uint32_t size=0;
+    for(unsigned shift=0;shift<32;shift+=8)size|=uint32_t(uint8_t(bytes[5+shift/8]))<<shift;
+    if(size>bytes.size()-9)return false;
+    // No live ownership changes until BOTH native resources are constructed.
+    // Local declaration/destruction order keeps staged font backing alive.
+    const auto pixels=bytes.substr(9,size),font=bytes.substr(9+size);
+    std::unique_ptr<SDL_Surface,decltype(&SDL_FreeSurface)> stagedPage(nullptr,SDL_FreeSurface);
+    PrinterFontStage stagedFont;
+    if(!StagePrinterPage(pixels,true,stagedPage) || !StagePrinterFont(font,FTlib,stagedFont))return false;
+    if(apply){
+        SDL_Surface *old=page;page=stagedPage.release();
+        if(curFont)FT_Done_Face(curFont);
+        curFont=stagedFont.face.release();checkpointFontBytes.swap(stagedFont.backing);
+        if(old)SDL_FreeSurface(old);
+    }
+    return true;
+}
+
+// Effective method/multipage settings only. Live output resources are not
+// represented here and must be staged by the complete output owner separately.
+// Retain only successfully emitted PostScript bytes, not FILE internals. Native
+// write failures invalidate the record; capture must not claim an exact prefix.
+int CPrinter::writePostScript(FILE *file,const char *format,...) {
+    // Most ASCII85 calls emit one character. Keep that hot path allocation-free,
+    // and finish each va_list before any potentially throwing allocation.
+    char local[256];
+    va_list args;va_start(args,format);
+    const int size=vsnprintf(local,sizeof(local),format,args);va_end(args);
+    if(size<0){postScriptJobTracked=false;return -1;}
+    std::vector<char> expanded;
+    const char *text=local;
+    if(size_t(size)>=sizeof(local)){
+        expanded.resize(size_t(size)+1);
+        va_start(args,format);
+        const int repeated=vsnprintf(expanded.data(),expanded.size(),format,args);
+        va_end(args);
+        if(repeated!=size){postScriptJobTracked=false;return -1;}
+        text=expanded.data();
+    }
+    // Reserve history before output effects. No allocation after successful write.
+    if(postScriptJobTracked){
+        if(size_t(size)>postScriptJobBytes.max_size()-postScriptJobBytes.size()){
+            postScriptJobTracked=false;return -1;
+        }
+        const auto needed=postScriptJobBytes.size()+size_t(size);
+        if(needed>postScriptJobBytes.capacity()){
+            auto grown=postScriptJobBytes.capacity();
+            if(grown<=postScriptJobBytes.max_size()/2)grown*=2;
+            postScriptJobBytes.reserve(std::max(needed,grown));
+        }
+    }
+    const size_t written=fwrite(text,1,size_t(size),file);
+    if(written!=size_t(size) || ferror(file))postScriptJobTracked=false;
+    else if(postScriptJobTracked)postScriptJobBytes.append(text,size_t(size));
+    return written==size_t(size)?size:-1;
+}
+
+bool CPrinter::checkpointOutputJob(std::string &bytes) const {
+    if(!postScriptCleanupPath.empty())return false;
+    std::string out("PJo01",5);
+    out.push_back(char(outputHandle!=nullptr));
+    if(outputHandle){
+        if(!output || strcasecmp(output,"ps") || !multipageOutput ||
+           !postScriptJobTracked || ferror(static_cast<FILE*>(outputHandle)))return false;
+        out.push_back(char(multiPageCounter));out.push_back(char(multiPageCounter>>8));
+        out+=postScriptJobBytes;
+    }
+    bytes.swap(out);return true;
+}
+
+// Destination-private spool: preparation never opens/truncates the source job
+// or publishes a host output. The caller transfers ownership only at install.
+static bool StagePrinterOutputJob(const std::string &bytes,
+                                 std::unique_ptr<FILE,decltype(&fclose)> &file,
+                                 std::string &prefix,uint16_t &counter) {
+    if(bytes.size()<6 || bytes.compare(0,5,"PJo01") || uint8_t(bytes[5])>1)return false;
+    if(!bytes[5]){
+        if(bytes.size()!=6)return false;
+        // Successful absent-state preparation replaces an earlier staged job,
+        // just as live preparation does; malformed input never touches it.
+        file.reset();prefix.clear();counter=0;return true;
+    }
+    if(bytes.size()<8)return false;
+    std::string stagedPrefix=bytes.substr(8);
+    const uint16_t stagedCounter=uint16_t(uint8_t(bytes[6])) | uint16_t(uint8_t(bytes[7]))<<8;
+    std::unique_ptr<FILE,decltype(&fclose)> staged(tmpfile(),fclose);
+    if(!staged)return false;
+    if(fwrite(stagedPrefix.data(),1,stagedPrefix.size(),staged.get())!=stagedPrefix.size() ||
+       fflush(staged.get()) || ferror(staged.get()))return false;
+    prefix.swap(stagedPrefix);counter=stagedCounter;file.swap(staged);
+    return true;
+}
+
+bool CPrinter::checkpointOutputConfig(std::string &bytes) const {
+    if(outputHandle && (!postScriptJobTracked || !output || strcasecmp(output,"ps") || !multipageOutput))return false;
+    std::string captured("POc01",5);
+    captured.push_back(char(output!=nullptr));captured.push_back(char(multipageOutput));
+    if(output)captured+=output;
+    bytes.swap(captured);return true;
+}
+
+bool CPrinter::restoreOutputConfig(const std::string &bytes,bool apply) {
+    if(outputHandle || bytes.size()<7 || bytes.compare(0,5,"POc01") ||
+       uint8_t(bytes[5])>1 || uint8_t(bytes[6])>1 ||
+       (!bytes[5] && bytes.size()!=7) || bytes.find('\0',7)!=std::string::npos)return false;
+    std::shared_ptr<std::string> method;
+    if(bytes[5])method=std::make_shared<std::string>(bytes.substr(7));
+    if(apply){
+        checkpointOutputMethod.swap(method);
+        output=checkpointOutputMethod?&(*checkpointOutputMethod)[0]:nullptr;
+        multipageOutput=bytes[6]!=0;
+    }
+    return true;
+}
+
+bool CPrinter::checkpointStateCore(std::string &bytes) const {
+    std::string logical,resources,config,future,job;
+    if(!checkpointLogical(logical) || !checkpointOutputConfig(config) ||
+       !checkpointResources(resources) || !checkpointFutureFonts(future) || !checkpointOutputJob(job) ||
+       logical.size()>UINT32_MAX || config.size()>UINT32_MAX || future.size()>UINT32_MAX || job.size()>UINT32_MAX)return false;
+    std::string output("PSc04",5);
+    for(unsigned shift=0;shift<32;shift+=8)output.push_back(char(uint32_t(logical.size())>>shift));
+    output+=logical;
+    for(unsigned shift=0;shift<32;shift+=8)output.push_back(char(uint32_t(config.size())>>shift));
+    output+=config;
+    for(unsigned shift=0;shift<32;shift+=8)output.push_back(char(uint32_t(future.size())>>shift));
+    output+=future;
+    for(unsigned shift=0;shift<32;shift+=8)output.push_back(char(uint32_t(job.size())>>shift));
+    output+=job;output+=resources;bytes.swap(output);return true;
+}
+
+bool CPrinter::restoreStateCore(const std::string &bytes,bool apply) {
+    // In-place adapter cannot overwrite a live FILE or its pending cleanup
+    // locator. The service uses a detached engine and owns safe replacement;
+    // accepting here would leak/discard the current resource before settlement.
+    if(outputHandle || !postScriptCleanupPath.empty())return false;
+    if(bytes.size()<9 || bytes.compare(0,5,"PSc04"))return false;
+    uint32_t length=0;
+    for(unsigned shift=0;shift<32;shift+=8)length|=uint32_t(uint8_t(bytes[5+shift/8]))<<shift;
+    if(length>bytes.size()-9)return false;
+    const auto logical=bytes.substr(9,length);
+    size_t at=9+size_t(length);
+    if(bytes.size()-at<4)return false;
+    uint32_t configSize=0;
+    for(unsigned shift=0;shift<32;shift+=8)configSize|=uint32_t(uint8_t(bytes[at++]))<<shift;
+    if(configSize>bytes.size()-at)return false;
+    const auto config=bytes.substr(at,configSize);at+=configSize;
+    if(bytes.size()-at<4)return false;
+    uint32_t futureSize=0;
+    for(unsigned shift=0;shift<32;shift+=8)futureSize|=uint32_t(uint8_t(bytes[at++]))<<shift;
+    if(futureSize>bytes.size()-at)return false;
+    const auto future=bytes.substr(at,futureSize);at+=futureSize;
+    if(bytes.size()-at<4)return false;
+    uint32_t jobSize=0;
+    for(unsigned shift=0;shift<32;shift+=8)jobSize|=uint32_t(uint8_t(bytes[at++]))<<shift;
+    if(jobSize>bytes.size()-at)return false;
+    const auto job=bytes.substr(at,jobSize),resources=bytes.substr(at+jobSize);
+    // Detached bank staging must not replace the live bank during preflight.
+    std::shared_ptr<std::vector<std::string>> stagedBank;
+
+    if(!restoreOutputConfig(config,false))return false;
+    // Retain the staged method allocation until the no-fail ownership transfer;
+    // do not call the allocating public adapter after logical mutation.
+    std::shared_ptr<std::string> method;
+    if(config[5])method=std::make_shared<std::string>(config.substr(7));
+    if(!restoreLogical(logical,false) || resources.size()<9 || resources.compare(0,5,"PRs01"))return false;
+    uint32_t size=0;
+    for(unsigned shift=0;shift<32;shift+=8)size|=uint32_t(uint8_t(resources[5+shift/8]))<<shift;
+    if(size>resources.size()-9)return false;
+    const auto pixels=resources.substr(9,size),font=resources.substr(9+size);
+    std::unique_ptr<SDL_Surface,decltype(&SDL_FreeSurface)> stagedPage(nullptr,SDL_FreeSurface);
+    PrinterFontStage stagedFont;
+    if(!StagePrinterPage(pixels,true,stagedPage) || !StagePrinterFont(font,FTlib,stagedFont))return false;
+    if(!StagePrinterFutureFonts(future,FTlib,stagedBank))return false;
+    std::unique_ptr<FILE,decltype(&fclose)> stagedJob(nullptr,fclose);
+    std::string stagedPrefix;uint16_t stagedCounter=0;
+    if(!StagePrinterOutputJob(job,stagedJob,stagedPrefix,stagedCounter))return false;
+    if(stagedJob && (!config[6] || !method || strcasecmp(method->c_str(),"ps")))return false;
+    if(!apply)return true;
+    // restoreLogical completes allocations/preflight before its first assignment.
+    // Native resources are already staged: after logical mutation only no-fail
+    // ownership transfers/destruction remain. No second native construction.
+    if(!restoreLogical(logical,true))return false;
+    postScriptJobBytes.swap(stagedPrefix);multiPageCounter=stagedCounter;
+    postScriptJobPrivate=bool(stagedJob);postScriptJobTracked=bool(stagedJob);
+    outputHandle=stagedJob.release();
+    checkpointFutureFontBank.swap(stagedBank);
+    checkpointOutputMethod.swap(method);
+    output=checkpointOutputMethod?&(*checkpointOutputMethod)[0]:nullptr;
+    multipageOutput=config[6]!=0;
+    SDL_Surface *old=page;page=stagedPage.release();
+    if(curFont)FT_Done_Face(curFont);
+    curFont=stagedFont.face.release();checkpointFontBytes.swap(stagedFont.backing);
+    if(old)SDL_FreeSurface(old);
+    return true;
+}
+
+bool CPrinter::checkpointHandshake(std::string &bytes) const {
+    std::string output("PA01",4);
+    output.push_back(char(charRead));output.push_back(char(autoFeed));
+    bytes.swap(output);return true;
+}
+
+bool CPrinter::restoreHandshake(const std::string &bytes,bool apply) {
+    if(bytes.size()!=6 || bytes.compare(0,4,"PA01") ||
+       uint8_t(bytes[4])>1 || uint8_t(bytes[5])>1)return false;
+    if(apply){charRead=bytes[4]!=0;autoFeed=bytes[5]!=0;}
+    return true;
+}
+
 void CPrinter::setAutofeed(bool feed)
 {
 	autoFeed = feed;
@@ -2036,7 +2903,7 @@ void CPrinter::doAction(const char *fname) {
     }
 }
 
-void CPrinter::outputPage() 
+bool CPrinter::outputPage()
 {
 	char fname[512];
 
@@ -2089,7 +2956,7 @@ void CPrinter::outputPage()
 
 			if (StartDoc(printerDC, &docinfo)<=0) {
                 LOG_MSG("PRINTER: Cannot start print.");
-                return;
+                return false;
             }
 			multiPageCounter = 1;
 		}
@@ -2097,7 +2964,7 @@ void CPrinter::outputPage()
 		if (StartPage(printerDC) < 0)
         {
 			LOG_MSG("PRINTER: Cannot start page.");
-			return;
+			return false;
 		}
 
         // Create a memory DC for the printer bitmap
@@ -2120,7 +2987,7 @@ void CPrinter::outputPage()
             LOG_MSG("PRINTER: CreateDIBSection failed");
             DeleteDC(memHDC);
             EndPage(printerDC);
-            return;
+            return false;
         }
 
         if(!oldBitmap) {
@@ -2128,7 +2995,7 @@ void CPrinter::outputPage()
             DeleteObject(bitmap);
             DeleteDC(memHDC);
             EndPage(printerDC);
-            return;
+            return false;
         }
 
         if(SDL_LockSurface(page) != 0) {
@@ -2137,7 +3004,7 @@ void CPrinter::outputPage()
             DeleteObject(bitmap);
             DeleteDC(memHDC);
             EndPage(printerDC);
-            return;
+            return false;
         }
 
         for(int y = 0; y < page->h; y++) {
@@ -2215,21 +3082,21 @@ void CPrinter::outputPage()
 		if (!fp) 
 		{
 			LOG(LOG_MISC,LOG_ERROR)("PRINTER: Can't open file %s for printer output", fname);
-			return;
+			return false;
 		}
 
 		/* First try to allocate the png structures */
 		png_ptr = png_create_write_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL);
         if(!png_ptr) {
             fclose(fp);
-            return;
+            return false;
         }
 		info_ptr = png_create_info_struct(png_ptr);
 		if (!info_ptr)
         {
 			png_destroy_write_struct(&png_ptr, (png_infopp)NULL);
             fclose(fp);
-            return;
+            return false;
 		}
 
 		/* Finalize the initing of png library */
@@ -2251,7 +3118,7 @@ void CPrinter::outputPage()
             LOG_MSG("PRINTER: SDL_LockSurface failed");
             png_destroy_write_struct(&png_ptr, &info_ptr);
             fclose(fp);
-            return;
+            return false;
         }
 
         const int width = page->w;
@@ -2336,6 +3203,10 @@ void CPrinter::outputPage()
 #endif
 	else if (strcasecmp(output, "ps") == 0)
 	{
+        // Acquire pixels before creating/appending host output or advancing the
+        // job counter. A failed native lock must not emit a partial page.
+        if(SDL_LockSurface(page)!=0){LOG_MSG("PRINTER: SDL_LockSurface failed");return false;}
+        if(!materializeOutputJob()){SDL_UnlockSurface(page);return false;}
 		FILE* psfile = NULL;
 		
 		// Continue postscript file?
@@ -2354,29 +3225,33 @@ void CPrinter::outputPage()
 			if (!psfile) 
 			{
 				LOG(LOG_MISC,LOG_ERROR)("PRINTER: Can't open file %s for printer output", fname);
-				return;
+                SDL_UnlockSurface(page);
+				return false;
 			}
 
+            // A new job starts at this owner boundary. Previously emitted jobs
+            // are not replayed; capture only retains this in-flight byte prefix.
+            postScriptJobBytes.clear();postScriptJobTracked=true;
 			// Print header
-			fprintf(psfile, "%%!PS-Adobe-3.0\n");
-			fprintf(psfile, "%%%%Pages: (atend)\n");
-			fprintf(psfile, "%%%%BoundingBox: 0 0 %i %i\n", (uint16_t)(defaultPageWidth * 72), (uint16_t)(defaultPageHeight * 72));
-			fprintf(psfile, "%%%%Creator: DOSBox-X Virtual Printer\n");
-			fprintf(psfile, "%%%%DocumentData: Clean7Bit\n");
-			fprintf(psfile, "%%%%LanguageLevel: 2\n");
-			fprintf(psfile, "%%%%EndComments\n");
+			writePostScript(psfile, "%%!PS-Adobe-3.0\n");
+			writePostScript(psfile, "%%%%Pages: (atend)\n");
+			writePostScript(psfile, "%%%%BoundingBox: 0 0 %i %i\n", (uint16_t)(defaultPageWidth * 72), (uint16_t)(defaultPageHeight * 72));
+			writePostScript(psfile, "%%%%Creator: DOSBox-X Virtual Printer\n");
+			writePostScript(psfile, "%%%%DocumentData: Clean7Bit\n");
+			writePostScript(psfile, "%%%%LanguageLevel: 2\n");
+			writePostScript(psfile, "%%%%EndComments\n");
 			multiPageCounter = 1;
 		}
 
-		fprintf(psfile, "%%%%Page: %i %i\n", multiPageCounter, multiPageCounter);
-		fprintf(psfile, "%i %i scale\n", (uint16_t)(defaultPageWidth * 72), (uint16_t)(defaultPageHeight * 72));
-		fprintf(psfile, "%i %i 8 [%i 0 0 -%i 0 %i]\n", page->w, page->h, page->w, page->h, page->h);
-		fprintf(psfile, "currentfile\n");
-		fprintf(psfile, "/ASCII85Decode filter\n");
-		fprintf(psfile, "/RunLengthDecode filter\n");
-		fprintf(psfile, "image\n");
+		writePostScript(psfile, "%%%%Page: %i %i\n", multiPageCounter, multiPageCounter);
+		writePostScript(psfile, "%i %i scale\n", (uint16_t)(defaultPageWidth * 72), (uint16_t)(defaultPageHeight * 72));
+		writePostScript(psfile, "%i %i 8 [%i 0 0 -%i 0 %i]\n", page->w, page->h, page->w, page->h, page->h);
+		writePostScript(psfile, "currentfile\n");
+		writePostScript(psfile, "/ASCII85Decode filter\n");
+		writePostScript(psfile, "/RunLengthDecode filter\n");
+		writePostScript(psfile, "image\n");
 
-		SDL_LockSurface(page);
+
 
 		uint32_t pix = 0;
 		uint32_t numpix = page->h * page->w;
@@ -2422,7 +3297,8 @@ void CPrinter::outputPage()
 
 		SDL_UnlockSurface(page);
 
-		fprintf(psfile, "showpage\n");
+		writePostScript(psfile, "showpage\n");
+        if(ferror(psfile))postScriptJobTracked=false;
 
 		if (multipageOutput)
 		{
@@ -2431,8 +3307,8 @@ void CPrinter::outputPage()
 		}
 		else
 		{
-			fprintf(psfile, "%%%%Pages: 1\n");
-			fprintf(psfile, "%%%%EOF\n");
+			writePostScript(psfile, "%%%%Pages: 1\n");
+			writePostScript(psfile, "%%%%EOF\n");
 			fclose(psfile);
 			outputHandle = NULL;
 			doAction(fname);
@@ -2445,6 +3321,7 @@ void CPrinter::outputPage()
 		SDL_SaveBMP(page, fname);
 		doAction(fname);
 	}
+    return true;
 }
 
 void CPrinter::fprintASCII85(FILE* f, uint16_t b)
@@ -2461,11 +3338,11 @@ void CPrinter::fprintASCII85(FILE* f, uint16_t b)
 			// Deal with special case
 			if (num == 0 && b != 257)
 			{
-				fprintf(f, "z");
+				writePostScript(f, "z");
 				if (++ASCII85CurCol >= 79)
 				{
 					ASCII85CurCol = 0;
-					fprintf(f, "\n");
+					writePostScript(f, "\n");
 				}
 			}
 			else
@@ -2480,15 +3357,15 @@ void CPrinter::fprintASCII85(FILE* f, uint16_t b)
 
 				// Make sure a line never starts with a % (which may be mistaken as start of a comment)
 				if (ASCII85CurCol == 0 && buffer[0] == '%')
-					fprintf(f, " ");
+					writePostScript(f, " ");
 				
 				for (int i = 0; i < ((b != 257) ? 5 : ASCII85BufferPos + 1); i++)
 				{
-					fprintf(f, "%c", buffer[i]);
+					writePostScript(f, "%c", buffer[i]);
 					if (++ASCII85CurCol >= 79)
 					{
 						ASCII85CurCol = 0;
-						fprintf(f, "\n");
+						writePostScript(f, "\n");
 					}
 				}
 			}
@@ -2508,20 +3385,53 @@ void CPrinter::fprintASCII85(FILE* f, uint16_t b)
 			fprintASCII85(f, 257);
 		}
 
-		fprintf(f, "~");
-		fprintf(f, ">\n");
+		writePostScript(f, "~");
+		writePostScript(f, ">\n");
 	}
+}
+
+// Publication is deferred to a normal output consumer, never archive install.
+// Destination naming is resolved there; no source host filename/handle is reused.
+bool CPrinter::materializeOutputJob() {
+    if(!postScriptJobPrivate)return true;
+    if(!outputHandle || !postScriptJobTracked)return false;
+    // Failed cleanup is an outstanding owned effect, not permission to choose
+    // another name and leak the partial output. Retry only its exact locator.
+    if(!postScriptCleanupPath.empty()){
+        if(remove(postScriptCleanupPath.c_str()))return false;
+        postScriptCleanupPath.clear();
+    }
+    char name[CROSS_LEN];findNextName("doc",".ps",name);
+    // Allocate the receipt before creating a file. No allocating bookkeeping
+    // after a failed write/unlink can erase the path of that effect.
+    std::string ownedPath(name);
+    FILE *destination=fopen(name,"w+bx");
+    if(!destination)return false;
+    postScriptCleanupPath.swap(ownedPath);
+    const bool ok=fwrite(postScriptJobBytes.data(),1,postScriptJobBytes.size(),destination)==postScriptJobBytes.size() &&
+                  !fflush(destination) && !ferror(destination);
+    if(!ok){
+        fclose(destination);
+        if(!remove(postScriptCleanupPath.c_str()))postScriptCleanupPath.clear();
+        else LOG_MSG("PRINTER: pending output cleanup failed: %s",postScriptCleanupPath.c_str());
+        return false;
+    }
+    postScriptCleanupPath.clear();
+    fclose(static_cast<FILE*>(outputHandle));outputHandle=destination;
+    postScriptJobPrivate=false;
+    return true;
 }
 
 void CPrinter::finishMultipage()
 {
+    if(!materializeOutputJob())return;
 	if (outputHandle != NULL)
 	{
 		if (strcasecmp(output, "ps") == 0)
 		{
 			FILE* psfile = (FILE*)outputHandle;
-			fprintf(psfile, "%%%%Pages: %i\n", multiPageCounter);
-			fprintf(psfile, "%%%%EOF\n");
+			writePostScript(psfile, "%%%%Pages: %i\n", multiPageCounter);
+			writePostScript(psfile, "%%%%EOF\n");
 			fclose(psfile);
 		}
 		else if (strcasecmp(output, "printer") == 0)
@@ -2571,6 +3481,138 @@ void PRINTER_writedata(Bitu port,Bitu val,Bitu iolen)
 	dataregister = (uint8_t)val;
 }
 uint8_t controlreg = 0x04;
+
+bool PRINTER_CheckpointState(std::string &bytes,bool capture,bool apply) {
+    try {
+    // Capture is read-only. A private imported spool has no external job to
+    // finish, so replacement safely destroys it after all staging succeeds.
+    // Materialized host jobs/pending cleanup effects still require settlement.
+    if(!capture && defaultPrinter && !defaultPrinter->canReplaceOutput())return false;
+    if(capture){
+        std::string service,engine;
+        if(!PRINTER_CheckpointService(service,true,false) || service.size()>UINT32_MAX ||
+           (defaultPrinter && !defaultPrinter->checkpointStateCore(engine)))return false;
+        std::string out("PSt01",5);
+        for(unsigned shift=0;shift<32;shift+=8)out.push_back(char(uint32_t(service.size())>>shift));
+        out+=service;out.push_back(char(defaultPrinter!=nullptr));out+=engine;
+        bytes.swap(out);return true;
+    }
+    if(bytes.size()<10 || bytes.compare(0,5,"PSt01"))return false;
+    uint32_t size=0;
+    for(unsigned shift=0;shift<32;shift+=8)size|=uint32_t(uint8_t(bytes[5+shift/8]))<<shift;
+    if(size>bytes.size()-10)return false;
+    auto service=bytes.substr(9,size);
+    const auto present=uint8_t(bytes[9+size]);
+    if(present>1 || (!present && bytes.size()!=10+size_t(size)) ||
+       !PRINTER_CheckpointService(service,false,false))return false;
+    std::unique_ptr<CPrinter> staged;
+    if(present){
+        staged=CPrinter::StageStateCore(bytes.substr(10+size_t(size)));
+        if(!staged)return false;
+    }
+    if(!apply)return true;
+    // Service allocations/preflight finish before its first assignment; native
+    // engine already constructed. Afterwards only pointer transfer/destruction.
+    if(!PRINTER_CheckpointService(service,false,true))return false;
+    CPrinter *old=defaultPrinter;defaultPrinter=staged.release();delete old;
+    return true;
+    } catch(const std::bad_alloc &) {
+        // Capture swaps only completed bytes. Install allocates/stages everything
+        // before service config's first assignment, followed by fixed stores and
+        // native ownership transfer only. Allocation refusal is therefore pre-effect.
+        return false;
+    }
+}
+
+bool PRINTER_PrepareDormant(const std::string &bytes,std::function<bool()> &commit) {
+    // No creation/destruction, font work or output effects at either phase.
+    if(defaultPrinter || bytes.size()<10 || bytes.compare(0,5,"PSt01"))return false;
+    const auto u32=[](const std::string &s,size_t at){
+        uint32_t v=0;for(unsigned i=0;i<4;++i)v|=uint32_t(uint8_t(s[at+i]))<<(8*i);return v;
+    };
+    const auto n=u32(bytes,5);
+    if(n!=bytes.size()-10 || bytes.back()!=0)return false;
+    const auto service=bytes.substr(9,n);
+    if(service.size()<5 || service.compare(0,5,"PSs01"))return false;
+    std::string parts[3];size_t at=5;
+    for(auto &part:parts){
+        if(service.size()-at<4)return false;
+        const auto length=u32(service,at);at+=4;
+        if(length>service.size()-at)return false;
+        part=service.substr(at,length);at+=length;
+    }
+    if(at!=service.size() || !PRINTER_CheckpointInput(parts[1],false,false) ||
+       !PRINTER_CheckpointLatches(parts[2],false,false))return false;
+    std::string config;
+    if(!PRINTER_CheckpointConfig(config,true,false) || parts[0]!=config)return false;
+    // Keep exact native configuration for allocation-free revalidation. Paths
+    // are local resources, not rewritten by a load of dormant service history.
+    const auto dpi=confdpi,width=confwidth,height=confheight;
+    const auto timeout=printer_timout;
+    const auto multipage=confmultipageOutput,hide=shellhide;
+    const auto dbcs=printdbcs;
+    const std::string method(confoutputDevice),doc=document_path,font=font_path,
+                      dev=device,out=actstd,err=acterr;
+    const auto tick=u32(parts[1],4);
+    const auto input=parts[1],latches=parts[2];
+    commit=[=]() mutable {
+        if(defaultPrinter || confdpi!=dpi || confwidth!=width || confheight!=height ||
+           printer_timout!=timeout || confmultipageOutput!=multipage || shellhide!=hide ||
+           printdbcs!=dbcs || method!=confoutputDevice || doc!=document_path ||
+           font!=font_path || dev!=device || out!=actstd || err!=acterr)return false;
+        lasttick=tick;lastchar=uint8_t(input[8]);last2=uint8_t(input[9]);last3=uint8_t(input[10]);
+        lastlead=input[11]!=0;lastbox=input[12]!=0;box2=input[13]!=0;box3=input[14]!=0;
+        dataregister=uint8_t(latches[4]);controlreg=uint8_t(latches[5]);timeout_dirty=latches[6]!=0;
+        return true;
+    };
+    return true;
+}
+
+bool PRINTER_CheckpointService(std::string &bytes,bool capture,bool apply) {
+    using Adapter=bool(*)(std::string&,bool,bool);
+    const Adapter adapters[]={PRINTER_CheckpointConfig,PRINTER_CheckpointInput,PRINTER_CheckpointLatches};
+    std::string children[3];
+    if(capture){
+        std::string out("PSs01",5);
+        for(unsigned i=0;i<3;++i){
+            if(!adapters[i](children[i],true,false) || children[i].size()>UINT32_MAX)return false;
+            for(unsigned shift=0;shift<32;shift+=8)out.push_back(char(uint32_t(children[i].size())>>shift));
+            out+=children[i];
+        }
+        bytes.swap(out);return true;
+    }
+    if(bytes.size()<5 || bytes.compare(0,5,"PSs01"))return false;
+    size_t at=5;
+    for(unsigned i=0;i<3;++i){
+        if(bytes.size()-at<4)return false;
+        uint32_t size=0;
+        for(unsigned shift=0;shift<32;shift+=8)size|=uint32_t(uint8_t(bytes[at++]))<<shift;
+        if(size>bytes.size()-at)return false;
+        children[i]=bytes.substr(at,size);at+=size;
+        if(!adapters[i](children[i],false,false))return false;
+    }
+    if(at!=bytes.size())return false;
+    // Config allocates before its own assignments; input/latches are fixed stores.
+    // All child strings allocated above. No event or device-register replay.
+    if(apply)for(unsigned i=0;i<3;++i)
+        if(!adapters[i](children[i],false,true))E_Exit("Printer service admission lost after mutation");
+    return true;
+}
+
+bool PRINTER_CheckpointLatches(std::string &bytes,bool capture,bool apply) {
+    if(capture){
+        std::string output("PR01",4);
+        output.push_back(char(dataregister));output.push_back(char(controlreg));
+        output.push_back(char(timeout_dirty));bytes.swap(output);return true;
+    }
+    if(bytes.size()!=7 || bytes.compare(0,4,"PR01") || uint8_t(bytes[6])>1)return false;
+    if(apply){
+        dataregister=uint8_t(bytes[4]);controlreg=uint8_t(bytes[5]);
+        timeout_dirty=bytes[6]!=0;
+    }
+    return true;
+}
+
 
 Bitu PRINTER_readstatus(Bitu port,Bitu iolen)
 {
@@ -2649,6 +3691,10 @@ static void PRINTER_EventHandler(Bitu param)
 		FormFeed(true);
 	}
 }
+
+// PIC owns queue clocks/order; printer owns the callback's semantic identity.
+void *PRINTER_EventHandler_PIC_Event = reinterpret_cast<void*>(PRINTER_EventHandler);
+bool PRINTER_CheckpointEventValue(Bitu value) { return value==0; }
 
 void PRINTER_writecontrol(Bitu port,Bitu val,Bitu iolen)
 {

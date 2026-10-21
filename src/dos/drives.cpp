@@ -629,3 +629,16 @@ void POD_Load_DOS_DriveManager( std::istream& stream )
 {
 	DriveManager::LoadState(stream);
 }
+
+// Plain mounted directories have no media carousel. Prove the actual manager
+// contains no hidden alternate disk/position rather than serialize host pointers.
+bool DriveManager::CheckpointState(uint8_t &selected,bool apply) {
+    if(currentDrive<0 || currentDrive>=DOS_DRIVES || (apply && selected>=DOS_DRIVES))return false;
+    for(unsigned i=0;i<DOS_DRIVES;i++) {
+        const auto &entry=driveInfos[i];
+        if(entry.currentDisk || entry.disks.size()>1 ||
+           (!entry.disks.empty() && entry.disks[0]!=Drives[i]))return false;
+    }
+    if(apply)currentDrive=selected;else selected=static_cast<uint8_t>(currentDrive);
+    return true;
+}

@@ -47,6 +47,9 @@ public:
 	uint8_t lastChar = 0;				// used to save the previous character to decide whether to add LF
 	const uint16_t* codepage_ptr; // pointer to the translation codepage if not null
 
+	bool describeCheckpointOwner(SaveState::FileMachineOwner &) const;
+	bool checkpointLatches(std::string &) const;
+	bool restoreLatches(const std::string &,bool apply);
 	bool OpenFile();
 	
 	bool ack_polarity = false;
@@ -71,4 +74,9 @@ public:
 	virtual void handleUpperEvent(uint16_t type) override;
 };
 
+bool FILELPT_CheckpointActionPrefix(std::string &,bool capture,bool apply);
+
+
+#include <functional>
+bool FILELPT_PrepareActionPrefix(const std::string &,std::function<bool()> &);
 #endif	// include guard

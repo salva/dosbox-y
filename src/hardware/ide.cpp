@@ -1,3 +1,5 @@
+#include <vector>
+#include <utility>
 /*
  *  IDE ATA/ATAPI and controller emulation for DOSBox-X
  *  Copyright (C) 2012-2022 Jonathan Campbell
@@ -5424,3 +5426,12 @@ void DOS_EnableDriveIDEMenu(unsigned int idx,unsigned char ms) {
 	}
 }
 
+
+// Stable strict IO02 handler identities; no native pointers enter archive.
+void IO_CheckpointRegistry_src_hardware_ide_cpp(std::vector<std::pair<IO_ReadHandler*,uint16_t>> &reads,
+        std::vector<std::pair<IO_WriteHandler*,uint16_t>> &writes) {
+    reads.push_back({ide_altio_r,4});
+    reads.push_back({ide_baseio_r,5});
+    writes.push_back({ide_baseio_w,5});
+    writes.push_back({ide_altio_w,6});
+}

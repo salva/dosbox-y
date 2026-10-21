@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <cstring>
 #include <ios>
+#include <stdio.h>
 #include <list>
 #include <vector>
 #include <fstream>
@@ -45,6 +46,17 @@ using namespace std;
 #include "debug.h"
 #if defined(C_DOSBOX_AGENT)
 #include "agent/agent_bridge.h"
+#endif
+#include "debug_common.h"
+static NativeDebug::Attachment command_attachment;
+static NativeDebug::Attachment instrumentation_attachment;
+#include "native_control_owner.h"
+#include <chrono>
+#if C_DEBUG_LUA
+#include "debug_lua.h"
+#include "live_control.h"
+#include "machine_service.h"
+#include <assert.h>
 #endif
 #include "cross.h" //snprintf
 #include "fpu_state.h"
@@ -343,6 +355,15 @@ bool	logHeavy	= false;
 
 
 
+// Read-only instrumentation admission witness. Never cancels retained tracing.
+bool Debugger_TraceActive() {
+#if C_HEAVY_DEBUG
+    return cpuLog || logHeavy;
+#else
+    return false;
+#endif
+}
+
 static struct  {
 	uint32_t eax,ebx,ecx,edx,esi,edi,ebp,esp,eip;
 } oldregs;
@@ -379,6 +400,63 @@ bool IsDebuggerRunwatch(void) {
 
 bool IsDebuggerRunNormal(void) {
     return runnormal;
+}
+
+#if C_DEBUG_LUA
+// Experimental Gate G stop: no public capability until integration gates pass.
+static uint64_t Debugger_LiveHostNow();
+enum class PredicateHold { None, Pending, Unsupported, Propagate, Suppress };
+static PredicateHold predicate_hold = PredicateHold::None;
+static bool predicate_selected = false;
+static MachineService::Owner predicate_owner;
+static DebuggerRegisters predicate_registers;
+static uint64_t predicate_selected_id=0;
+static DebuggerPredicateSummary predicate_summary;
+const DebuggerPredicateSummary &Debugger_PredicateSummary(){return predicate_summary;}
+static void PredicateCount(uint64_t &n){if(n==UINT64_MAX)predicate_summary.overflow=true;else ++n;}
+static void PredicateReceipt(const char *disposition,bool terminal) {
+    predicate_summary.last_valid=true;
+    auto &r=predicate_summary.last;
+    snprintf(r.disposition,sizeof(r.disposition),"%s",disposition);
+    if(terminal){predicate_summary.terminal=r;predicate_summary.terminal_valid=true;}
+}
+
+static Bitu predicate_tick=0;
+static LiveTaskStatus predicate_tasks;
+static uint64_t predicate_hold_start=0;
+static bool predicate_hold_reported=false;
+static MachineService::Denial predicate_denial=MachineService::Denial::None;
+const DebuggerRegisters &Debugger_PredicateRegisters() {return predicate_registers;}
+uint32_t Debugger_PredicateTick() {return uint32_t(predicate_tick);}
+bool Debugger_PredicateTasksUnchanged() {
+    const auto now=GFX_LuaTaskStatus();
+    return predicate_tasks.dispatch_sequence==now.dispatch_sequence && predicate_tasks.pending==now.pending && predicate_tasks.held==now.held &&
+        predicate_tasks.guest_ms==now.guest_ms && predicate_tasks.epoch==now.epoch &&
+        predicate_tasks.cleanup_generation==now.cleanup_generation &&
+        predicate_tasks.cleanup_state==now.cleanup_state && predicate_tasks.lifetime==now.lifetime;
+}
+bool Debugger_PredicateHeld() {return predicate_hold != PredicateHold::None;}
+bool Debugger_PredicatePending() {return predicate_hold == PredicateHold::Pending;}
+void Debugger_PredicateResolved(bool suppress, const char *diagnostic) {
+    assert(Debugger_PredicatePending());
+    if(diagnostic && *diagnostic)LOG_MSG("Breakpoint predicate: %.240s",diagnostic);
+    PredicateCount(predicate_summary.evaluated);
+    snprintf(predicate_summary.last.diagnostic,sizeof(predicate_summary.last.diagnostic),"%s",diagnostic?diagnostic:"");
+    if(diagnostic && *diagnostic)PredicateCount(predicate_summary.failed);
+    predicate_hold = suppress ? PredicateHold::Suppress : PredicateHold::Propagate;
+}
+#endif
+
+static void DEBUG_EnterCommonStoppedState(void)
+{
+	/* Shared debugger-common status transition. Both the normal ncurses
+	 * activation path and the explicit -debug-lua-script startup path use this
+	 * helper for the state read by Debugger_GetStatus().stopped. UI/terminal
+	 * ownership remains outside this helper and stays on the ncurses path only.
+	 */
+	debugging = true;
+	debug_running = false;
+	runnormal = false;
 }
 
 static void SetColor(Bitu test) {
@@ -649,11 +727,15 @@ public:
 	void					SetAddress		(PhysPt adr)				{ location = adr; type = BKPNT_PHYSICAL; };
 	void					SetInt			(uint8_t _intNr, uint16_t ah, uint16_t al)	{ intNr = _intNr; ahValue = ah; alValue = al; type = BKPNT_INTERRUPT; };
 	void					SetOnce			(bool _once)				{ once = _once; };
+	void					SetEnabled		(bool _enabled)			{ enabled = _enabled; };
+	void					SetOwner		(DebuggerBreakpointOwner _owner) { owner = _owner; };
+	void					SetLabel		(const char *_label);
 	void					SetType			(EBreakpoint _type)			{ type = _type; };
 	void					SetValue		(uint8_t value)				{ ahValue = value; };
 	void					SetOther		(uint8_t other)				{ alValue = other; };	
 
 	bool					IsActive		(void)						{ return active; };
+	bool					IsEnabled		(void)					{ return enabled; };
 	void					Activate		(bool _active);
 
 	EBreakpoint				GetType			(void)						{ return type; };
@@ -664,25 +746,50 @@ public:
 	uint8_t					GetIntNr		(void)						{ return intNr; };
 	uint16_t					GetValue		(void)						{ return ahValue; };
 	uint16_t					GetOther		(void)						{ return alValue; };
+	uint64_t					GetId			(void)						{ return id; };
+	DebuggerBreakpointOwner	GetOwner		(void)						{ return owner; };
+    uint64_t GetMachineOwner() const {return machine_owner;}
+    void SetMachineOwner(uint64_t value) {machine_owner=value;}
+	uint64_t					GetHitCount		(void)					{ return hit_count; };
+	const char*				GetLabel		(void)						{ return label; };
+	void					IncrementHitCount(void)				{ ++hit_count; };
 
 	// statics
-	static CBreakpoint*		AddBreakpoint		(uint16_t seg, uint32_t off, bool once);
+	static CBreakpoint*		AddBreakpoint		(uint16_t seg, uint32_t off, bool once, DebuggerBreakpointOwner owner = DebuggerBreakpointOwner::Unknown, bool enabled = true, const char *label = nullptr);
 	static CBreakpoint*		AddIntBreakpoint	(uint8_t intNum, uint16_t ah, uint16_t al, bool once);
 	static CBreakpoint*		AddMemBreakpoint	(uint16_t seg, uint32_t off);
 	static void				DeactivateBreakpoints();
 	static void				ActivateBreakpoints	();
 	static void				ActivateBreakpointsExceptAt(PhysPt adr);
 	static bool				CheckBreakpoint		(uint16_t seg, uint32_t off);
+	static bool				CheckEnabledBreakpoint(uint16_t seg, uint32_t off);
 	static bool				CheckIntBreakpoint	(PhysPt adr, uint8_t intNr, uint16_t ahValue, uint16_t alValue);
 	static CBreakpoint*		FindPhysBreakpoint	(uint16_t seg, uint32_t off, bool once);
+	static bool				HasVisiblePermanentPhysBreakpointAt(PhysPt adr);
+	static DebuggerTempBreakpointResult PrepareRunUntilAddress(const DebuggerAddress &address, uint64_t *temporary_id_out, bool *created_out, bool exclusive);
+	static bool				DeleteInternalTemporaryById(uint64_t id, bool *cleared);
 	static CBreakpoint*		FindOtherActiveBreakpoint(PhysPt adr, CBreakpoint* skip);
 	static bool				IsBreakpoint		(uint16_t seg, uint32_t off);
 	static bool				DeleteBreakpoint	(uint16_t seg, uint32_t off);
 	static bool				DeleteBreakpoint		(CBreakpoint* breakpoint);
 	static bool				DeleteByIndex		(uint16_t index);
+	static bool				DeleteById		(uint64_t id, DebuggerBreakpointOwner requester, bool *cleared);
+    static bool MarkOnce(uint64_t id, DebuggerBreakpointOwner requester);
+    static void DeleteSession(uint64_t session) {
+        for (auto i=BPoints.begin();i!=BPoints.end();) {
+            auto *bp=*i;
+            if (bp->session_owner!=session) {++i;continue;}
+            bp->Activate(false);
+            if (lastTriggered==bp->id) lastTriggered=0;
+            i=BPoints.erase(i);delete bp;
+        }
+    }
+	static uint32_t			DeleteOwned		(DebuggerBreakpointOwner owner);
+    static void RetireMachineOwner(uint64_t token);
+	static DebuggerBreakpointFailure ListVisible(DebuggerBreakpointInfo *items, uint32_t capacity, uint32_t *count_out, bool include_internal);
 	static void				DeleteAll			(void);
 	static void				ShowList			(void);
-	static CBreakpoint*				ConsumeLastTriggered			(void);
+	static uint64_t				ConsumeLastTriggered			(void);
 
 
 private:
@@ -701,9 +808,17 @@ private:
 	// Shared
 	bool		active;
 	bool		once;
+	bool		enabled;
+	uint64_t	id;
+	DebuggerBreakpointOwner owner;
+    uint64_t machine_owner = 0;
+    uint64_t session_owner = instrumentation_attachment.serial;
+	uint64_t	hit_count;
+	char		label[DebuggerBreakpointLabelMax];
 
 	static std::list<CBreakpoint*>	BPoints;
-	static CBreakpoint*	lastTriggered;
+	static uint64_t lastTriggered;
+	static uint64_t next_id;
 #if C_HEAVY_DEBUG
 	friend bool DEBUG_HeavyIsBreakpoint(void);
 #endif
@@ -713,7 +828,12 @@ CBreakpoint::CBreakpoint(void):type(BKPNT_UNKNOWN),location(0),
 #if !C_HEAVY_DEBUG
 oldData(0xCC),
 #endif
-segment(0),offset(0),intNr(0),ahValue(0),alValue(0),active(false),once(false) { }
+segment(0),offset(0),intNr(0),ahValue(0),alValue(0),active(false),once(false),enabled(true),id(0),owner(DebuggerBreakpointOwner::Unknown),hit_count(0),label{} {
+    // Zero is invalid; identities must never wrap and address reuse must not
+    // make a retained adapter handle refer to another breakpoint.
+    if (next_id == UINT64_MAX) E_Exit("Debugger breakpoint identity exhausted");
+    id = next_id++;
+}
 
 void CBreakpoint::Activate(bool _active)
 {
@@ -757,13 +877,24 @@ void CBreakpoint::Activate(bool _active)
 
 // Statics
 std::list<CBreakpoint*> CBreakpoint::BPoints;
-CBreakpoint* CBreakpoint::lastTriggered = nullptr;
+uint64_t CBreakpoint::lastTriggered = 0;
+uint64_t CBreakpoint::next_id = 1;
 
-CBreakpoint* CBreakpoint::AddBreakpoint(uint16_t seg, uint32_t off, bool once)
+void CBreakpoint::SetLabel(const char *_label)
+{
+	label[0] = '\0';
+	if (_label != nullptr)
+		snprintf(label, sizeof(label), "%s", _label);
+}
+
+CBreakpoint* CBreakpoint::AddBreakpoint(uint16_t seg, uint32_t off, bool once, DebuggerBreakpointOwner owner, bool enabled, const char *label)
 {
 	CBreakpoint* bp = new CBreakpoint();
 	bp->SetAddress		(seg,off);
 	bp->SetOnce			(once);
+	bp->SetOwner		(owner == DebuggerBreakpointOwner::Unknown ? (once ? DebuggerBreakpointOwner::Internal : DebuggerBreakpointOwner::Ncurses) : owner);
+	bp->SetEnabled		(enabled);
+	bp->SetLabel		(label);
 	BPoints.push_front	(bp);
 	return bp;
 }
@@ -773,6 +904,7 @@ CBreakpoint* CBreakpoint::AddIntBreakpoint(uint8_t intNum, uint16_t ah, uint16_t
 	CBreakpoint* bp = new CBreakpoint();
 	bp->SetInt			(intNum,ah,al);
 	bp->SetOnce			(once);
+	bp->SetOwner		(once ? DebuggerBreakpointOwner::Internal : DebuggerBreakpointOwner::Ncurses);
 	BPoints.push_front	(bp);
 	return bp;
 }
@@ -782,6 +914,7 @@ CBreakpoint* CBreakpoint::AddMemBreakpoint(uint16_t seg, uint32_t off)
 	CBreakpoint* bp = new CBreakpoint();
 	bp->SetAddress		(seg,off);
 	bp->SetOnce			(false);
+	bp->SetOwner		(DebuggerBreakpointOwner::Ncurses);
 	bp->SetType			(BKPNT_MEMORY);
 	BPoints.push_front	(bp);
 	return bp;
@@ -792,7 +925,8 @@ void CBreakpoint::ActivateBreakpoints()
 	// activate all breakpoints
 	std::list<CBreakpoint*>::iterator i;
 	for (i = BPoints.begin(); i != BPoints.end(); ++i)
-		(*i)->Activate(true);
+		if ((*i)->IsEnabled())
+			(*i)->Activate(true);
 }
 
 void CBreakpoint::DeactivateBreakpoints()
@@ -812,6 +946,8 @@ void CBreakpoint::ActivateBreakpointsExceptAt(PhysPt adr)
 		// Do not activate breakpoints at adr
 		if (bp->GetType() == BKPNT_PHYSICAL && bp->GetLocation() == adr)
 			continue;
+		if (!bp->IsEnabled())
+			continue;
 		bp->Activate(true);
 	}
 }
@@ -825,11 +961,38 @@ bool CBreakpoint::CheckBreakpoint(uint16_t seg, uint32_t off)
 	// Search matching breakpoint
 	for (auto i = BPoints.begin(); i != BPoints.end(); ++i) {
 		CBreakpoint *bp = (*i);
+#if C_DEBUG_LUA
+        if(!Debugger_ExecutionBreakpointEligible(bp->GetId()))continue;
+#endif
 
 		if ((bp->GetType() == BKPNT_PHYSICAL) && bp->IsActive() &&
 		    (bp->GetLocation() == GetAddress(seg, off))) {
+			bp->IncrementHitCount();
+#if C_DEBUG_LUA
+            // Collision inspection is read-only, before one-shot removal.
+            bool collision=false;
+            for(auto other:BPoints)
+                if(other!=bp && Debugger_ExecutionBreakpointEligible(other->GetId()) && other->IsActive() &&
+                   other->GetType()==BKPNT_PHYSICAL && other->GetLocation()==bp->GetLocation())collision=true;
+            predicate_selected = !collision && bp->GetOwner()==DebuggerBreakpointOwner::Lua &&
+                Debugger_LuaPredicateSelect(bp->GetId(),seg,off,bp->GetHitCount());
+            if(predicate_selected) {
+                predicate_selected_id=bp->GetId();predicate_tick=PIC_Ticks;predicate_tasks=GFX_LuaTaskStatus();
+                PredicateCount(predicate_summary.sequence);
+                predicate_summary.last=DebuggerPredicateReceipt{};
+                auto &r=predicate_summary.last;r.sequence=predicate_summary.sequence;
+                r.id=bp->GetId();r.hits=bp->GetHitCount();r.cs=seg;r.ip=off;
+                PredicateReceipt("pending",false);
+            }
+#endif
 			// Found
-			lastTriggered = bp;
+			lastTriggered = bp->GetId();
+			Debugger_RecordBreakpointStop(seg,
+			                             off,
+			                             bp->GetId(),
+			                             bp->GetOwner(),
+			                             bp->GetHitCount(),
+			                             bp->GetLabel());
 			if (bp->GetOnce()) {
 				// delete it, if it should only be used once
 				(BPoints.erase)(i);
@@ -838,7 +1001,11 @@ bool CBreakpoint::CheckBreakpoint(uint16_t seg, uint32_t off)
 			} else {
 				// Also look for once-only breakpoints at this address
 				bp = FindPhysBreakpoint(seg, off, true);
-				if (bp) {
+				if (bp
+#if C_DEBUG_LUA
+                    && Debugger_ExecutionBreakpointEligible(bp->GetId())
+#endif
+                ) {
 					BPoints.remove(bp);
 					bp->Activate(false);
 					delete bp;
@@ -873,12 +1040,46 @@ bool CBreakpoint::CheckBreakpoint(uint16_t seg, uint32_t off)
                     }
 					DEBUG_ShowMsg("DEBUG: Memory breakpoint %s: %04X:%04X - %02X -> %02X\n",(bp->GetType()==BKPNT_MEMORY_PROT)?"(Prot)":"",bp->GetSegment(),bp->GetOffset(),bp->GetValue(),value);
 					bp->SetValue(value);
-					lastTriggered = bp;
+					bp->IncrementHitCount();
+					lastTriggered = bp->GetId();
+					Debugger_RecordBreakpointStop(seg, off, bp->GetId(), bp->GetOwner(),
+					                             bp->GetHitCount(), bp->GetLabel());
 					return true;
 				}
 			}
 		}
 #endif
+	}
+	return false;
+}
+
+bool CBreakpoint::CheckEnabledBreakpoint(uint16_t seg, uint32_t off)
+// Checks if a logical execute breakpoint is enabled and should stop execution
+{
+	if (BPoints.empty()) return false;
+
+	for (auto i = BPoints.begin(); i != BPoints.end(); ++i) {
+		CBreakpoint *bp = (*i);
+#if C_DEBUG_LUA
+        if(!Debugger_ExecutionBreakpointEligible(bp->GetId()))continue;
+#endif
+		if ((bp->GetType() == BKPNT_PHYSICAL) && bp->IsEnabled() &&
+		    (bp->GetLocation() == GetAddress(seg, off))) {
+			bp->IncrementHitCount();
+			lastTriggered = bp->GetId();
+			Debugger_RecordBreakpointStop(seg,
+			                             off,
+			                             bp->GetId(),
+			                             bp->GetOwner(),
+			                             bp->GetHitCount(),
+			                             bp->GetLabel());
+			if (bp->GetOnce()) {
+				(BPoints.erase)(i);
+				bp->Activate(false);
+				delete bp;
+			}
+			return true;
+		}
 	}
 	return false;
 }
@@ -898,7 +1099,11 @@ bool CBreakpoint::CheckIntBreakpoint(PhysPt adr, uint8_t intNr, uint16_t ahValue
 		if ((bp->GetType()==BKPNT_INTERRUPT) && bp->IsActive() && (bp->GetIntNr()==intNr)) {
 			if (((bp->GetValue()==BPINT_ALL) || (bp->GetValue()==ahValue)) && ((bp->GetOther()==BPINT_ALL) || (bp->GetOther()==alValue))) {
 				// Ignore it once ?
-				// Found
+				bp->IncrementHitCount();
+				// Freeze the receipt before a once-only interrupt breakpoint is deleted.
+				lastTriggered = bp->GetId();
+				Debugger_RecordBreakpointStop(SegValue(cs), reg_eip, bp->GetId(),
+				                             bp->GetOwner(), bp->GetHitCount(), bp->GetLabel());
 				if (bp->GetOnce()) {
 					// delete it, if it should only be used once
 					(BPoints.erase)(i);
@@ -921,7 +1126,7 @@ void CBreakpoint::DeleteAll()
 		delete bp;
 	}
 	(BPoints.clear)();
-	lastTriggered = nullptr;
+	lastTriggered = 0;
 }
 
 
@@ -934,6 +1139,7 @@ bool CBreakpoint::DeleteByIndex(uint16_t index)
 	for(i=BPoints.begin(); i != BPoints.end(); ++i) {
 		if (nr==index) {
 			bp = (*i);
+			if (lastTriggered == bp->GetId()) lastTriggered = 0;
 			(BPoints.erase)(i);
 			bp->Activate(false);
 			delete bp;
@@ -970,6 +1176,95 @@ CBreakpoint* CBreakpoint::FindPhysBreakpoint(uint16_t seg, uint32_t off, bool on
 	return nullptr;
 }
 
+bool CBreakpoint::HasVisiblePermanentPhysBreakpointAt(PhysPt adr)
+{
+	for (auto i = BPoints.begin(); i != BPoints.end(); ++i) {
+		CBreakpoint* bp = (*i);
+		if (bp->GetType() == BKPNT_PHYSICAL && bp->GetLocation() == adr && !bp->GetOnce() &&
+		    bp->GetOwner() != DebuggerBreakpointOwner::Internal)
+			return true;
+	}
+	return false;
+}
+
+DebuggerTempBreakpointResult CBreakpoint::PrepareRunUntilAddress(const DebuggerAddress &address,
+                                                                  uint64_t *temporary_id_out,
+                                                                  bool *created_out, bool exclusive)
+{
+	if (temporary_id_out != nullptr)
+		*temporary_id_out = 0;
+	if (created_out != nullptr)
+		*created_out = false;
+	if (!address.valid || address.off > 0xffff)
+		return DebuggerTempBreakpointResult::InvalidAddress;
+
+	const PhysPt adr = static_cast<PhysPt>(address.resolved);
+	bool saw_visible_enabled = false;
+	bool saw_visible_disabled = false;
+	bool saw_internal = false;
+
+	for (auto i = BPoints.begin(); i != BPoints.end(); ++i) {
+		CBreakpoint* bp = (*i);
+		if (bp->GetType() != BKPNT_PHYSICAL || bp->GetLocation() != adr)
+			continue;
+		if (bp->GetOnce() || bp->GetOwner() == DebuggerBreakpointOwner::Internal) {
+			saw_internal = true;
+			continue;
+		}
+		if (bp->IsEnabled())
+			saw_visible_enabled = true;
+		else
+			saw_visible_disabled = true;
+	}
+
+	if (saw_internal)
+		return DebuggerTempBreakpointResult::InternalCollision;
+	if (saw_visible_disabled)
+		return DebuggerTempBreakpointResult::DisabledCollision;
+	if (saw_visible_enabled && exclusive)
+        return DebuggerTempBreakpointResult::InternalCollision;
+	if (saw_visible_enabled)
+		return DebuggerTempBreakpointResult::ReusedVisible;
+
+	CBreakpoint* bp = AddBreakpoint(address.seg,
+	                               address.off,
+	                               true,
+	                               DebuggerBreakpointOwner::Internal,
+	                               true,
+	                               "lua-run-until-addr");
+	if (bp == nullptr)
+		return DebuggerTempBreakpointResult::InvalidAddress;
+	if (temporary_id_out != nullptr)
+		*temporary_id_out = bp->GetId();
+	if (created_out != nullptr)
+		*created_out = true;
+	return DebuggerTempBreakpointResult::Created;
+}
+
+bool CBreakpoint::DeleteInternalTemporaryById(uint64_t id, bool *cleared)
+{
+	if (cleared != nullptr)
+		*cleared = false;
+	if (id == 0)
+		return false;
+
+	for (auto i = BPoints.begin(); i != BPoints.end(); ++i) {
+		CBreakpoint* bp = (*i);
+		if (bp->GetId() != id)
+			continue;
+		if (bp->GetOwner() != DebuggerBreakpointOwner::Internal || !bp->GetOnce())
+			return false;
+		if (lastTriggered == id) lastTriggered = 0;
+		(BPoints.erase)(i);
+		bp->Activate(false);
+		delete bp;
+		if (cleared != nullptr)
+			*cleared = true;
+		return true;
+	}
+	return true;
+}
+
 CBreakpoint* CBreakpoint::FindOtherActiveBreakpoint(PhysPt adr, CBreakpoint* skip)
 {
 	std::list<CBreakpoint*>::iterator i;
@@ -989,20 +1284,9 @@ bool CBreakpoint::IsBreakpoint(uint16_t seg, uint32_t off)
 
 bool CBreakpoint::DeleteBreakpoint(uint16_t seg, uint32_t off)
 {
-	CBreakpoint* bp = FindPhysBreakpoint(seg, off, false);
-#if defined(C_DOSBOX_AGENT)
-    return DeleteBreakpoint(bp);
-#else
-    if(bp) {
-        BPoints.remove(bp);
-        delete bp;
-        return true;
-    }
-    return false;
-#endif
+	return DeleteBreakpoint(FindPhysBreakpoint(seg, off, false));
 }
 
-#if defined(C_DOSBOX_AGENT)
 bool CBreakpoint::DeleteBreakpoint(CBreakpoint* breakpoint)
 {
 	if (breakpoint == nullptr)
@@ -1012,21 +1296,234 @@ bool CBreakpoint::DeleteBreakpoint(CBreakpoint* breakpoint)
 			continue;
 		BPoints.erase(it);
 		breakpoint->Activate(false);
-		if (lastTriggered == breakpoint)
-			lastTriggered = nullptr;
+		if (lastTriggered == breakpoint->GetId())
+			lastTriggered = 0;
 		delete breakpoint;
 		return true;
 	}
 	return false;
 }
 
-CBreakpoint* CBreakpoint::ConsumeLastTriggered(void)
+#if defined(C_DOSBOX_AGENT)
+uint64_t CBreakpoint::ConsumeLastTriggered(void)
 {
-	CBreakpoint* result = lastTriggered;
-	lastTriggered = nullptr;
+	const uint64_t result = lastTriggered;
+	lastTriggered = 0;
 	return result;
 }
 #endif // C_DOSBOX_AGENT
+
+bool CBreakpoint::DeleteById(uint64_t id, DebuggerBreakpointOwner requester, bool *cleared)
+{
+	if (cleared != nullptr)
+		*cleared = false;
+	if (id == 0)
+		return false;
+
+	for (auto i = BPoints.begin(); i != BPoints.end(); ++i) {
+		CBreakpoint* bp = (*i);
+		if (bp->GetId() != id)
+			continue;
+		if ((requester == DebuggerBreakpointOwner::Lua || requester == DebuggerBreakpointOwner::Agent) &&
+		    bp->GetOwner() != requester)
+			return false;
+		if (lastTriggered == id) lastTriggered = 0;
+		(BPoints.erase)(i);
+		bp->Activate(false);
+		delete bp;
+		if (cleared != nullptr)
+			*cleared = true;
+		return true;
+	}
+	return true;
+}
+
+void CBreakpoint::RetireMachineOwner(uint64_t token)
+{
+    if (!token) return;
+    for (auto i=BPoints.begin(); i!=BPoints.end();) {
+        CBreakpoint *bp=*i;
+        if (bp->GetOwner()!=DebuggerBreakpointOwner::Agent ||
+            bp->GetMachineOwner()!=token) {++i;continue;}
+        if (lastTriggered==bp->GetId()) lastTriggered=0;
+        i=BPoints.erase(i);
+        bp->Activate(false);
+        delete bp;
+    }
+}
+
+static void DEBUG_ExecutionOwnerDeparting(uint64_t token);
+void DEBUG_AgentTraceOwnerDeparting(uint64_t token);
+void DEBUG_MachineOwnerDeparting(uint64_t token)
+{
+    // Native resources retire on exact machine unwind, irrespective of the
+    // structured-RPC projection (including Failed). Never pump the server here.
+    CBreakpoint::RetireMachineOwner(token);
+    DEBUG_ExecutionOwnerDeparting(token);
+#if C_HEAVY_DEBUG && defined(C_DOSBOX_AGENT)
+    DEBUG_AgentTraceOwnerDeparting(token);
+#endif
+#if C_DEBUG_LUA
+    Debugger_ExecutionOwnerDeparting(token);
+#endif
+}
+
+uint32_t CBreakpoint::DeleteOwned(DebuggerBreakpointOwner owner)
+{
+	uint32_t cleared = 0;
+	for (auto i = BPoints.begin(); i != BPoints.end();) {
+		CBreakpoint* bp = (*i);
+		if (bp->GetOwner() != owner) {
+			++i;
+			continue;
+		}
+		if (lastTriggered == bp->GetId()) lastTriggered = 0;
+		i = (BPoints.erase)(i);
+		bp->Activate(false);
+		delete bp;
+		++cleared;
+	}
+	return cleared;
+}
+
+DebuggerBreakpointFailure CBreakpoint::ListVisible(DebuggerBreakpointInfo *items, uint32_t capacity, uint32_t *count_out, bool include_internal)
+{
+	if (count_out != nullptr)
+		*count_out = 0;
+	if (items == nullptr && capacity != 0)
+		return DebuggerBreakpointFailure::BufferTooSmall;
+
+	uint32_t count = 0;
+	for (auto i = BPoints.begin(); i != BPoints.end(); ++i) {
+		CBreakpoint* bp = (*i);
+		if (bp->GetType() != BKPNT_PHYSICAL)
+			continue;
+		if (!include_internal && bp->GetOwner() == DebuggerBreakpointOwner::Internal)
+			continue;
+		if (!include_internal && bp->GetOnce())
+			continue;
+		if (items != nullptr) {
+			if (count >= capacity)
+				return DebuggerBreakpointFailure::BufferTooSmall;
+
+			DebuggerBreakpointInfo &info = items[count];
+			memset(&info, 0, sizeof(info));
+			info.id = bp->GetId();
+			info.seg = bp->GetSegment();
+			info.off = bp->GetOffset();
+			info.resolved = bp->GetLocation();
+			info.resolved_kind = DebuggerAddressKind::Physical;
+			info.enabled = bp->IsEnabled();
+			info.temporary = bp->GetOnce();
+			info.owner = bp->GetOwner();
+			info.hit_count = bp->GetHitCount();
+			if (bp->GetLabel() != nullptr && bp->GetLabel()[0] != '\0')
+				snprintf(info.label, sizeof(info.label), "%s", bp->GetLabel());
+		}
+		++count;
+	}
+
+	if (count_out != nullptr)
+		*count_out = count;
+	return DebuggerBreakpointFailure::None;
+}
+
+DebuggerBreakpointFailure Debugger_BreakpointSet(const DebuggerAddress &address,
+                                                 const DebuggerBreakpointCreateOptions &options,
+                                                 uint64_t *id_out, NativeDebug::Attachment attachment)
+{
+    if (id_out != nullptr) *id_out = 0;
+    if (!DEBUG_AdmitNativeEffect(attachment)) return DebuggerBreakpointFailure::PermissionDenied;
+	if (!address.valid)
+		return DebuggerBreakpointFailure::InvalidAddress;
+	if (options.temporary)
+		return DebuggerBreakpointFailure::UnsupportedOption;
+	if (address.off > 0xffff)
+		return DebuggerBreakpointFailure::InvalidAddress;
+	if (options.owner == DebuggerBreakpointOwner::Lua &&
+	    CBreakpoint::HasVisiblePermanentPhysBreakpointAt(static_cast<PhysPt>(address.resolved)))
+		return DebuggerBreakpointFailure::Duplicate;
+
+	CBreakpoint* bp = CBreakpoint::AddBreakpoint(address.seg,
+	                                           address.off,
+	                                           false,
+	                                           options.owner,
+	                                           options.enabled,
+	                                           options.label);
+	if (bp == nullptr)
+		return DebuggerBreakpointFailure::InvalidAddress;
+	if (id_out != nullptr)
+		*id_out = bp->GetId();
+	return DebuggerBreakpointFailure::None;
+}
+
+bool CBreakpoint::MarkOnce(uint64_t id, DebuggerBreakpointOwner requester)
+{
+    for(auto bp:BPoints) {
+        if(bp->GetId()!=id)continue;
+        if(bp->GetOwner()!=requester)return false;
+        bp->SetOnce(true);return true;
+    }
+    return false;
+}
+
+bool Debugger_BreakpointOnce(uint64_t id, DebuggerBreakpointOwner requester, NativeDebug::Attachment attachment)
+{
+    if (!DEBUG_AdmitNativeEffect(attachment)) return false;
+    return CBreakpoint::MarkOnce(id,requester);
+}
+
+DebuggerBreakpointFailure Debugger_BreakpointClear(uint64_t id,
+                                                   DebuggerBreakpointOwner requester,
+                                                   bool *cleared_out, NativeDebug::Attachment attachment)
+{
+    if (cleared_out != nullptr) *cleared_out = false;
+    if (!DEBUG_AdmitNativeEffect(attachment)) return DebuggerBreakpointFailure::PermissionDenied;
+	if (id == 0)
+		return DebuggerBreakpointFailure::InvalidId;
+	if (!CBreakpoint::DeleteById(id, requester, cleared_out))
+		return DebuggerBreakpointFailure::PermissionDenied;
+	return DebuggerBreakpointFailure::None;
+}
+
+DebuggerBreakpointFailure Debugger_BreakpointList(DebuggerBreakpointInfo *items,
+                                                  uint32_t capacity,
+                                                  uint32_t *count_out,
+                                                  bool include_internal)
+{
+	return CBreakpoint::ListVisible(items, capacity, count_out, include_internal);
+}
+
+DebuggerBreakpointFailure Debugger_BreakpointClearOwned(DebuggerBreakpointOwner owner,
+                                                        uint32_t *cleared_out, NativeDebug::Attachment attachment)
+{
+    if (cleared_out != nullptr) *cleared_out = 0;
+    if (!DEBUG_AdmitNativeEffect(attachment)) return DebuggerBreakpointFailure::PermissionDenied;
+	const uint32_t cleared = CBreakpoint::DeleteOwned(owner);
+	if (cleared_out != nullptr)
+		*cleared_out = cleared;
+	return DebuggerBreakpointFailure::None;
+}
+
+DebuggerTempBreakpointResult Debugger_PrepareRunUntilAddress(const DebuggerAddress &address,
+                                                             uint64_t *temporary_id_out,
+                                                             bool *created_out, bool exclusive)
+{
+	return CBreakpoint::PrepareRunUntilAddress(address, temporary_id_out, created_out, exclusive);
+}
+
+DebuggerBreakpointFailure Debugger_ClearInternalTemporaryBreakpoint(uint64_t id,
+                                                                   bool *cleared_out)
+{
+	if (cleared_out != nullptr)
+		*cleared_out = false;
+	if (id == 0)
+		return DebuggerBreakpointFailure::InvalidId;
+	if (!CBreakpoint::DeleteInternalTemporaryById(id, cleared_out))
+		return DebuggerBreakpointFailure::PermissionDenied;
+	return DebuggerBreakpointFailure::None;
+}
+
 
 void CBreakpoint::ShowList(void)
 {
@@ -1065,6 +1562,11 @@ bool DEBUG_Breakpoint(void)
 	return true;
 }
 
+bool Debugger_CheckBreakpointAt(uint16_t seg, uint32_t off)
+{
+	return CBreakpoint::CheckEnabledBreakpoint(seg, off);
+}
+
 bool DEBUG_IntBreakpoint(uint8_t intNum)
 {
 	if (inhibit_int_breakpoint) return false; /* or else stepping over INT 21h when BPINT 21h does nothing */
@@ -1076,6 +1578,9 @@ bool DEBUG_IntBreakpoint(uint8_t intNum)
 	return true;
 }
 
+// The sole native execution slot owns only the temporary breakpoint it creates.
+// A visible breakpoint reused by Over is never removed by operation cleanup.
+static uint64_t native_execution_breakpoint=0;
 static bool StepOver()
 {
 	exitLoop = false;
@@ -1086,7 +1591,7 @@ static bool StepOver()
 	if (strstr(dline,"call") || strstr(dline,"int") || strstr(dline,"loop") || strstr(dline,"rep")) {
 		// Don't add a temporary breakpoint if there's already one here
 		if (!CBreakpoint::FindPhysBreakpoint(SegValue(cs), (uint32_t)(reg_eip+size), true))
-			CBreakpoint::AddBreakpoint(SegValue(cs),(uint32_t)(reg_eip+size), true);
+			native_execution_breakpoint=CBreakpoint::AddBreakpoint(SegValue(cs),(uint32_t)(reg_eip+size), true)->GetId();
 		debugging=false;
 
         logBuffSuppressConsole = false;
@@ -1112,23 +1617,28 @@ bool DEBUG_AgentStep(bool over, bool* continued)
 	if (continued == nullptr || !debugging || debug_running)
 		return false;
 
-	DEBUG_AgentClearLastBreakpoint();
-	DrawRegistersUpdateOld();
-	if (over && StepOver()) {
-		mustCompleteInstruction = true;
-		inhibit_int_breakpoint = true;
-		DEBUG_Run(1,false);
-		inhibit_int_breakpoint = false;
-		mustCompleteInstruction = false;
+	if (over) {
+        NativeDebug::Request request;
+        request.frontend=NativeDebug::Frontend::Agent;
+        request.attachment=DEBUG_AttachNativeExecution(request.frontend,0);
+        request.expected=DEBUG_NativeExecutionContext();
+        request.over=true;
+        if (DEBUG_RequestNativeExecution(request)!=NativeDebug::Admission::Accepted) return false;
+        DEBUG_AgentClearLastBreakpoint();
+        DrawRegistersUpdateOld();
 		*continued = true;
 		return true;
 	}
 
+	NativeDebug::Request request;
+	request.frontend=NativeDebug::Frontend::Agent;
+        request.attachment=DEBUG_AttachNativeExecution(request.frontend,0);
+	request.expected=DEBUG_NativeExecutionContext();
+	if (DEBUG_RequestNativeExecution(request)!=NativeDebug::Admission::Accepted) return false;
+	DEBUG_AgentClearLastBreakpoint();
+	DrawRegistersUpdateOld();
 	exitLoop = false;
-	mustCompleteInstruction = true;
-	DEBUG_Run(1,true);
-	mustCompleteInstruction = false;
-	*continued = false;
+	*continued = true;
 	return true;
 }
 
@@ -1137,8 +1647,8 @@ bool DEBUG_AgentResumeAfterTerminate(void)
 	if (!debugging || debug_running)
 		return true;
 
-	// ParseCommand("RUN") always executes one instruction before returning to
-	// the normal loop. TerminateTarget has already restored CS:IP to the
+	// RUN admits a finite first decoder call before returning to the normal
+	// loop. TerminateTarget has already restored CS:IP to the
 	// callback stop trampoline that must be observed by the enclosing
 	// CALLBACK_RunRealInt invocation. Stepping here consumes that trampoline
 	// inside the debugger and strands the synchronous DEBUGBOX command frame.
@@ -1175,12 +1685,15 @@ uint64_t DEBUG_AgentEntryBreakpointSequence(void)
 	return agent_entry_breakpoint_sequence.load(std::memory_order_relaxed);
 }
 
-bool DEBUG_AgentCreateExecutionBreakpoint(uint16_t seg, uint32_t off, bool once, uintptr_t* handle)
+bool DEBUG_AgentCreateExecutionBreakpoint(uint16_t seg, uint32_t off, bool once, uint64_t* handle)
 {
+    if (handle) *handle=0;
+    if (!DEBUG_AdmitNativeEffect(DEBUG_AttachNativeExecution(NativeDebug::Frontend::Agent,0))) return false;
 	if (handle == nullptr || GetAddress(seg,off) == mem_no_address)
 		return false;
-	CBreakpoint* breakpoint = CBreakpoint::AddBreakpoint(seg,off,once);
-	*handle = reinterpret_cast<uintptr_t>(breakpoint);
+	CBreakpoint* breakpoint = CBreakpoint::AddBreakpoint(seg,off,once,DebuggerBreakpointOwner::Agent);
+    if (breakpoint) breakpoint->SetMachineOwner(DOSBOX_MachineServiceOwner().token);
+	*handle = breakpoint ? breakpoint->GetId() : 0;
 	return breakpoint != nullptr;
 }
 
@@ -1188,9 +1701,11 @@ bool DEBUG_AgentCreateMemoryBreakpoint(uint16_t seg,
                                        uint32_t off,
                                        bool protected_mode,
                                        bool linear,
-                                       uintptr_t* handle)
+                                       uint64_t* handle)
 {
 #if C_HEAVY_DEBUG
+    if (handle) *handle=0;
+    if (!DEBUG_AdmitNativeEffect(DEBUG_AttachNativeExecution(NativeDebug::Frontend::Agent,0))) return false;
 	if (handle == nullptr || (protected_mode && linear))
 		return false;
 	const uint64_t address = linear ? static_cast<uint64_t>(off) : GetAddress(seg,off);
@@ -1207,7 +1722,9 @@ bool DEBUG_AgentCreateMemoryBreakpoint(uint16_t seg,
 	else if (linear)
 		breakpoint->SetType(BKPNT_MEMORY_LINEAR);
 	breakpoint->SetValue(value);
-	*handle = reinterpret_cast<uintptr_t>(breakpoint);
+	breakpoint->SetOwner(DebuggerBreakpointOwner::Agent);
+    breakpoint->SetMachineOwner(DOSBOX_MachineServiceOwner().token);
+	*handle = breakpoint->GetId();
 	return true;
 #else
 	(void)seg;
@@ -1219,14 +1736,16 @@ bool DEBUG_AgentCreateMemoryBreakpoint(uint16_t seg,
 #endif
 }
 
-bool DEBUG_AgentDeleteBreakpoint(uintptr_t handle)
+bool DEBUG_AgentDeleteBreakpoint(uint64_t handle)
 {
-	return CBreakpoint::DeleteBreakpoint(reinterpret_cast<CBreakpoint*>(handle));
+    if (!DEBUG_AdmitNativeEffect(DEBUG_AttachNativeExecution(NativeDebug::Frontend::Agent,0))) return false;
+	bool cleared = false;
+	return CBreakpoint::DeleteById(handle, DebuggerBreakpointOwner::Agent, &cleared) && cleared;
 }
 
-uintptr_t DEBUG_AgentConsumeLastBreakpoint(void)
+uint64_t DEBUG_AgentConsumeLastBreakpoint(void)
 {
-	return reinterpret_cast<uintptr_t>(CBreakpoint::ConsumeLastTriggered());
+	return CBreakpoint::ConsumeLastTriggered();
 }
 
 void DEBUG_AgentClearLastBreakpoint(void)
@@ -2193,7 +2712,13 @@ static bool ParseMemoryDumpArguments(char *&found, uint16_t &seg, uint32_t &ofs,
 	return true;
 }
 
+// The text parser is an adapter, not an independent mutation authority.
+// Each ingress supplies its selected attachment; the parser never attaches a
+// frontend implicitly. The native owner validates the held context/lease.
+static NativeDebug::Attachment DEBUG_CommandSession();
 bool ParseCommand(char* str) {
+    if (!DEBUG_AdmitNativeEffect(DEBUG_CommandSession())) return false;
+    if (!NativeControl::diagnosticEffectAllowed()) return false;
     std::string copy_str = str;
     for (auto &c : copy_str) c = toupper(c);
     copy_str += '\0'; /* paranoid */
@@ -2208,6 +2733,12 @@ bool ParseCommand(char* str) {
 	if(next == string::npos) next = command.size();
 	(s_found.erase)(0,next);
 	found = const_cast<char*>(s_found.c_str());
+
+    if (command == "DETACH") {
+        const bool detached=DEBUG_DetachNativeExecution(DEBUG_CommandSession());
+        LOG_MSG("DEBUG: session detach %s",detached ? "complete" : "pending cleanup");
+        return detached;
+    }
 
     if (command == "QUIT") {
         void DoKillSwitch(void);
@@ -2900,76 +3431,25 @@ bool ParseCommand(char* str) {
 		return true;
 	}
 
-	if (command == "VRT") {
-		DEBUG_HaltOnRetrace = true;
-		command = "RUN";
-	}
+    const bool halt_on_retrace=(command == "VRT");
+    if (halt_on_retrace) command = "RUN";
 
-	if (command == "RUN") {
-		DrawRegistersUpdateOld();
-		debug_running = false;
-		debugging=false;
-		DrawCode();
-		DrawInput();
-		logBuffSuppressConsole = false;
-		if (logBuffSuppressConsoleNeedUpdate) {
-			logBuffSuppressConsoleNeedUpdate = false;
-			DEBUG_RefreshPage(0);
-		}
+	if (command == "RUN")
+        return DEBUG_ResumeNativeExecution(NativeDebug::Frontend::Interactive,false,halt_on_retrace,DEBUG_CommandSession());
 
-		Bits DEBUG_NullCPUCore(void);
-
-		inhibit_int_breakpoint = true;
-		DEBUG_Run(1,false);
-		inhibit_int_breakpoint = false;
-		mainMenu.get_item("debugger_rundebug").check(false).refresh_item(mainMenu);
-		mainMenu.get_item("debugger_runnormal").check(true).refresh_item(mainMenu);
-		mainMenu.get_item("debugger_runwatch").check(false).refresh_item(mainMenu);
-
-		DOSBOX_SetNormalLoop();	
-		GFX_SetTitle(-1,-1,-1,is_paused);
-		return true;
-	}
-
-	if (command == "RUNWATCH") {
-		auto oldcore = cpudecoder;
-		runnormal = false;
-		inhibit_int_breakpoint = true;
-		DEBUG_Run(1,true);
-		inhibit_int_breakpoint = false;
-		cpudecoder = oldcore;
-		debug_running = true;
-		debugging = true;
-		CBreakpoint::ActivateBreakpoints();
-		mainMenu.get_item("debugger_rundebug").check(false).refresh_item(mainMenu);
-		mainMenu.get_item("debugger_runnormal").check(false).refresh_item(mainMenu);
-		mainMenu.get_item("debugger_runwatch").check(true).refresh_item(mainMenu);
-		DEBUG_DrawScreen();
-		return true;
-	}
+	if (command == "RUNWATCH")
+        return DEBUG_ResumeNativeExecution(NativeDebug::Frontend::Interactive,true,false,DEBUG_CommandSession());
 
 	if (command == "STEPIN") {
-		/* External single-instruction step-into. Mirrors the KEY_F(11) trace-into
-		 * path so the CPU decoder executes exactly one guest instruction inside
-		 * DEBUG_Run(1,true) and returns before the command response is sent;
-		 * execution therefore stays stopped in the debugger loop. */
-		if (!debugging || debug_running) {
-			DEBUG_ShowMsg("DEBUG: STEPIN requires the debugger to be stopped\n");
-			return false;
-		}
-		exitLoop = false;
-		mustCompleteInstruction = true;
-		DEBUG_Run(1,true);
-		mustCompleteInstruction = false;
-		DEBUG_ShowMsg("DEBUG: STEPIN CS:IP=%04X:%04X AX=%04X BX=%04X CX=%04X DX=%04X\n",
-			SegValue(cs),reg_eip,reg_ax,reg_bx,reg_cx,reg_dx);
-		/* Keep the interactive display truthful after an external step. The
-		 * F10/F11 key handlers refresh it, but an EXEC STEPIN bypasses them and
-		 * check_rescroll has already been consumed, so do it explicitly with the
-		 * existing update routines. */
-		DrawRegistersUpdateOld();
-		DEBUG_DrawScreen();
-		return true;
+        NativeDebug::Request request;
+        request.frontend=NativeDebug::Frontend::Interactive;
+        request.attachment=DEBUG_AttachNativeExecution(request.frontend,0);
+        request.expected=DEBUG_NativeExecutionContext();
+        if (DEBUG_RequestNativeExecution(request)!=NativeDebug::Admission::Accepted) {
+            DEBUG_ShowMsg("DEBUG: STEPIN native execution admission refused\n");
+            return false;
+        }
+        return true; // External bridge defers its wire reply until Poll(result).
 	}
 
 	if (command == "MEMREAD") {
@@ -3126,67 +3606,40 @@ bool ParseCommand(char* str) {
 
 #if C_HEAVY_DEBUG
 
-	if (command == "LOG") { // Create Cpu normal log file
-		cpuLogType = 1;
-		command = "logcode";
-	}
-
-	if (command == "LOGS") { // Create Cpu short log file
-		cpuLogType = 0;
-		command = "logcode";
-	}
-
-	if (command == "LOGL") { // Create Cpu long log file
-		cpuLogType = 2;
-		command = "logcode";
-	}
-
-	if (command == "LOGC") { // Create Cpu coverage log file
-		cpuLogType = 3;
-		command = "logcode";
-	}
-
-	if (command == "logcode") { //Shared code between all logs
-		DEBUG_ShowMsg("DEBUG: Starting log\n");
-		cpuLogFile.open("LOGCPU.TXT");
-		if (!cpuLogFile.is_open()) {
-			DEBUG_ShowMsg("DEBUG: Logfile couldn't be created.\n");
-			return false;
-		}
-		//Initialize log object
-		cpuLogFile << hex << noshowbase << setfill('0') << uppercase;
-		cpuLog = true;
-		cpuLogCounter = (int)GetHexValue(found,found);
-
-		debugging = false;
-		CBreakpoint::ActivateBreakpointsExceptAt(SegPhys(cs)+reg_eip);
-		DOSBOX_SetNormalLoop();	
-		return true;
+	if (command == "LOG" || command == "LOGS" || command == "LOGL" || command == "LOGC") {
+		NativeDebug::Request request;
+        request.attachment=DEBUG_CommandSession();
+		request.expected=DEBUG_NativeExecutionContext();
+		request.resume=true;
+		request.log=true;
+		request.log_type=command=="LOG" ? 1 : command=="LOGL" ? 2 : command=="LOGC" ? 3 : 0;
+		DEBUG_ParseLogArgument(found,request.log_count);
+		return DEBUG_RequestNativeExecution(request)==NativeDebug::Admission::Accepted;
 	}
 
 #endif
 
 	if (command == "INTT") { //trace int.
-		uint8_t intNr = (uint8_t)GetHexValue(found,found);
-		DEBUG_ShowMsg("DEBUG: Tracing INT %02X\n",intNr);
-		CPU_HW_Interrupt(intNr);
-		SetCodeWinStart();
-		return true;
+		uint8_t intNr=0;
+		if (!DEBUG_ParseInterruptArgument(found,intNr)) return false;
+		NativeDebug::Request request;
+        request.attachment=DEBUG_CommandSession();
+		request.expected=DEBUG_NativeExecutionContext();
+		request.action=NativeDebug::Request::Action::TraceInterrupt;
+		request.interrupt=intNr;
+		return DEBUG_RequestNativeExecution(request)==NativeDebug::Admission::Accepted;
 	}
 
 	if (command == "INT") { // start int.
-		uint8_t intNr = (uint8_t)GetHexValue(found,found);
-		DEBUG_ShowMsg("DEBUG: Starting INT %02X\n",intNr);
-		CBreakpoint::AddBreakpoint(SegValue(cs),reg_eip, true);
-		CBreakpoint::ActivateBreakpointsExceptAt(SegPhys(cs)+reg_eip-1);
-		debugging = false;
-		DrawCode();
-        mainMenu.get_item("debugger_rundebug").check(false).refresh_item(mainMenu);
-        mainMenu.get_item("debugger_runnormal").check(true).refresh_item(mainMenu);
-        mainMenu.get_item("debugger_runwatch").check(false).refresh_item(mainMenu);
-		DOSBOX_SetNormalLoop();
-		CPU_HW_Interrupt(intNr);
-		return true;
+		uint8_t intNr=0;
+		if (!DEBUG_ParseInterruptArgument(found,intNr)) return false;
+		NativeDebug::Request request;
+        request.attachment=DEBUG_CommandSession();
+		request.expected=DEBUG_NativeExecutionContext();
+		request.action=NativeDebug::Request::Action::RunInterrupt;
+		request.interrupt=intNr;
+		request.resume=true;
+		return DEBUG_RequestNativeExecution(request)==NativeDebug::Admission::Accepted;
 	}
 
 	if (command == "SELINFO") {
@@ -4431,6 +4884,35 @@ bool ParseCommand(char* str) {
 	return false;
 }
 
+bool DEBUG_ParseInterruptArgument(const char *argument, uint8_t &interrupt)
+{
+    std::vector<char> text(argument,argument+strlen(argument));
+    text.push_back(0);
+    upcase(text.data());
+    char *end=text.data();
+    while (*end==' ' || *end=='\t') ++end;
+    if (!*end) return false;
+    bool parsed=false;
+    const auto value=GetHexValue(end,end,&parsed);
+    while (*end==' ' || *end=='\t') ++end;
+    if (!parsed || *end) return false;
+    // Preserve the debugger parser's byte conversion, including expressions.
+    interrupt=static_cast<uint8_t>(value);
+    return true;
+}
+
+#if C_HEAVY_DEBUG
+void DEBUG_ParseLogArgument(const char *argument, int &count)
+{
+    // Preserve the debugger's existing hexadecimal expression/count semantics.
+    std::string text=argument ? argument : "";
+    for (auto &c:text) c=toupper(static_cast<unsigned char>(c));
+    text.push_back('\0');
+    char *cursor=&text[0];
+    count=static_cast<int>(GetHexValue(cursor,cursor));
+}
+#endif
+
 bool DEBUG_ExecuteCommand(const char* command)
 {
 	if (command == NULL || *command == 0) {
@@ -4446,6 +4928,18 @@ bool DEBUG_ExecuteCommand(const char* command)
 
 	DEBUG_ShowMsg("*** Debugger command not recognized");
 	return false;
+}
+
+bool DEBUG_ExecuteSessionCommand(const char* command, NativeDebug::Attachment attachment)
+{
+    if (!attachment.serial) return false;
+    const auto previous=command_attachment;
+    struct Restore {
+        NativeDebug::Attachment previous;
+        ~Restore(){command_attachment=previous;}
+    } restore{previous};
+    command_attachment=attachment;
+    return DEBUG_ExecuteCommand(command);
 }
 
 char* AnalyzeInstruction(char* inst, bool saveSelector) {
@@ -4719,10 +5213,18 @@ extern "C" INPUT_RECORD * _pdcurses_hax_inputrecord(void);
  *      emulator time used everywhere else in this code,
  *      specifically PIC_TickIndex() and PIC_FullIndex(). */
 int32_t DEBUG_Run(int32_t amount,bool quickexit) {
+    if (!NativeControl::diagnosticEffectAllowed()) return 0;
+    // Also guard native/manual stepping after a Lua decoder return was lost.
+    if (DEBUG_ContinuationUnavailable()) return 0;
+#if C_DEBUG_LUA
+    // Native authorized step/continue releases the current terminal receipt;
+    // automatic predicate suppression is never a terminal release.
+    if(!Debugger_PredicateHeld())predicate_summary.terminal_valid=false;
+#endif
 	skipFirstInstruction = true;
 	CPU_CycleLeft += CPU_Cycles - amount;
 	CPU_Cycles = amount;
-	int32_t ret = (int32_t)(*cpudecoder)();
+	int32_t ret = (int32_t)DOSBOX_DispatchDecoder();
 	if (quickexit) SetCodeWinStart();
 	else {
 		// ensure all breakpoints are activated
@@ -4812,10 +5314,339 @@ static int dbg_getch_vt(void) {
 	return 27;
 }
 #endif
+// Native execution-result tail shared by debugger continuation paths.
+// Retain decoder callbacks here; only the RunMachine return seam consumes them
+// after command/evaluator/service unwind. Negative loop results pass through.
+static NativeDebug::Execution native_execution;
+#if C_HEAVY_DEBUG
+static void DEBUG_CleanupSessionInstrumentation();
+#endif
+void DEBUG_NativeDecoderEntered(void) {native_execution.decoderEntered();}
+// Cleanup belongs to the exact active request, not the frontend projection.
+static void DEBUG_CleanupNativeExecution(const NativeDebug::Request &request) {
+    if (native_execution_breakpoint) {
+        CBreakpoint::DeleteInternalTemporaryById(native_execution_breakpoint,nullptr);
+        native_execution_breakpoint=0;
+    }
+#if C_HEAVY_DEBUG
+    if (request.log && cpuLog) {
+        cpuLogFile.flush();cpuLogFile.close();cpuLog=false;cpuLogCounter=0;
+    }
+#else
+    (void)request;
+#endif
+}
+static void DEBUG_ExecutionOwnerDeparting(uint64_t token) {
+    const auto *request=native_execution.activeRequest();
+    if (request && request->expected.invocation==token)
+        DEBUG_CleanupNativeExecution(*request);
+    native_execution.ownerDeparting(token);
+}
+
+bool DEBUG_NativeExecutionPending(void) {
+    return native_execution.state()==NativeDebug::State::Pending;
+}
+bool DEBUG_NativeExecutionInFlight(void) {
+    return native_execution.state()==NativeDebug::State::Pending ||
+           native_execution.state()==NativeDebug::State::Active;
+}
+NativeDebug::Context DEBUG_NativeExecutionContext(void) {
+    return native_execution.context(DOSBOX_MachineServiceOwner().token);
+}
+const NativeDebug::Result *DEBUG_NativeExecutionResult(NativeDebug::Attachment attachment) {
+    return native_execution.result(attachment);
+}
+static bool DEBUG_HoldNativeExecution(void) {
+    if (!native_execution.activeRequest()) return false;
+    // Stop publication cannot toggle execution, require a tty or apply the
+    // interactive run-on-entry policy. Final notification waits for unwind.
+    CPU_CycleLeft+=CPU_Cycles;
+    CPU_Cycles=0;
+    DEBUG_EnterCommonStoppedState();
+    CBreakpoint::DeactivateBreakpoints();
+    exitLoop=true;
+    Bitu DEBUG_Loop(void);
+    DOSBOX_SetLoop(DEBUG_Loop);
+    return true;
+}
+static uint64_t DEBUG_ExecutionWallMilliseconds() {
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+bool DEBUG_NativeExecutionBudgetExpired(void) {
+    const auto *request=native_execution.activeRequest();
+    if (!request || request->expected.invocation!=DOSBOX_MachineServiceOwner().token)
+        return false;
+    if (!native_execution.budgetExpired(DEBUG_ExecutionWallMilliseconds(),PIC_FullIndex()))
+        return false;
+    DEBUG_HoldNativeExecution();
+    return true;
+}
+bool DEBUG_DetachNativeExecution(NativeDebug::Attachment attachment) {
+    if (!native_execution.close(attachment)) return false;
+    const auto *active=native_execution.activeRequest();
+    if (active && active->attachment.serial==attachment.serial) {
+        // Departure revokes only this attachment's continuing grant; defer
+        // settlement and retirement until the decoder/callback owner unwinds.
+        native_execution.detach(attachment);
+        DEBUG_HoldNativeExecution();
+        return false;
+    }
+    // A live evaluator/state lease is not disposable instrumentation.
+    if (NativeControl::owner().busy()) return false;
+#if C_DEBUG_LUA
+    if (Debugger_PredicateHeld() || !Debugger_LuaSessionCanDetach()) return false;
+#endif
+    CBreakpoint::DeleteSession(attachment.serial);
+    // Parser-owned observations and command input are session resources too.
+    // Keep guest edits, but do not expose an old search/symbol or execute an
+    // old partially typed command after a different debugger attaches.
+    delete MEMFINDInstance;
+    MEMFINDInstance=nullptr;
+    CDebugVar::DeleteAll();
+    histBuff.clear();
+    histBuffPos=histBuff.end();
+    ClearInputLine();
+#if C_HEAVY_DEBUG
+    DEBUG_CleanupSessionInstrumentation();
+#endif
+    if (instrumentation_attachment.serial==attachment.serial) instrumentation_attachment={};
+    return native_execution.detach(attachment);
+}
+bool DEBUG_ReleaseNativeExecutionResult(NativeDebug::Attachment attachment, uint64_t operation) {
+    const auto *result=native_execution.result(attachment);
+    if (!result || result->operation!=operation) return false;
+    return native_execution.release(attachment,operation);
+}
+NativeDebug::Attachment DEBUG_AttachNativeExecution(NativeDebug::Frontend frontend, uint64_t principal) {
+    return native_execution.attach(frontend,principal);
+}
+bool DEBUG_AdmitNativeEffect(NativeDebug::Attachment attachment) {
+    const auto context=DOSBOX_MachineContextAdmission();
+    // Standalone stopped Lua diagnostics predate the machine invocation. They
+    // may use synchronous stopped effects, but this grants no invocation or
+    // checkpoint: queued execution still validates both at enqueue/activation.
+    const bool admitted=native_execution.admits(attachment) && native_execution.canEnqueue() &&
+        debugging && !debug_running &&
+        (context==MachineService::Denial::None || context==MachineService::Denial::NoOwner) &&
+        NativeControl::diagnosticEffectAllowed() && !DEBUG_ContinuationUnavailable();
+    if (admitted) instrumentation_attachment=attachment;
+    return admitted;
+}
+static NativeDebug::Attachment DEBUG_CommandSession() {
+    return command_attachment;
+}
+NativeDebug::Admission DEBUG_RequestNativeExecution(NativeDebug::Request request) {
+    const auto context=DEBUG_NativeExecutionContext();
+    if (native_execution.state()!=NativeDebug::State::Empty)
+        return native_execution.state()==NativeDebug::State::Terminal?
+            NativeDebug::Admission::Capacity:NativeDebug::Admission::Busy;
+    const bool safe=debugging && !debug_running &&
+        DOSBOX_MachineContextAdmission()==MachineService::Denial::None &&
+        NativeControl::diagnosticEffectAllowed() && !DEBUG_ContinuationUnavailable();
+    if (!safe) return NativeDebug::Admission::UnsafeContext;
+    if (!context.invocation || !context.checkpoint ||
+        context.invocation!=request.expected.invocation ||
+        context.checkpoint!=request.expected.checkpoint)
+        return NativeDebug::Admission::StaleContext;
+    if (!native_execution.admits(request.attachment))
+        return NativeDebug::Admission::UnsafeContext;
+    instrumentation_attachment=request.attachment;
+    return native_execution.enqueue(request,context,safe);
+}
+
+
+bool DEBUG_ResumeNativeExecution(NativeDebug::Frontend frontend, bool watch, bool retrace, NativeDebug::Attachment attachment) {
+    NativeDebug::Request request;
+    request.attachment=attachment;
+    request.frontend=frontend;
+    request.expected=DEBUG_NativeExecutionContext();
+    request.resume=true;request.watch=watch;
+    request.retrace=retrace;request.normal_resume=true;
+    if (DEBUG_RequestNativeExecution(request)!=NativeDebug::Admission::Accepted) return false;
+    return true;
+}
+
+bool DEBUG_DeferPredicateInstruction(void) {
+    NativeDebug::Request request;
+    request.frontend=NativeDebug::Frontend::Predicate;
+    request.attachment=DEBUG_AttachNativeExecution(request.frontend,0);
+    request.expected=DEBUG_NativeExecutionContext();
+    request.resume=true;
+    return DEBUG_RequestNativeExecution(request)==NativeDebug::Admission::Accepted;
+}
+
+Bits DEBUG_DispatchNativeExecution(void) {
+    // A callback can enter RunMachine again. Its return seam must not settle
+    // or retire the grant whose decoder/callback tail is still on this stack.
+    static bool dispatching=false;
+    if (dispatching) return 0;
+    struct DispatchScope {
+        bool &active;
+        DispatchScope(bool &value):active(value){active=true;}
+        ~DispatchScope(){active=false;}
+    } scope(dispatching);
+    // Consume known transport loss before activating its pending operation.
+    ControlServer_RetireDeparture();
+    NativeDebug::Request request;
+    const bool activated=native_execution.activate(DOSBOX_MachineServiceOwner().token,request);
+    if (!activated) {
+        const auto *active=native_execution.activeRequest();
+        // A continuing grant can outlive this dispatcher's initial frame.
+        // A nested machine invocation must not settle its ancestor's grant.
+        if (!active || active->expected.invocation!=DOSBOX_MachineServiceOwner().token ||
+            !debugging || debug_running) return 0;
+        request=*active;
+    }
+    {
+        if (!NativeControl::diagnosticEffectAllowed() || DEBUG_ContinuationUnavailable() ||
+            DOSBOX_MachineServiceAdmission()!=MachineService::Denial::None) {
+            DEBUG_CleanupNativeExecution(request);
+            native_execution.settle(native_execution.decoderCalls(),true);
+            E_Exit("Native execution lost its continuation");
+        }
+        Bits result=0;
+        uint32_t calls=0;
+        if (activated) try {
+            native_execution.startBudget(DEBUG_ExecutionWallMilliseconds(),PIC_FullIndex());
+#if C_HEAVY_DEBUG
+            if (request.log) {
+                DEBUG_ShowMsg("DEBUG: Starting log\n");
+                cpuLogFile.open("LOGCPU.TXT");
+                if (!cpuLogFile.is_open()) {
+                    DEBUG_ShowMsg("DEBUG: Logfile couldn't be created.\n");
+                    native_execution.settle(0,true,SegValue(cs),reg_eip);
+                    if (request.frontend!=NativeDebug::Frontend::Bridge &&
+                        !request.retain_result) {
+                        native_execution.release(request.attachment,native_execution.result(request.attachment)->operation);
+                    }
+                    return 0;
+                }
+                cpuLogFile << hex << noshowbase << setfill('0') << uppercase;
+                cpuLogType=request.log_type;
+                cpuLogCounter=request.log_count;
+                cpuLog=true;
+                CBreakpoint::ActivateBreakpointsExceptAt(SegPhys(cs)+reg_eip);
+                DOSBOX_SetNormalLoop();
+            }
+#endif
+            const bool saved_inhibit=inhibit_int_breakpoint;
+            const bool saved_complete=mustCompleteInstruction;
+            struct Restore {
+                bool inhibit,complete;
+                ~Restore(){inhibit_int_breakpoint=inhibit;mustCompleteInstruction=complete;}
+            } restore{saved_inhibit,saved_complete};
+            if (request.normal_resume) {
+                if (request.retrace) DEBUG_HaltOnRetrace=true;
+                if (!request.watch) {
+                    DrawRegistersUpdateOld();
+                    debug_running=false;debugging=false;
+                    DrawCode();DrawInput();
+                    logBuffSuppressConsole=false;
+                    if (logBuffSuppressConsoleNeedUpdate) {
+                        logBuffSuppressConsoleNeedUpdate=false;
+                        DEBUG_RefreshPage(0);
+                    }
+                    DOSBOX_SetNormalLoop();
+                    GFX_SetTitle(-1,-1,-1,is_paused);
+                }
+                mainMenu.get_item("debugger_rundebug").check(false).refresh_item(mainMenu);
+                mainMenu.get_item("debugger_runnormal").check(!request.watch).refresh_item(mainMenu);
+                mainMenu.get_item("debugger_runwatch").check(request.watch).refresh_item(mainMenu);
+                if (request.watch) DEBUG_DrawScreen();
+            }
+            if (request.action!=NativeDebug::Request::Action::Execute) {
+                if (request.action==NativeDebug::Request::Action::RunInterrupt) {
+                    native_execution_breakpoint=CBreakpoint::AddBreakpoint(SegValue(cs),reg_eip,true)->GetId();
+                    CBreakpoint::ActivateBreakpointsExceptAt(SegPhys(cs)+reg_eip-1);
+                    debugging=false;
+                    DrawCode();
+                    mainMenu.get_item("debugger_rundebug").check(false).refresh_item(mainMenu);
+                    mainMenu.get_item("debugger_runnormal").check(true).refresh_item(mainMenu);
+                    mainMenu.get_item("debugger_runwatch").check(false).refresh_item(mainMenu);
+                    DOSBOX_SetNormalLoop();
+                }
+                CPU_HW_Interrupt(request.interrupt);
+            }
+            if (request.action!=NativeDebug::Request::Action::TraceInterrupt) {
+            if (request.over) {
+                request.resume=StepOver();
+                native_execution.setContinuing(request.resume);
+            }
+            if (request.resume && request.frontend!=NativeDebug::Frontend::Predicate) debugging=false;
+            inhibit_int_breakpoint=request.resume;
+            mustCompleteInstruction=true;
+            const auto oldcore=cpudecoder;
+            struct RestoreWatchCore {
+                decltype(cpudecoder) core;
+                bool watch;
+                ~RestoreWatchCore(){if (watch) cpudecoder=core;}
+            } restore_watch{oldcore,request.watch};
+            ++calls; // Count entry even when the decoder throws after effects.
+            result=DEBUG_Run((int32_t)request.cycle_budget,!request.resume || request.watch);
+            if (request.watch) cpudecoder=oldcore;
+            // Fatal diagnostic stops must unwind DEBUG_WaitNoExecute without
+            // switching back into guest execution on its null decoder.
+            Bits DEBUG_NullCPUCore(void);
+            if (request.resume && cpudecoder==DEBUG_NullCPUCore) result=-1;
+            // Consume the callback under the same active grant, after the
+            // decoder returns, not in an adapter/evaluator activation.
+            if (result>0) result=(Bits)DOSBOX_DispatchCallback(result);
+            }
+        } catch (...) {
+            DEBUG_CleanupNativeExecution(request);
+            debugging=true;debug_running=false;runnormal=false;
+            native_execution.settle(native_execution.decoderCalls(),true);
+            throw;
+        }
+        // Sample ceilings after the owned decoder/callback suffix as well as
+        // before normal-loop work. A long single turn cannot be preempted;
+        // its actual overrun remains a budget stop, not invented retirement.
+        const bool budget_stop=!result && DEBUG_NativeExecutionBudgetExpired();
+        // A callback may unwind the exact invocation and settle owner loss.
+        // Do not overwrite that terminal fact or resume its old continuation.
+        const auto *departed=native_execution.result(request.attachment);
+        if (departed && departed->failed && !result) result=-1;
+        if (activated && request.watch && !result && !budget_stop) {
+            runnormal=false;debugging=true;debug_running=true;
+            CBreakpoint::ActivateBreakpoints();
+            DEBUG_DrawScreen();
+        }
+        // A continuing grant owns subsequent normal-loop decoder/callback
+        // turns. A held stop, exit or owner unwind ends it, not the first slice.
+        if (request.resume && request.frontend!=NativeDebug::Frontend::Predicate &&
+            !result && (!debugging || debug_running)) return 0;
+        DEBUG_CleanupNativeExecution(request);
+        calls=native_execution.decoderCalls();
+        native_execution.settle(calls,result!=0,SegValue(cs),reg_eip,reg_ax,reg_bx,reg_cx,reg_dx);
+        if (!request.resume && !result) {
+            DEBUG_EnterCommonStoppedState();
+            CBreakpoint::DeactivateBreakpoints();
+            SetCodeWinStart();
+            DEBUG_DrawScreen();
+        }
+#if defined(C_DOSBOX_AGENT)
+        // Publish every held terminal after cleanup/unwind, including a
+        // continuing request. The adapter must see it before slot retirement.
+        if (!result)
+            dosbox_agent::AGENT_NotifyDebuggerStopped(SegValue(cs),reg_eip);
+#endif
+        // Synchronous selected adapters have consumed the held notification.
+        // Transport and explicit Lua requests retain their immutable terminal
+        // until the exact attachment consumes and releases it.
+        if (request.frontend!=NativeDebug::Frontend::Bridge &&
+            !request.retain_result) {
+            const auto *r=native_execution.result(request.attachment);
+            native_execution.release(request.attachment,r->operation);
+        }
+        return result;
+    }
+    return 0;
+}
+
 
 uint32_t DEBUG_CheckKeys(void) {
 	Bits ret=0;
-	bool numberrun = false;
 	bool skipDraw = false;
 #ifdef WIN32
 	int key=dbg_getch_vt();
@@ -4853,19 +5684,19 @@ uint32_t DEBUG_CheckKeys(void) {
 	if (key >='0' && key <='5' && strlen(codeViewData.inputStr) == 0) {
 		const int32_t v[] ={1,5,500,1000,5000,10000};
 
-		ret = DEBUG_Run(v[key - '0'],true);
+        NativeDebug::Request request;
+        request.frontend=NativeDebug::Frontend::Interactive;
+        request.attachment=DEBUG_AttachNativeExecution(request.frontend,0);
+        request.expected=DEBUG_NativeExecutionContext();
+        request.cycle_budget=v[key - '0'];
+        if (DEBUG_RequestNativeExecution(request)!=NativeDebug::Admission::Accepted)
+            DEBUG_ShowMsg("DEBUG: native execution admission refused\n");
+        return 0;
 
-		/* Setup variables so we end up at the proper ret processing */
-		numberrun = true;
-
-		// Don't redraw the screen if it's going to get redrawn immediately
-		// afterwards, to avoid resetting oldregs.
-		if (ret == (Bits)debugCallback)
-			skipDraw = true;
 		key = -1;
 	}
 
-	if (key>0 || numberrun) {
+	if (key>0) {
 #if defined(WIN32) && defined(__PDCURSES__)
 		switch (key) {
 		case PADENTER:	key=0x0A;	break;
@@ -5083,34 +5914,19 @@ uint32_t DEBUG_CheckKeys(void) {
 				}
 				codeViewData.inputPos = (int)strlen(codeViewData.inputStr);
 				break;
-		case KEY_F(5):	// Run Program
-				DrawRegistersUpdateOld();
-				debugging=false;
-				DrawCode();
-				DrawInput();
-				logBuffSuppressConsole = false;
-				if (logBuffSuppressConsoleNeedUpdate) {
-					logBuffSuppressConsoleNeedUpdate = false;
-					DEBUG_RefreshPage(0);
-				}
-
-				Bits DEBUG_NullCPUCore(void);
-
-				inhibit_int_breakpoint = true;
-				ret = DEBUG_Run(1,false);
-				if(cpudecoder == DEBUG_NullCPUCore)
-					ret = -1; /* DEBUG_Loop() must exit */
-				inhibit_int_breakpoint = false;
-				mainMenu.get_item("debugger_rundebug").check(false).refresh_item(mainMenu);
-				mainMenu.get_item("debugger_runnormal").check(true).refresh_item(mainMenu);
-				mainMenu.get_item("debugger_runwatch").check(false).refresh_item(mainMenu);
-
-				skipDraw = true; // don't update screen after this instruction
-				break;
+		case KEY_F(5): { // Run Program
+                if (!DEBUG_ResumeNativeExecution(NativeDebug::Frontend::Interactive,false,false,DEBUG_AttachNativeExecution(NativeDebug::Frontend::Interactive,0)))
+                    DEBUG_ShowMsg("DEBUG: native execution admission refused\n");
+                return 0;
+            }
 		case KEY_F(8):	// Toggle printable characters
 				showPrintable = !showPrintable;
 				break;
 		case KEY_F(9):	// Set/Remove Breakpoint
+                if (!DEBUG_AdmitNativeEffect(DEBUG_AttachNativeExecution(NativeDebug::Frontend::Interactive,0))) {
+                    DEBUG_ShowMsg("DEBUG: breakpoint admission refused\n");
+                    break;
+                }
 				if (CBreakpoint::IsBreakpoint(codeViewData.cursorSeg, codeViewData.cursorOfs)) {
 					if (CBreakpoint::DeleteBreakpoint(codeViewData.cursorSeg, codeViewData.cursorOfs))
 						DEBUG_ShowMsg("DEBUG: Breakpoint deletion success.\n");
@@ -5122,25 +5938,33 @@ uint32_t DEBUG_CheckKeys(void) {
 					DEBUG_ShowMsg("DEBUG: Set breakpoint at %04X:%04X\n",codeViewData.cursorSeg,codeViewData.cursorOfs);
 				}
 				break;
-		case KEY_F(10):	// Step over inst
+		case KEY_F(10): { // Step over inst
+                NativeDebug::Request request;
+                request.frontend=NativeDebug::Frontend::Interactive;
+        request.attachment=DEBUG_AttachNativeExecution(request.frontend,0);
+                request.expected=DEBUG_NativeExecutionContext();
+                request.over=true;
+                if (DEBUG_RequestNativeExecution(request)!=NativeDebug::Admission::Accepted) {
+                    DEBUG_ShowMsg("DEBUG: native execution admission refused\n");
+                    return 0;
+                }
 				DrawRegistersUpdateOld();
                 if(!CPU_IsDynamicCore()) warn_dynamic = false;
                 else if(!warn_dynamic) {
                     DEBUG_WarnDynamic();
                     warn_dynamic = true;
                 }
-                if (StepOver()) {
-					mustCompleteInstruction = true;
-					inhibit_int_breakpoint = true;
-					ret = DEBUG_Run(1,false);
-					inhibit_int_breakpoint = false;
-					mustCompleteInstruction = false;
-					skipDraw = true;
-					break;
-				}
-				// If we aren't stepping over something, do a normal step.
-				/* FALLTHROUGH */
-		case KEY_F(11):	// trace into
+                break;
+            }
+		case KEY_F(11): { // trace into
+                NativeDebug::Request request;
+                request.frontend=NativeDebug::Frontend::Interactive;
+        request.attachment=DEBUG_AttachNativeExecution(request.frontend,0);
+                request.expected=DEBUG_NativeExecutionContext();
+                if (DEBUG_RequestNativeExecution(request)!=NativeDebug::Admission::Accepted) {
+                    DEBUG_ShowMsg("DEBUG: native execution admission refused\n");
+                    return 0;
+                }
 				DrawRegistersUpdateOld();
                 if(!CPU_IsDynamicCore()) warn_dynamic = false;
                 else if(!warn_dynamic) {
@@ -5148,10 +5972,8 @@ uint32_t DEBUG_CheckKeys(void) {
                     warn_dynamic = true;
                 }
 				exitLoop = false;
-				mustCompleteInstruction = true;
-				ret = DEBUG_Run(1,true);
-				mustCompleteInstruction = false;
-				break;
+                break;
+            }
         case 0x09: //TAB
                 void DBGUI_NextWindow(void);
                 DBGUI_NextWindow();
@@ -5163,9 +5985,10 @@ uint32_t DEBUG_CheckKeys(void) {
 		case 0x0A: //Parse typed Command
                 if (codeViewData.inputPos > 0) {
                     codeViewData.inputStr[MAXCMDLEN] = '\0';
-                    if(ParseCommand(codeViewData.inputStr)) {
+                    if(DEBUG_ExecuteSessionCommand(codeViewData.inputStr,
+                            DEBUG_AttachNativeExecution(NativeDebug::Frontend::Interactive,0))) {
                         char* cmd = ltrim(codeViewData.inputStr);
-                        if (histBuff.empty() || *--histBuff.end()!=cmd)
+                        if (*cmd && (histBuff.empty() || *--histBuff.end()!=cmd))
                             histBuff.emplace_back(cmd);
                         if (histBuff.size() > MAX_HIST_BUFFER) histBuff.pop_front();
                         histBuffPos = histBuff.end();
@@ -5211,18 +6034,10 @@ uint32_t DEBUG_CheckKeys(void) {
 				}
 				break;
 		}
-		if (ret<0) return (uint32_t)ret;
-		if (ret>0) {
-			if (GCC_UNLIKELY(ret >= (Bits)CB_MAX)) 
-				ret = 0;
-			else
-				ret = (Bits)(*CallBack_Handlers[ret])();
-			if (ret) {
-				exitLoop=true;
-				CPU_Cycles=CPU_CycleLeft=0;
-				return (uint32_t)ret;
-			}
-		}
+        // Do not consume another command while a decoded callback still owns
+        // the native suffix. RunMachine dispatches it after this frame returns.
+        if (native_execution.state()==NativeDebug::State::Pending) return 0;
+		if (ret) return (uint32_t)ret;
 		ret=0;
 		if (!skipDraw)
 			DEBUG_DrawScreen();
@@ -5261,10 +6076,66 @@ void dyn_core_dh_debug_flush (void);
 #endif
 
 Bitu DEBUG_Loop(void) {
+    if (DEBUG_NativeExecutionBudgetExpired()) return 0;
+    // Publish the held stop at the outer seam before accepting another command.
+    if (native_execution.state()==NativeDebug::State::Active && debugging && !debug_running)
+        return 0;
+    if (DEBUG_ContinuationUnavailable()) {
+        GFX_Events();
+        SDL_Delay(1);
+        return 0;
+    }
+#if C_DEBUG_LUA
+    if(Debugger_PredicateHeld()) {
+        // Before PIC, GFX, Lua pump and native debugger command processing.
+        if(predicate_hold==PredicateHold::Unsupported || predicate_hold==PredicateHold::Pending) {
+            if(predicate_hold==PredicateHold::Unsupported && !predicate_hold_reported &&
+               Debugger_LiveHostNow()-predicate_hold_start>=100) {
+                predicate_hold_reported=true;
+                const auto now=Debugger_GetRegisters();
+                const auto &before=predicate_registers;
+                const bool regs_unchanged=now.eax==before.eax && now.ebx==before.ebx &&
+                    now.ecx==before.ecx && now.edx==before.edx && now.esi==before.esi &&
+                    now.edi==before.edi && now.ebp==before.ebp && now.esp==before.esp &&
+                    now.eip==before.eip && now.cs==before.cs && now.ds==before.ds &&
+                    now.es==before.es && now.fs==before.fs && now.gs==before.gs &&
+                    now.ss==before.ss && now.flags==before.flags;
+
+                fprintf(stderr,"hook-unsupported-held id=%llu cs=%04x ip=%08x tick_before=%llu tick_now=%llu tasks_unchanged=%u regs_unchanged=%u\n",
+                    (unsigned long long)predicate_selected_id,SegValue(cs),reg_eip,
+                    (unsigned long long)predicate_tick,(unsigned long long)PIC_Ticks,unsigned(Debugger_PredicateTasksUnchanged()),unsigned(regs_unchanged));
+            }
+            SDL_Delay(1);return 0;
+        }
+        Debugger_ExecutionMaintain(); // absolute deadline is not paused
+        const bool channel_healthy=Debugger_LuaPredicateChannelHealthy();
+        if(channel_healthy && Debugger_LuaPredicateRequestPending())return 0;
+        const bool suppress=channel_healthy && predicate_hold==PredicateHold::Suppress &&
+            DOSBOX_MachineServiceOwner().token==predicate_owner.token &&
+            DOSBOX_MachineServiceAdmission()==MachineService::Denial::None &&
+            cpudecoder==CPU_Core_Normal_Run;
+        PredicateCount(suppress?predicate_summary.suppressed:predicate_summary.propagated);
+        PredicateReceipt(suppress?"suppressed":(*predicate_summary.last.diagnostic?"error":"propagated"),!suppress);
+        predicate_hold=PredicateHold::None;
+        if(!suppress) {
+            DEBUG_EnableDebugger();
+            // Genuine predicate propagation uses the existing task fault cleanup;
+            // release owned edges without advancing guest or executing suffix.
+            GFX_FaultLuaTasks();GFX_PumpLuaTasks(false,true);
+            return 0;
+        }
+        if (!DEBUG_DeferPredicateInstruction())
+            E_Exit("Predicate continuation could not be deferred");
+        debugging=false;debug_running=false;runnormal=true;
+        return 0;
+    }
+#endif
 #if defined(C_DOSBOX_AGENT)
     dosbox_agent::AGENT_BridgePump();
+    if (native_execution.state()==NativeDebug::State::Pending) return 0;
 #endif
     ControlServer_Poll();
+    if (native_execution.state()==NativeDebug::State::Pending) return 0;
 
     // MCP commands such as RUN or VRT can switch back to the normal loop.
     if (DOSBOX_GetLoop() != DEBUG_Loop)
@@ -5282,12 +6153,22 @@ Bitu DEBUG_Loop(void) {
         return old_loop();
     }
     else {
+#if C_DEBUG_LUA
+        // In configured live mode a genuine stop must not execute PIC IRQs
+        // or reenter guest while waiting for read-only service at its owner.
+        const auto owner=DOSBOX_MachineServiceOwner();
+        if(Debugger_LuaLiveConfigured() && owner.token &&
+           (owner.kind==MachineService::Kind::RootGuest || owner.kind==MachineService::Kind::ShellExecGuest)) {
+            Debugger_EntryMaintain();
+    GFX_Events();Debugger_LuaLivePump();SDL_Delay(1);return 0;
+        }
+#endif
         //TODO Disable sound
         GFX_Events();
-        // Interrupt started ? - then skip it
-        uint16_t oldCS	= SegValue(cs);
-        uint32_t oldEIP	= reg_eip;
-        PIC_runIRQs();
+        if (native_execution.state()==NativeDebug::State::Pending) return 0;
+        // Held means no guest work. Host input may enqueue an explicit native
+        // execution request, but must not inject an IRQ or implicitly resume
+        // the guest to return from one. Pending IRQs belong to the next grant.
         SDL_Delay(1);
 
 #if (C_DYNAMIC_X86)
@@ -5296,25 +6177,6 @@ Bitu DEBUG_Loop(void) {
 		dyn_core_dh_debug_flush();
 	}
 #endif
-
-        if ((oldCS!=SegValue(cs)) || (oldEIP!=reg_eip)) {
-            CBreakpoint::AddBreakpoint(oldCS,oldEIP,true);
-            CBreakpoint::ActivateBreakpointsExceptAt(SegPhys(cs)+reg_eip);
-            debugging=false;
-
-            logBuffSuppressConsole = false;
-            if (logBuffSuppressConsoleNeedUpdate) {
-                logBuffSuppressConsoleNeedUpdate = false;
-                DEBUG_RefreshPage(0);
-            }
-
-            mainMenu.get_item("debugger_rundebug").check(false).refresh_item(mainMenu);
-            mainMenu.get_item("debugger_runnormal").check(true).refresh_item(mainMenu);
-            mainMenu.get_item("debugger_runwatch").check(false).refresh_item(mainMenu);
-            DOSBOX_SetNormalLoop();
-            DrawRegistersUpdateOld();
-            return 0;
-        }
 
         /* between DEBUG_Enable and DEBUG_Loop CS:EIP can change */
         if (check_rescroll) {
@@ -5388,21 +6250,11 @@ void DEBUG_Enable_Handler(bool pressed) {
     }
 
     if (debugging) {
-        DrawRegistersUpdateOld();
-        debugging=false;
-        logBuffSuppressConsole = false;
-        if (logBuffSuppressConsoleNeedUpdate) {
-            logBuffSuppressConsoleNeedUpdate = false;
-            DEBUG_RefreshPage(0);
-        }
-
-        void DEBUG_DrawScreen(void);
-        DEBUG_DrawScreen();
-
-        CBreakpoint::ActivateBreakpointsExceptAt(SegPhys(cs)+reg_eip);
-        DOSBOX_SetNormalLoop();	
-        GFX_SetTitle(-1,-1,-1,is_paused);
-//      if (tohide) return;
+        // Toggling a held debugger is an execution request, not permission to
+        // switch loops on the input handler's stack. Preserve Busy refusal.
+        if (!DEBUG_ResumeNativeExecution(NativeDebug::Frontend::Interactive,false,false,DEBUG_AttachNativeExecution(NativeDebug::Frontend::Interactive,0)))
+            DEBUG_ShowMsg("DEBUG: native execution admission refused\n");
+        return;
     }
 
 	static bool showhelp=false;
@@ -5434,8 +6286,7 @@ void DEBUG_Enable_Handler(bool pressed) {
     LoopHandler *ol = DOSBOX_GetLoop();
     if (ol != DEBUG_Loop) old_loop = ol;
 
-    debugging=true;
-    debug_running=false;
+    DEBUG_EnterCommonStoppedState();
     check_rescroll=true;
     DrawRegistersUpdateOld();
     DEBUG_SetupConsole();
@@ -5459,8 +6310,9 @@ void DEBUG_Enable_Handler(bool pressed) {
 #if defined(C_DOSBOX_AGENT)
     dosbox_agent::AGENT_NotifyDebuggerStopped(SegValue(cs), reg_eip);
 #endif
-    if (debugrunmode==1) {char command[] = "RUN"; ParseCommand(command);}
-    else if (debugrunmode==2) {char command[] = "RUNWATCH"; ParseCommand(command);}
+    if (debugrunmode==1 || debugrunmode==2)
+        DEBUG_ExecuteSessionCommand(debugrunmode==1?"RUN":"RUNWATCH",
+            DEBUG_AttachNativeExecution(NativeDebug::Frontend::Interactive,0));
 }
 
 void DEBUG_DrawScreen(void) {
@@ -6146,8 +6998,39 @@ void DEBUG_CheckExecuteBreakpoint(uint16_t seg, uint32_t off)
 #endif
 }
 
+#if C_DEBUG_LUA
+static bool Debugger_ExecutionStop();
+static void ExecutionFinish(const char *reason);
+#endif
 Bitu DEBUG_EnableDebugger(void)
 {
+#if C_DEBUG_LUA
+    if(predicate_selected) {
+        predicate_selected=false;
+        predicate_owner=DOSBOX_MachineServiceOwner();
+        const auto denial=DOSBOX_MachineServiceAdmission();
+        predicate_denial=denial;predicate_registers=Debugger_GetRegisters();
+        predicate_hold_start=Debugger_LiveHostNow();predicate_hold_reported=false;
+        predicate_hold=denial==MachineService::Denial::None ? PredicateHold::Pending : PredicateHold::Unsupported;
+        CPU_CycleLeft+=CPU_Cycles;CPU_Cycles=0;
+        DEBUG_EnterCommonStoppedState();CBreakpoint::DeactivateBreakpoints();
+        exitLoop=true;DOSBOX_SetLoop(DEBUG_Loop);
+        if(predicate_hold==PredicateHold::Pending)DOSBOX_RequestMachineService();
+        else {
+            snprintf(predicate_summary.last.diagnostic,sizeof(predicate_summary.last.diagnostic),"hook-unsupported-context");
+            PredicateReceipt("unsupported",true);
+            fprintf(stderr,"hook-unsupported-context id=%llu cs=%04x ip=%08x owner=%u depth=%u denial=%u\n",
+            (unsigned long long)predicate_selected_id,SegValue(cs),reg_eip,unsigned(predicate_owner.kind),predicate_owner.depth,unsigned(predicate_denial));
+        }
+        return 0;
+    }
+    // This callback publishes a stop only; Lua runs later at handler return.
+    if (Debugger_ExecutionStop()) return 0;
+    if(Debugger_LiveGenuineStop())return 0;
+#endif
+    // Active execution uses a native held-stop transition, not the UI toggle
+    // (which may require a tty or apply a run-on-entry preference).
+    if (DEBUG_HoldNativeExecution()) return 0;
 	exitLoop = true;
 
 	if (!debugging || (debugging && debug_running))
@@ -6157,6 +7040,256 @@ Bitu DEBUG_EnableDebugger(void)
 	CPU_Cycles = 0;
 	return 0;
 }
+
+#if C_DEBUG_LUA
+static uint64_t live_stop_token=0,live_stop_started=0,live_stop_finished=0;
+static bool live_error=false;
+static uint64_t Debugger_LiveHostNow() {
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+uint64_t Debugger_LiveStopStarted() {return live_stop_started;}
+uint64_t Debugger_LiveStopFinished() {return live_stop_finished;}
+const char *Debugger_LiveStopReason() {
+    if(live_error)return "error";
+    if(!Debugger_LiveEffectiveStopped())return "running";
+    return live_stop_token && DOSBOX_MachineServiceOwner().token==live_stop_token ? "deliberate":"genuine";
+}
+static bool live_slice=false,live_decided=false;
+static bool live_saved_active=false,live_saved_watch=false,live_saved_normal=false;
+static Bitu Debugger_LiveIdle() {
+    // No PIC IRQs, CPU or ncurses while deliberately stopped.
+    Debugger_EntryMaintain();
+    GFX_Events();Debugger_LuaLivePump();SDL_Delay(1);return 0;
+}
+bool Debugger_LiveEffectiveStopped() {
+    return live_slice && !live_decided ?
+        live_saved_active && !live_saved_watch && !live_saved_normal : Debugger_GetStatus().stopped;
+}
+void Debugger_LiveBeginSlice() {
+    assert(!live_slice);
+    live_saved_active=debugging;live_saved_watch=debug_running;live_saved_normal=runnormal;
+    live_slice=true;live_decided=false;DEBUG_EnterCommonStoppedState();
+}
+void Debugger_LiveEndSlice() {
+    assert(live_slice);
+    if(!live_decided) {debugging=live_saved_active;debug_running=live_saved_watch;runnormal=live_saved_normal;}
+    live_slice=false;
+}
+bool Debugger_LiveStop(uint64_t token) {
+    const auto owner=DOSBOX_MachineServiceOwner();
+    if(!token || owner.token!=token)return false;
+    const bool provisional_stop=Debugger_PredicateHeld();
+    if(provisional_stop) {
+        if(predicate_owner.token!=token || predicate_hold==PredicateHold::Unsupported)return false;
+        // Explicit outer stop wins over the provisional stopped projection.
+        PredicateCount(predicate_summary.propagated);PredicateReceipt("bypassed",true);
+        predicate_hold=PredicateHold::None;
+    } else if(Debugger_LiveEffectiveStopped())return live_stop_token==token;
+    live_stop_token=token;live_stop_started=Debugger_LiveHostNow();live_stop_finished=0;
+    ExecutionFinish("interrupted");
+    live_decided=true;DEBUG_EnterCommonStoppedState();
+    CBreakpoint::DeactivateBreakpoints();DOSBOX_SetLoop(Debugger_LiveIdle);
+    if(provisional_stop) {GFX_FaultLuaTasks();GFX_PumpLuaTasks(false,true);}
+    return true;
+}
+bool Debugger_LiveCheckpointStop(uint64_t token) {
+    if (!Debugger_LiveOwnsStop(token)) return false;
+    live_decided=true;
+    DEBUG_EnterCommonStoppedState();
+    CBreakpoint::DeactivateBreakpoints();
+    DOSBOX_SetLoop(Debugger_LiveIdle);
+    return true;
+}
+bool Debugger_LiveGenuineStop() {
+    const auto owner=DOSBOX_MachineServiceOwner();
+    if(!Debugger_LuaLiveConfigured() || !owner.token ||
+       (owner.kind!=MachineService::Kind::RootGuest && owner.kind!=MachineService::Kind::ShellExecGuest))return false;
+    if(DOSBOX_GetLoop()==Debugger_LiveIdle)return true;
+    ExecutionFinish("interrupted");
+    live_stop_token=0;live_stop_started=Debugger_LiveHostNow();live_stop_finished=0;
+    CPU_CycleLeft+=CPU_Cycles;CPU_Cycles=0;
+    DEBUG_EnterCommonStoppedState();CBreakpoint::DeactivateBreakpoints();
+    DOSBOX_SetLoop(Debugger_LiveIdle);return true;
+}
+void Debugger_LiveError() {
+    ExecutionFinish("error");
+    live_error=true;live_decided=true;
+    if(!live_stop_started || live_stop_finished)live_stop_started=Debugger_LiveHostNow();
+    live_stop_finished=0;live_stop_token=0;
+    DEBUG_EnterCommonStoppedState();CBreakpoint::DeactivateBreakpoints();
+    DOSBOX_SetLoop(Debugger_LiveIdle);
+}
+void Debugger_LivePhaseCompleted(const DebuggerStopEvent &event) {
+    if (event.type == DebuggerStopType::Error ||
+        event.type == DebuggerStopType::Breakpoint ||
+        event.type == DebuggerStopType::ManualStop) Debugger_LiveError();
+}
+bool Debugger_LiveOwnsStop(uint64_t token) {
+    return !live_error && token && live_stop_token == token &&
+        DOSBOX_MachineServiceOwner().token == token && Debugger_LiveEffectiveStopped();
+}
+// One machine-owner target; no guest loop or Lua call in the CPU hook.
+static DebuggerExecutionTarget execution_target;
+static bool execution_match = false;
+const DebuggerExecutionTarget &Debugger_ExecutionTarget() { return execution_target; }
+static bool ExecutionArmed() { return !strcmp(execution_target.reason,"armed"); }
+static void ExecutionFinish(const char *reason) {
+ if (!ExecutionArmed()) return;
+ bool cleared=false;
+ Debugger_ClearInternalTemporaryBreakpoint(execution_target.breakpoint_id,&cleared);
+ LOG_MSG("Execution target terminal generation=%llu id=%llu reason=%s cleared=%u",
+         (unsigned long long)execution_target.generation,
+         (unsigned long long)execution_target.breakpoint_id,reason,unsigned(cleared));
+ // Freeze at this existing transition, never on a later diagnostic read.
+ // On owner loss these are the *current* owner's hook registers, not the
+ // departed guest's return site. Fault/unsupported decoder state is unknown.
+ const auto terminal_owner=DOSBOX_MachineServiceOwner();
+ execution_target.terminal_owner=terminal_owner.token;
+ execution_target.terminal_owner_kind=unsigned(terminal_owner.kind);
+ execution_target.terminal_owner_depth=terminal_owner.depth;
+ execution_target.terminal_flags_valid=!strcmp(reason,"hit");
+ execution_target.terminal_regs_valid=execution_target.terminal_flags_valid ||
+     (cpudecoder==CPU_Core_Normal_Run && strcmp(reason,"error"));
+ if (execution_target.terminal_regs_valid)
+  execution_target.terminal_regs=execution_target.terminal_flags_valid ?
+      execution_target.regs : Debugger_GetRegisters();
+ execution_target.reason=reason;
+ execution_target.end_ms=Debugger_LiveHostNow();
+ execution_target.tick=PIC_Ticks;
+}
+void Debugger_PredicateResetForRestore() {
+    assert(!Debugger_PredicateHeld());
+    CBreakpoint::DeleteOwned(DebuggerBreakpointOwner::Lua);
+    ExecutionFinish("cancelled");execution_match=false;
+    predicate_selected=false;predicate_hold=PredicateHold::None;
+    predicate_summary.terminal_valid=false;
+    predicate_summary.last=DebuggerPredicateReceipt{};predicate_summary.last_valid=false;
+}
+void Debugger_ExecutionOwnerDeparting(uint64_t token) {
+ // Scope still exists here, including during exception unwinding. Only retire
+ // its exact target; no service, guest execution, or continuation restoration.
+ Debugger_StateOwnerDeparting(token);
+ if (ExecutionArmed() && token && token==execution_target.owner)
+  ExecutionFinish("owner_lost");
+}
+bool Debugger_ExecutionBreakpointEligible(uint64_t id) {
+ return id!=execution_target.breakpoint_id || !ExecutionArmed() ||
+     DOSBOX_MachineServiceRelation(execution_target.owner)==MachineService::Relation::Current;
+}
+void Debugger_ExecutionMaintain(bool channel_closed) {
+ if (!ExecutionArmed()) return;
+ if (channel_closed) ExecutionFinish("channel_closed");
+ else if (DOSBOX_MachineServiceRelation(execution_target.owner)==MachineService::Relation::Indeterminate) ExecutionFinish("owner_indeterminate");
+ else if (DOSBOX_MachineServiceRelation(execution_target.owner)==MachineService::Relation::Absent) ExecutionFinish("owner_lost");
+ else if (cpudecoder != CPU_Core_Normal_Run) ExecutionFinish("unsupported-core");
+ else if (Debugger_LiveHostNow() >= execution_target.deadline_ms) ExecutionFinish("nonarrival");
+}
+const char *Debugger_ExecutionArm(uint16_t cs_value,uint16_t ip_value,uint32_t wall_ms) {
+ Debugger_ExecutionMaintain();
+#if !C_HEAVY_DEBUG
+ return "unsupported-build";
+#else
+ if (cpudecoder != CPU_Core_Normal_Run) return "unsupported-core";
+ const auto owner=DOSBOX_MachineServiceOwner();
+ if (!owner.token || !Debugger_LuaLiveConfigured()) return "owner-unavailable";
+ // Arm is data-only: a clean stop must belong to this machine owner.
+ // Keep genuine/foreign/error stops non-continuable; never resume here.
+ if (live_error || (Debugger_LiveEffectiveStopped() && !Debugger_LiveOwnsStop(owner.token)))
+  return "requires-running-or-owned-stop";
+ if (ExecutionArmed()) return "already-armed";
+ if (!wall_ms || wall_ms>10000) return "invalid-duration";
+ if (execution_target.generation>=uint64_t(INT64_MAX)) return "generation-exhausted";
+ if (SegValue(cs)==cs_value && reg_eip==ip_value) return "already-at-target";
+ const auto address=Debugger_ResolveAddress(cs_value,ip_value);
+ uint64_t id=0;bool created=false;
+ const auto result=Debugger_PrepareRunUntilAddress(address,&id,&created,true);
+ if (result!=DebuggerTempBreakpointResult::Created) return "target-collision-or-invalid";
+ const auto generation=execution_target.generation+1;
+ execution_target={};execution_match=false;
+ execution_target.generation=generation;execution_target.owner=owner.token;
+ execution_target.arm_owner_kind=unsigned(owner.kind);execution_target.arm_owner_depth=owner.depth;
+ execution_target.breakpoint_id=id;execution_target.cs=cs_value;execution_target.ip=ip_value;
+ execution_target.start_ms=Debugger_LiveHostNow();execution_target.deadline_ms=execution_target.start_ms+wall_ms;
+ execution_target.reason="armed";
+ CBreakpoint::FindPhysBreakpoint(cs_value,ip_value,true)->Activate(true);
+ return nullptr;
+#endif
+}
+const char *Debugger_ExecutionCancel(uint64_t generation) {
+ if (!generation || generation!=execution_target.generation ||
+     execution_target.owner!=DOSBOX_MachineServiceOwner().token) return "stale-generation-or-owner";
+ ExecutionFinish("canceled");return nullptr;
+}
+void Debugger_ExecutionRecord(uint64_t id,uint64_t hits) {
+ if (!ExecutionArmed()) return;
+ if (id==execution_target.breakpoint_id && Debugger_ExecutionBreakpointEligible(id)) {
+  execution_match=true;execution_target.hit_count=hits;
+ }
+}
+static bool Debugger_ExecutionStop() {
+ if (!ExecutionArmed()) return false;
+ if (!execution_match) {ExecutionFinish("interrupted");return false;}
+ if (Debugger_LiveHostNow() >= execution_target.deadline_ms) {
+  ExecutionFinish("nonarrival");execution_match=false;return false;
+ }
+ // Normal core has materialized flags before invoking debugCallback.
+ execution_target.regs=Debugger_GetRegisters();
+ ExecutionFinish("hit");execution_match=false;
+ live_stop_token=execution_target.owner;live_stop_started=execution_target.end_ms;
+ live_stop_finished=0;
+ CPU_CycleLeft+=CPU_Cycles;CPU_Cycles=0;
+ DEBUG_EnterCommonStoppedState();CBreakpoint::DeactivateBreakpoints();
+ DOSBOX_SetLoop(Debugger_LiveIdle);return true;
+}
+
+bool Debugger_LiveResume(uint64_t token) {
+    if (!NativeControl::rawEffectAllowed()) return false;
+    if(DEBUG_ContinuationUnavailable() || live_error || !token || DOSBOX_MachineServiceOwner().token!=token)return false;
+    if(!Debugger_LiveEffectiveStopped())return true;
+    // A genuine debugger stop is not our deliberate stop to undo.
+    if(live_stop_token!=token)return false;
+    predicate_summary.terminal_valid=false;
+    live_stop_finished=Debugger_LiveHostNow();live_stop_token=0;live_decided=true;
+    CBreakpoint::ActivateBreakpointsExceptAt(SegPhys(cs)+reg_eip);
+    debugging=false;debug_running=false;runnormal=false;exitLoop=false;
+    DOSBOX_SetNormalLoop();return true;
+}
+#endif
+
+#if C_DEBUG_LUA
+static void DEBUG_EnableStartupLuaStoppedState(void)
+{
+	/* Use the same debugger-common stopped-state transition as normal debugger
+	 * activation, but intentionally do not call DEBUG_EnableDebugger() or
+	 * DEBUG_Enable_Handler(): those own ncurses stdio and keep the existing
+	 * isatty(0/1/2) gate for interactive debugger startup. This helper is called
+	 * only from the explicit C_DEBUG_LUA -debug-lua-script path before
+	 * DOSBOX_RunMachine(), and Lua still runs only after Debugger_GetStatus()
+	 * reports stopped.
+	 */
+	exitLoop = true;
+	CPU_CycleLeft += CPU_Cycles;
+	CPU_Cycles = 0;
+	DEBUG_EnterCommonStoppedState();
+}
+
+bool DEBUG_RunStartupLuaScriptInStoppedState(const char *script_path)
+{
+	if (script_path == NULL || script_path[0] == '\0')
+		return false;
+
+	DEBUG_EnableStartupLuaStoppedState();
+
+	const DebuggerStatus status = Debugger_GetStatus();
+	if (!status.stopped) {
+		LOG_MSG("Lua debugger: startup script '%s' was requested, but the debugger did not enter a stopped state", script_path);
+		return false;
+	}
+
+	return Debugger_LuaRunScriptInStoppedState(script_path);
+}
+#endif
 
 // INIT
 
@@ -6231,6 +7364,7 @@ void DEBUG_ReinitCallback(void) {
     /* this is REQUIRED after loading a custom BIOS */
 	debugCallback=CALLBACK_Allocate();
 	CALLBACK_Setup(debugCallback,DEBUG_EnableDebugger,CB_RETF,"debugger");
+    LOG_MSG("Debugger callback entry %04x:%04x",RealSeg(CALLBACK_RealPointer(debugCallback)),RealOff(CALLBACK_RealPointer(debugCallback)));
 }
 
 void DEBUG_Init() {
@@ -6248,6 +7382,7 @@ void DEBUG_Init() {
 	/* Setup callback */
 	debugCallback=CALLBACK_Allocate();
 	CALLBACK_Setup(debugCallback,DEBUG_EnableDebugger,CB_RETF,"debugger");
+    LOG_MSG("Debugger callback entry %04x:%04x",RealSeg(CALLBACK_RealPointer(debugCallback)),RealOff(CALLBACK_RealPointer(debugCallback)));
 
 	/* shutdown function */
 	AddExitFunction(AddExitFunctionFuncPair(DEBUG_ShutDown));
@@ -6504,11 +7639,29 @@ struct TLogInst {
 };
 
 TLogInst logInst[LOGCPUMAX];
+
 #if defined(C_DOSBOX_AGENT)
 static bool agent_trace_active = false;
+static uint64_t agent_trace_owner = 0;
 static uint32_t agent_trace_remaining = 0;
 #endif
 static vector<DEBUG_AgentTraceEvent> agent_trace_events;
+
+// Persistent heavy instrumentation belongs to the sole attached session.
+// Operation logging is already closed before terminal publication. Do not leave
+// these flags or retained guest history armed across replacement attachments.
+static void DEBUG_CleanupSessionInstrumentation() {
+    logHeavy=false;
+    zeroProtect=false;
+    logCount=0;
+    memset(logInst,0,sizeof(logInst));
+#if defined(C_DOSBOX_AGENT)
+    agent_trace_active=false;
+    agent_trace_owner=0;
+    agent_trace_remaining=0;
+    agent_trace_events.clear();
+#endif
+}
 
 void DEBUG_HeavyLogInstruction(void) {
 
@@ -6565,11 +7718,13 @@ void DEBUG_HeavyLogInstruction(void) {
 #if defined(C_DEBUG) && defined(C_DOSBOX_AGENT)
 bool DEBUG_AgentStartTrace(const uint32_t instruction_count)
 {
+    if (!DEBUG_AdmitNativeEffect(DEBUG_AttachNativeExecution(NativeDebug::Frontend::Agent,0))) return false;
 	if (instruction_count == 0 || agent_trace_active)
 		return false;
 	agent_trace_events.clear();
 	agent_trace_events.reserve(instruction_count);
 	agent_trace_remaining = instruction_count;
+    agent_trace_owner = DOSBOX_MachineServiceOwner().token;
 	agent_trace_active = true;
 	return true;
 }
@@ -6578,10 +7733,24 @@ bool DEBUG_AgentStopTrace(uint32_t* event_count)
 {
 	if (event_count == nullptr)
 		return false;
+    *event_count = 0;
+    // Stopping owned instrumentation is supported while the guest runs; it
+    // needs session/resource authority, not a held edit or empty result slot.
+    if (!native_execution.admits(DEBUG_AttachNativeExecution(NativeDebug::Frontend::Agent,0)) ||
+        !NativeControl::diagnosticEffectAllowed()) return false;
 	agent_trace_active = false;
 	agent_trace_remaining = 0;
+    agent_trace_owner = 0;
 	*event_count = static_cast<uint32_t>(agent_trace_events.size());
 	return true;
+}
+
+void DEBUG_AgentTraceOwnerDeparting(uint64_t token)
+{
+    if (!token || token!=agent_trace_owner) return;
+    agent_trace_active=false;
+    agent_trace_remaining=0;
+    agent_trace_owner=0;
 }
 
 bool DEBUG_AgentTraceIsActive(void)
@@ -6673,6 +7842,9 @@ bool DEBUG_HeavyIsBreakpoint(void) {
 			return true;
 		}
 	}
+#endif
+#if C_DEBUG_LUA
+ Debugger_ExecutionMaintain();
 #endif
 	if (cpuLog) {
 		if (cpuLogCounter>0) {

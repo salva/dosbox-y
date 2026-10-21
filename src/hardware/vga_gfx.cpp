@@ -1,3 +1,5 @@
+#include <vector>
+#include <utility>
 /*
  *  Copyright (C) 2002-2021  The DOSBox Team
  *
@@ -283,12 +285,24 @@ void POD_Save_VGA_Gfx( std::ostream& stream )
 
 void POD_Load_VGA_Gfx( std::istream& stream )
 {
+    auto staged_gfx=vga.gfx;
 	// - pure struct data
-	READ_POD( &vga.gfx, vga.gfx );
+	READ_POD( &staged_gfx, staged_gfx );
 
 	//*******************************************
 	//*******************************************
 
 	// - system data
 	//READ_POD( &index9warned, index9warned );
+    if (!stream) return;
+    vga.gfx=staged_gfx;
+}
+
+// Stable strict IO02 handler identities; no native pointers enter archive.
+void IO_CheckpointRegistry_src_hardware_vga_gfx_cpp(std::vector<std::pair<IO_ReadHandler*,uint16_t>> &reads,
+        std::vector<std::pair<IO_WriteHandler*,uint16_t>> &writes) {
+    reads.push_back({read_p3ce,31});
+    reads.push_back({read_p3cf,32});
+    writes.push_back({write_p3ce,33});
+    writes.push_back({write_p3cf,34});
 }

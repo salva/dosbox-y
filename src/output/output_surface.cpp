@@ -1,3 +1,6 @@
+#include <functional>
+#include <memory>
+#include <vector>
 #include <sys/types.h>
 #include <assert.h>
 #include <math.h>
@@ -780,4 +783,180 @@ void OUTPUT_SURFACE_EndUpdate(const uint16_t *changedLines)
 void OUTPUT_SURFACE_Shutdown()
 {
     // nothing to shutdown (yet?)
+}
+
+#include "surface_buffer_record.h"
+#include "presentation_history_record.h"
+// The logical viewport does not transport the held destination's surrounding
+// window pixels. Reconstruct that local background as black, like mode setup,
+// without touching viewport RGB, reserved bits, row padding or guest state.
+static void OUTPUT_SURFACE_ClearLogicalBorder(SDL_Surface *surface,const SDL_Rect &clip) {
+    const auto &format=*surface->format;
+    const uint32_t rgb=format.Rmask|format.Gmask|format.Bmask;
+    // Rows above the viewport belong to the local menu owner, not the
+    // letterbox/background. Do not erase its already rendered UI.
+    for(int y=clip.y;y<surface->h;++y)for(int x=0;x<surface->w;++x){
+        if(x>=clip.x && x<clip.x+clip.w && y>=clip.y && y<clip.y+clip.h)continue;
+        auto *pixel=static_cast<uint8_t*>(surface->pixels)+size_t(y)*surface->pitch+size_t(x)*format.BytesPerPixel;
+        uint32_t value=0;memcpy(&value,pixel,format.BytesPerPixel);
+        value&=~rgb;memcpy(pixel,&value,format.BytesPerPixel);
+    }
+}
+
+bool OUTPUT_SURFACE_LogicalBytes(std::string &bytes,bool install,bool encode,uint8_t *&cursor,Bitu &pitch,size_t record_offset,bool acquisition,Bitu *completed_rows) {
+    // Direct unlocked storage needs no StartUpdate/lock side effect. Decode may
+    // restore its logical acquisition only after full validation and pixel stores.
+    if(!sdl.active || (encode && acquisition && !completed_rows && !sdl.updating) || sdl.desktop.type!=SCREEN_SURFACE ||
+       !sdl.surface || !sdl.surface->format || !sdl.surface->pixels || sdl.blit.surface ||
+       SDL_MUSTLOCK(sdl.surface) || sdl.clip.x<0 || sdl.clip.y<0 ||
+       sdl.clip.w<=0 || sdl.clip.h<=0 || sdl.surface->pitch<=0 ||
+       uint64_t(sdl.clip.x)+sdl.clip.w>uint64_t(sdl.surface->w) ||
+       uint64_t(sdl.clip.y)+sdl.clip.h>uint64_t(sdl.surface->h) ||
+       uint32_t(sdl.clip.w)!=sdl.draw.width || uint32_t(sdl.clip.h)!=sdl.draw.height)return false;
+#if C_XBRZ
+    if(sdl_xbrz.enable && sdl_xbrz.scale_on)return false;
+#endif
+#if C_SURFACE_POSTRENDER_ASPECT
+    if(render.aspect==ASPECT_NEAREST || render.aspect==ASPECT_BILINEAR)return false;
+#endif
+    // Decode the logical output geometry before choosing a destination view.
+    // A consistent existing viewport is not a source-mode compatibility guard.
+    // Preflight only plans the view; publish geometry after complete validation.
+    uint32_t logical_width=sdl.draw.width,logical_height=sdl.draw.height;
+    if(!encode){
+        if(record_offset>bytes.size() || bytes.size()-record_offset<16 ||
+           bytes.compare(record_offset,4,"PH03"))return false;
+        auto dimension=[&](size_t at){uint32_t n=0;for(unsigned b=0;b<4;++b)
+            n|=uint32_t(uint8_t(bytes[at+b]))<<(8*b);return n;};
+        logical_width=dimension(record_offset+4);logical_height=dimension(record_offset+8);
+        if(!logical_width || !logical_height || logical_width>INT16_MAX || logical_height>INT16_MAX)return false;
+        if(uint64_t(sdl.clip.x)+logical_width>uint64_t(sdl.surface->w) ||
+           uint64_t(sdl.clip.y)+logical_height>uint64_t(sdl.surface->h)) {
+#if defined(C_SDL2)
+            // Validate the complete record against a prospective local surface
+            // before resizing the window (which invalidates the old surface).
+            const uint64_t pixels=uint64_t(logical_width)*logical_height;
+            uint32_t position=0;for(unsigned b=0;b<4;++b)
+                position|=uint32_t(uint8_t(bytes[record_offset+12+b]))<<(8*b);
+            if(!sdl.window || pixels>UINT32_MAX || pixels>(SIZE_MAX-16)/3 ||
+               bytes.size()-record_offset-16!=pixels*3 || position>pixels ||
+               (completed_rows && position%logical_width))return false;
+            // Preserve capacity for the destination's current viewport while
+            // validating the prospective one. Width growth must not shrink
+            // height below that viewport (or vice versa) during preflight.
+            const int width=std::max(sdl.surface->w,int(sdl.clip.x)+int(logical_width));
+            const int height=std::max(sdl.surface->h,int(sdl.clip.y)+int(logical_height));
+            auto *old=sdl.surface;
+            auto *trial=SDL_CreateRGBSurface(0,width,height,old->format->BitsPerPixel,
+                old->format->Rmask,old->format->Gmask,old->format->Bmask,old->format->Amask);
+            if(!trial)return false;
+            // Preflight is detached: do not publish a trial host resource to
+            // the live backend, even temporarily. Geometry, pixel layout and
+            // record completeness are validated against this local view.
+            const auto &format=*trial->format;
+            SurfaceBufferView prospective={
+                static_cast<uint8_t*>(trial->pixels)+size_t(sdl.clip.y)*size_t(trial->pitch)+
+                    size_t(sdl.clip.x)*format.BytesPerPixel,
+                logical_width,logical_height,uint32_t(trial->pitch),format.BytesPerPixel,
+                format.Rmask,format.Gmask,format.Bmask,format.Amask};
+            uint8_t *prospective_cursor=nullptr;Bitu prospective_pitch=0;
+            const bool valid=PresentationHistoryRecord(bytes,false,false,prospective,
+                prospective_cursor,prospective_pitch,record_offset);
+            SDL_FreeSurface(trial);
+            if(!valid || !install)return valid;
+            SDL_SetWindowSize(sdl.window,width,height);
+            sdl.surface=SDL_GetWindowSurface(sdl.window);
+            // Backend allocation failure after resize is an install failure;
+            // caller's fatal partial-install disposal contract still applies.
+            if(!sdl.surface || sdl.surface->w<width || sdl.surface->h<height)return false;
+            return OUTPUT_SURFACE_LogicalBytes(bytes,true,false,cursor,pitch,record_offset,acquisition,completed_rows);
+#else
+            return false;
+#endif
+        }
+    }
+    const auto &format=*sdl.surface->format;
+    const uint64_t xbytes=uint64_t(sdl.clip.x)*format.BytesPerPixel;
+    const uint64_t row=uint64_t(logical_width)*format.BytesPerPixel;
+    if(xbytes+row>uint64_t(sdl.surface->pitch))return false;
+    SurfaceBufferView view={static_cast<uint8_t*>(sdl.surface->pixels)+size_t(sdl.clip.y)*size_t(sdl.surface->pitch)+size_t(xbytes),
+        logical_width,logical_height,uint32_t(sdl.surface->pitch),format.BytesPerPixel,
+        format.Rmask,format.Gmask,format.Bmask,format.Amask};
+    // Logical progress is supplied by the common renderer, including rows
+    // skipped before acquisition. Never subtract a source host pointer for it.
+    if(encode && completed_rows && *completed_rows>view.height)return false;
+    uint8_t *history_cursor=completed_rows && encode ?
+        view.base+size_t(*completed_rows)*view.pitch : (acquisition?cursor:view.base);
+    Bitu history_pitch=completed_rows && encode ? view.pitch : (acquisition?pitch:view.pitch);
+    if(!encode && completed_rows && (record_offset>bytes.size() || bytes.size()-record_offset<16))return false;
+    // Common whole-line owner cannot resume in a native producer's call stack.
+    // Do not silently truncate a codec pixel position into a completed row.
+    if(!encode && completed_rows){
+        uint32_t pixels=0;
+        for(unsigned b=0;b<4;++b)pixels|=uint32_t(uint8_t(bytes[record_offset+12+b]))<<(8*b);
+        if(pixels%view.width)return false;
+    }
+    if(!PresentationHistoryRecord(bytes,install,encode,view,history_cursor,history_pitch,record_offset))return false;
+    if(install && !encode){
+        if(completed_rows)*completed_rows=size_t(history_cursor-view.base)/view.pitch;
+        sdl.draw.width=logical_width;sdl.draw.height=logical_height;
+        sdl.clip.w=int(logical_width);sdl.clip.h=int(logical_height);
+        OUTPUT_SURFACE_ClearLogicalBorder(sdl.surface,sdl.clip);
+        sdl.updating=acquisition;
+        cursor=acquisition?history_cursor:nullptr;pitch=acquisition?history_pitch:0;
+#if defined(C_SDL2)
+        // The logical canvas includes unchanged prior-frame suffix rows. Future
+        // dirty rectangles intentionally omit those rows, so writing the native
+        // backing surface alone cannot reconstruct the window presentation.
+        // Publish exactly the restored canvas, without StartUpdate, a guest tick,
+        // changed-line/counter reset or manufacturing a dirty guest frame.
+        if(SDL_UpdateWindowSurface(sdl.window)!=0)return false;
+#endif
+    }
+    return true;
+}
+
+// Strict prepared direct-surface route: destination must already provide the
+// saved viewport. Never resize/reacquire a window after machine mutation.
+bool OUTPUT_SURFACE_PrepareLogicalBytes(const std::string &input,size_t offset,bool acquisition,
+    uint8_t *&cursor,Bitu &pitch,Bitu &completed,std::function<bool()> &prepared) {
+    auto bytes=input;
+    if(!OUTPUT_SURFACE_LogicalBytes(bytes,false,false,cursor,pitch,offset,acquisition,&completed))return false;
+    const auto get=[&](size_t at){uint32_t n=0;for(unsigned b=0;b<4;++b)n|=uint32_t(uint8_t(bytes[at+b]))<<(8*b);return n;};
+    const auto width=get(offset+4),height=get(offset+8),pixels=get(offset+12);
+    if(uint64_t(sdl.clip.x)+width>unsigned(sdl.surface->w) ||
+       uint64_t(sdl.clip.y)+height>unsigned(sdl.surface->h))return false;
+    auto *surface=sdl.surface;auto *window=sdl.window;auto *binding=surface->pixels;
+    const auto format=*surface->format;const auto clip=sdl.clip;
+    const auto stride=surface->pitch;const auto surface_width=surface->w,surface_height=surface->h;
+    auto canvas=std::make_shared<std::vector<uint8_t>>(size_t(stride)*height);
+    SurfaceBufferView view={canvas->data(),width,height,uint32_t(stride),format.BytesPerPixel,
+        format.Rmask,format.Gmask,format.Bmask,format.Amask};
+    uint8_t *position=view.base;Bitu next_pitch=0;
+    if(!PresentationHistoryRecord(bytes,true,false,view,position,next_pitch,offset))return false;
+    prepared=[=,&cursor,&pitch,&completed](){
+        if(!sdl.active || sdl.desktop.type!=SCREEN_SURFACE || sdl.surface!=surface || sdl.window!=window ||
+           surface->pixels!=binding || surface->pitch!=stride || surface->w!=surface_width || surface->h!=surface_height ||
+           sdl.blit.surface || SDL_MUSTLOCK(surface) || sdl.clip.x!=clip.x || sdl.clip.y!=clip.y ||
+           surface->format->BytesPerPixel!=format.BytesPerPixel || surface->format->Rmask!=format.Rmask ||
+           surface->format->Gmask!=format.Gmask || surface->format->Bmask!=format.Bmask || surface->format->Amask!=format.Amask)return false;
+        auto *base=static_cast<uint8_t*>(binding)+size_t(clip.y)*stride+size_t(clip.x)*format.BytesPerPixel;
+        // PH03 transports RGB only. Preserve destination alpha/reserved bits,
+        // exactly as the direct codec does; detached scratch has no such bits.
+        const uint32_t rgb=format.Rmask|format.Gmask|format.Bmask;
+        for(unsigned y=0;y<height;++y)for(unsigned x=0;x<width;++x){
+            auto *dst=base+size_t(y)*stride+size_t(x)*format.BytesPerPixel;
+            const auto *src=canvas->data()+size_t(y)*stride+size_t(x)*format.BytesPerPixel;
+            uint32_t previous=0,next=0;
+            memcpy(&previous,dst,format.BytesPerPixel);memcpy(&next,src,format.BytesPerPixel);
+            next=(previous&~rgb)|(next&rgb);memcpy(dst,&next,format.BytesPerPixel);
+        }
+        completed=pixels/width;sdl.draw.width=width;sdl.draw.height=height;sdl.clip.w=int(width);sdl.clip.h=int(height);
+        OUTPUT_SURFACE_ClearLogicalBorder(surface,sdl.clip);
+        sdl.updating=acquisition;cursor=acquisition?base+size_t(completed)*stride:nullptr;pitch=acquisition?stride:0;
+#if defined(C_SDL2)
+        if(SDL_UpdateWindowSurface(window)!=0)return false;
+#endif
+        return true;
+    };return true;
 }

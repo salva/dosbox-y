@@ -1,4 +1,4 @@
-noinst_HEADERS =  \
+noinst_HEADERS = capture_frame.h native_input.h native_ownership.h native_queue.h native_transport.h live_request.h native_response.h native_clock.h native_profile.h native_startup.h native_control_owner.h native_debug_execution.h native_state_job.h machine_service.h \
 bios.h \
 bios_disk.h \
 util_pointer.h \

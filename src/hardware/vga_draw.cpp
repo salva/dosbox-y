@@ -1,3 +1,5 @@
+#include <functional>
+#include <memory>
 /*
  *  Copyright (C) 2002-2021  The DOSBox Team
  *
@@ -18,7 +20,39 @@
 
 
 #include <string.h>
+#include "vga_cursor_color.h"
+#include "vga_scan_timing_owner.h"
+#include "vga_line_layout.h"
+#include "vga_scan_addressing.h"
+#include "vga_effective_addressing.h"
+#include "vga_output_geometry.h"
+#include "vga_effective_geometry.h"
+#include "vga_split_compare.h"
+#include "vga_row_extent.h"
+#include "vga_scan_policy.h"
+#include "vga_scan_schedule.h"
+#include "vga_panning_scale.h"
+#include "vga_blank_geometry.h"
+#include "vga_blank_record.h"
+#include "vga_text_background.h"
+#include "vga_write_visibility.h"
+#include "vga_write_visibility_record.h"
+static VGA_WriteVisibilityInputs effective_write_visibility;
+static VGA_BlankInputs effective_blank_inputs;
+static VGA_PanningSource effective_panning_source=VGA_PanningSource::Reset;
+static VGA_ScanSchedule effective_scan_schedule;
+static VGA_EffectiveGeometry effective_geometry;
+static VGA_SplitCompareInputs effective_split_compare;
+static VGA_RowExtentInputs effective_row_extent;
+static VGA_EffectiveAddressing effective_addressing;
+static VGA_LineLayoutInputs effective_line_layout;
+static VGA_ScanTimingInputs effective_scan_timing;
+#include "vga_scanline_storage.h"
+#include "vga_text_recurrence.h"
 #include <assert.h>
+#include <memory>
+#include <limits>
+#include <vector>
 #include <math.h>
 #include <stdio.h>
 #include "dosbox.h"
@@ -269,6 +303,45 @@ double vga_fps = 70;
 double vga_mode_time_base = -1;
 int vga_mode_frames_since_time_base = 0;
 
+#include "vga_epoch.h"
+#include "vga_draw_progress.h"
+#include "vga_event_state.h"
+#include "vga_font_bindings.h"
+#include "vga_font_storage.h"
+#include "vga_memory_geometry.h"
+#include "vga_frame_mask.h"
+bool VGA_FontStorageLogicalBytes(std::string &bytes, bool install, bool encode) {
+    return VGA_FontStorageRecord(bytes,install,encode,vga.draw.font_tables,
+        vga.mem.linear,size_t(vga.mem.memsize),vga.draw.font,sizeof(vga.draw.font),
+        IS_EGAVGA_ARCH);
+}
+
+bool VGA_FontBindingsLogicalBytes(std::string &bytes, bool install, bool encode) {
+    const bool planar=IS_EGAVGA_ARCH;
+    return VGA_FontBindingsRecord(bytes,install,encode,vga.draw.font_tables,
+        planar ? vga.mem.linear : vga.draw.font,
+        planar ? size_t(vga.mem.memsize) : sizeof(vga.draw.font),planar);
+}
+
+bool VGA_EventStateLogicalBytes(std::string &bytes, bool install, bool encode) {
+    return VGA_EventStateRecord(bytes,install,encode,vga.draw,vga_fps,
+                                vga_mode_time_base,vga_mode_frames_since_time_base);
+}
+
+bool VGA_DrawProgressLogicalBytes(std::string &bytes, bool install, bool encode) {
+    return VGA_DrawProgressRecord(bytes,install,encode,vga.draw);
+}
+
+bool VGA_ScanTimingLogicalBytes(std::string &bytes,bool install,bool encode) {
+    return VGA_ScanTimingRecord(bytes,install,encode,effective_scan_timing,vga.draw.delay);
+}
+
+bool VGA_EpochLogicalBytes(std::string &bytes, bool install, bool encode) {
+    return VGA_EpochRecord(bytes,install,encode,vga_fps,vga_mode_time_base,
+                           vga_mode_frames_since_time_base);
+}
+
+
 bool showdbcs = false;
 bool pc98_display_enable = true;
 bool pc98_monochrome_mode = false;
@@ -326,6 +399,58 @@ void memxor_greendotted_32bpp(uint32_t *d,unsigned int count,unsigned int line) 
     }
 }
 
+static void VGA_InvalidateLiveText(void);
+static void VGA_ForgetUniform(void);
+static void VGA_SupersedeLiveText(const VGA_TextFeedback *owner);
+static VGA_TextFeedback *VGA_LiveTextForWriter(unsigned width, unsigned bpp);
+static const uint8_t *VGA_LiveTextStorage(size_t &capacity);
+// Shared post-producer debug writer. Observe recurrence only after every
+// requested output mutation; never normalize presentation to source packing.
+static bool VGA_DebugScanline(uint8_t *output, unsigned width, unsigned bpp,
+        unsigned line, bool flip, bool polled, VGA_TextFeedback *feedback = nullptr,
+        const uint8_t *storage = nullptr, size_t capacity = 0) {
+    if (!feedback && (flip || polled)) {
+        VGA_ForgetUniform();
+        feedback = VGA_LiveTextForWriter(width,bpp);
+        if (feedback) storage = VGA_LiveTextStorage(capacity);
+    }
+    const unsigned shifts[4] = {unsigned(GFX_Rshift),unsigned(GFX_Gshift),unsigned(GFX_Bshift),24};
+    VGA_TextFeedback next;
+    if (feedback) {
+        next = *feedback;
+        const uintptr_t base = reinterpret_cast<uintptr_t>(storage);
+        const uintptr_t address = reinterpret_cast<uintptr_t>(output);
+        if (!storage || address < base || address-base > capacity ||
+            width > (capacity-size_t(address-base))/4) return false;
+        uint8_t checked = 0;
+        if (bpp != 32 || !output || next.nibble > 15 ||
+            !VGA_TextSourceByte(0,0,next.source_shifts,shifts,checked)) return false;
+        // Apply the writer's XOR to SOURCE byte history, not an RGB
+        // reinterpretation of an earlier writer's potentially non-RGB output.
+        const size_t coordinate = size_t(16) + (width & ~1u);
+        const size_t offset = size_t(address-base);
+        if (coordinate >= capacity) return false;
+        if (coordinate >= offset) {
+            const size_t relative = coordinate-offset;
+            if (flip && relative < size_t(width)*4) next.nibble ^= 15;
+            const size_t pixel = relative/4;
+            if (polled && pixel < size_t(width>>1)*2 &&
+                (relative&3u)==1 && (pixel&1u)==(line&1u)) next.nibble ^= 15;
+        }
+    }
+    if (flip || polled) VGA_SupersedeLiveText(feedback);
+    if (!feedback && (flip || polled)) VGA_InvalidateLiveText();
+    if (flip) memxor(output,0xff,width*(bpp>>3));
+    if (polled) {
+        if (bpp==32) memxor_greendotted_32bpp((uint32_t*)output,(width>>1)*(bpp>>3),line);
+        else memxor_greendotted_16bpp((uint16_t*)output,(width>>1)*(bpp>>3),line);
+    }
+    if (feedback) {
+        *feedback = next;
+    }
+    return true;
+}
+
 typedef void (* VGA_RawLine_Handler)(uint8_t *dst,Bitu vidstart, Bitu line);
 typedef uint8_t * (* VGA_Line_Handler)(Bitu vidstart, Bitu line);
 
@@ -333,24 +458,138 @@ static VGA_Line_Handler VGA_DrawLine;
 static VGA_RawLine_Handler VGA_DrawRawLine;
 static uint8_t *TempLine = NULL;
 static unsigned int TempLineSize = 0;
+// Live scratch lifetime owner. A change of writer/geometry/layout requires a
+// fresh observation of the actual scratch producer, never reuse stale history.
+static VGA_TextFeedback VGA_LiveTextFeedback;
+static unsigned VGA_LiveTextWidth = 0;
+static bool VGA_LiveTextValid = false;
+// A complete uniform fill defines every potential feedback coordinate, not
+// just the width at which it happened. Keep its logical native byte pattern
+// until another writer changes scratch. No allocation/capacity snapshot.
+static bool VGA_LiveUniformValid = false;
+static void VGA_ForgetUniform(void) { VGA_LiveUniformValid = false; }
+static uint32_t VGA_LiveUniformPixel = 0;
+static unsigned VGA_LiveUniformBytes = 1;
+static void VGA_InvalidateLiveText(void) {
+    VGA_LiveTextValid = false;
+    VGA_LiveUniformValid = false;
+}
+static void VGA_RememberUniform(uint32_t pixel, unsigned bytes) {
+    VGA_LiveUniformPixel = pixel;
+    VGA_LiveUniformBytes = bytes;
+    VGA_LiveUniformValid = true;
+}
+
+// Explicit restore/continuation and the default renderer share scratch. An
+// external producer supersedes the derived live owner, but the live producer
+// itself must keep its identity across nested selected/text/overlay calls.
+static void VGA_SupersedeLiveText(const VGA_TextFeedback *owner) {
+    VGA_ForgetUniform();
+    if (owner != &VGA_LiveTextFeedback) VGA_LiveTextValid = false;
+}
+
+static VGA_TextFeedback *VGA_LiveTextForWriter(unsigned width, unsigned bpp) {
+    // Source coordinates belong to the continuation, not the destination
+    // packing. Each writer validates/remaps them against its current output.
+    if (!VGA_LiveTextValid || width != VGA_LiveTextWidth || bpp != 32) {
+        VGA_LiveTextValid = false;
+        return nullptr;
+    }
+    return &VGA_LiveTextFeedback;
+}
+static const uint8_t *VGA_LiveTextStorage(size_t &capacity) {
+    capacity = TempLineSize;
+    return TempLine;
+}
+
+
 static float hretrace_fx_avg = 0;
+#include "vga_scanline.h"
+#include "vga_text_owner_record.h"
+static VGA_TextOwnerState VGA_CurrentTextOwner() {
+    VGA_TextOwnerState state;
+    state.valid=VGA_LiveTextValid;state.width=VGA_LiveTextWidth;
+    state.feedback=VGA_LiveTextFeedback;state.uniform=VGA_LiveUniformValid;
+    state.period=VGA_LiveUniformBytes;state.pixel=VGA_LiveUniformPixel;
+    return state;
+}
+static void VGA_InstallTextOwner(const VGA_TextOwnerState &state) {
+    VGA_LiveTextValid=state.valid;VGA_LiveTextWidth=state.width;
+    VGA_LiveTextFeedback=state.feedback;VGA_LiveUniformValid=state.uniform;
+    VGA_LiveUniformBytes=state.period;VGA_LiveUniformPixel=state.pixel;
+}
+bool VGA_ScanlineLogicalBytes(std::string &bytes,bool install,bool encode) {
+    auto owner=VGA_CurrentTextOwner();std::string history,scratch;
+    if(encode){
+        if(!VGA_TextOwnerRecord(history,false,true,owner) ||
+           !VGA_ScanlineRecord(scratch,false,true,TempLine,TempLineSize,hretrace_fx_avg))return false;
+        bytes="VL03"+history+scratch;return true;
+    }
+    if(bytes.size()<28 || bytes.compare(0,4,"VL03"))return false;
+    history=bytes.substr(4,24);scratch=bytes.substr(28);
+    if(!VGA_TextOwnerRecord(history,true,false,owner) ||
+       !VGA_ScanlineRecord(scratch,install,false,TempLine,TempLineSize,hretrace_fx_avg))return false;
+    if(install)VGA_InstallTextOwner(owner);
+    return true;
+}
+
 
 bool TempLineAlloc(unsigned int w) {
-	if (TempLine) return false;
+    if (TempLine) return false;
+    // The renderer writes four bytes per pixel plus its scratch margin.
+    // Reject overflow before allocating a smaller-than-requested scanline.
+    unsigned int bytes = 0;
+    if (!VGA_ScanlineStorageSize(w,bytes)) return false;
+    auto *line = static_cast<uint8_t*>(calloc(1, bytes));
+    if (!line) return false;
+    TempLine = line;
+    TempLineSize = bytes;
+    VGA_InvalidateLiveText();
+    return true;
+}
 
-	TempLineSize = w * 4 + 1024;
-	if ((TempLine=(uint8_t*)calloc(1,TempLineSize)) == NULL) {
-		TempLineSize = 0;
-		return false;
-	}
+// Common logical-mode reconstruction. Stage replacement before releasing any
+// destination storage; never replay VGA setup or advance the machine.
+bool TempLineRebuild(unsigned int width) {
+    unsigned bytes = 0;
+    if (!width || !VGA_ScanlineStorageSize(width,bytes)) return false;
+    auto *replacement = static_cast<uint8_t*>(calloc(1,bytes));
+    if (!replacement) return false;
+    free(TempLine);
+    TempLine = replacement;
+    TempLineSize = bytes;
+    VGA_InvalidateLiveText();
+    return true;
+}
 
-	return true;
+bool TempLinePrepareRebuild(unsigned width,std::function<bool()> &prepared) {
+    unsigned bytes=0;if(!width || !VGA_ScanlineStorageSize(width,bytes))return false;
+    struct Storage {uint8_t *data=nullptr;~Storage(){free(data);}};
+    auto storage=std::make_shared<Storage>();storage->data=static_cast<uint8_t*>(calloc(1,bytes));
+    if(!storage->data)return false;
+    auto *binding=TempLine;const auto capacity=TempLineSize;
+    prepared=[storage,binding,capacity,bytes](){
+        if(!storage->data || TempLine!=binding || TempLineSize!=capacity)return false;
+        free(TempLine);TempLine=storage->data;storage->data=nullptr;TempLineSize=bytes;
+        VGA_InvalidateLiveText();return true;
+    };return true;
 }
 
 void TempLineFree(void) {
-	if (TempLine) free(TempLine);
-	TempLine = NULL;
+    VGA_InvalidateLiveText();
+    if (TempLine) free(TempLine);
+    TempLine = NULL;
+    TempLineSize = 0;
 }
+
+// Explicit continuation owner uses the real allocation boundary. Allocation
+// failure (including an existing allocation) must not reset its logical history.
+static bool TempLineAllocContext(unsigned int width, VGA_TextFeedback &feedback) {
+    if (!TempLineAlloc(width)) return false;
+    feedback.nibble = 0; // the common allocator initializes every scratch byte
+    return true;
+}
+
 
 void pc98_update_display_page_ptr(void);
 
@@ -968,9 +1207,9 @@ static uint8_t * VGA_Draw_Linear_Line_24_to_32_HWMouse_Base(Bitu vidstart, Bitu 
                     // X11 mode: draw when mask bit is set, otherwise transparent
                     if (bitsA & bit) {
                         if (bitsB & bit) {
-                            *xat = *(uint16_t*)vga.s3.hgc.forestack;
+                            *xat = VGA_CursorColor<uint16_t>(vga.s3.hgc.forestack);
                         } else {
-                            *xat = *(uint16_t*)vga.s3.hgc.backstack;
+                            *xat = VGA_CursorColor<uint16_t>(vga.s3.hgc.backstack);
                         }
                     }
                 } else {
@@ -979,9 +1218,9 @@ static uint8_t * VGA_Draw_Linear_Line_24_to_32_HWMouse_Base(Bitu vidstart, Bitu 
                         if (bitsB&bit) *xat ^= ~0U;
                         //else Transparent
                     } else if (bitsB&bit) {
-                        *xat = *(uint32_t*)vga.s3.hgc.forestack;
+                        *xat = VGA_CursorColor<uint32_t>(vga.s3.hgc.forestack);
                     } else {
-                        *xat = *(uint32_t*)vga.s3.hgc.backstack;
+                        *xat = VGA_CursorColor<uint32_t>(vga.s3.hgc.backstack);
                     }
                 }
                 xat++;
@@ -1863,9 +2102,9 @@ static uint8_t * VGA_Draw_VGA_Line_Xlat32_HWMouse( Bitu vidstart, Bitu /*line*/)
                         // X11 mode: draw when mask bit is set, otherwise transparent
                         if (bitsA & bit) {
                             if (bitsB & bit) {
-                                *xat = *(uint16_t*)vga.s3.hgc.forestack;
+                                *xat = VGA_CursorColor<uint16_t>(vga.s3.hgc.forestack);
                             } else {
-                                *xat = *(uint16_t*)vga.s3.hgc.backstack;
+                                *xat = VGA_CursorColor<uint16_t>(vga.s3.hgc.backstack);
                             }
                         }
                     } else {
@@ -1951,9 +2190,9 @@ static uint8_t * VGA_Draw_VGA_Line_HWMouse( Bitu vidstart, Bitu /*line*/) {
                     // X11 mode: draw when mask bit is set, otherwise transparent
                     if (bitsA & bit) {
                         if (bitsB & bit) {
-                            *xat = *(uint16_t*)vga.s3.hgc.forestack;
+                            *xat = VGA_CursorColor<uint16_t>(vga.s3.hgc.forestack);
                         } else {
-                            *xat = *(uint16_t*)vga.s3.hgc.backstack;
+                            *xat = VGA_CursorColor<uint16_t>(vga.s3.hgc.backstack);
                         }
                     }
                 } else {
@@ -2038,9 +2277,9 @@ static uint8_t * VGA_Draw_LIN16_Line_HWMouse_Base(Bitu vidstart, Bitu /*line*/) 
                     // X11 mode: draw when mask bit is set, otherwise transparent
                     if (bitsA & bit) {
                         if (bitsB & bit) {
-                            *xat = *(uint16_t*)vga.s3.hgc.forestack;
+                            *xat = VGA_CursorColor<uint16_t>(vga.s3.hgc.forestack);
                         } else {
-                            *xat = *(uint16_t*)vga.s3.hgc.backstack;
+                            *xat = VGA_CursorColor<uint16_t>(vga.s3.hgc.backstack);
                         }
                     }
                 } else {
@@ -2052,9 +2291,9 @@ static uint8_t * VGA_Draw_LIN16_Line_HWMouse_Base(Bitu vidstart, Bitu /*line*/) 
                     } else if (bitsB&bit) {
                         // Source as well as destination are uint8_t arrays, 
                         // so this should work out endian-wise?
-                        *xat = *(uint16_t*)vga.s3.hgc.forestack;
+                        *xat = VGA_CursorColor<uint16_t>(vga.s3.hgc.forestack);
                     } else {
-                        *xat = *(uint16_t*)vga.s3.hgc.backstack;
+                        *xat = VGA_CursorColor<uint16_t>(vga.s3.hgc.backstack);
                     }
                 }
                 xat++;
@@ -2136,9 +2375,9 @@ static uint8_t * VGA_Draw_LIN32_Line_HWMouse_Base(Bitu vidstart, Bitu /*line*/) 
                     // X11 mode: draw when mask bit is set, otherwise transparent
                     if (bitsA & bit) {
                         if (bitsB & bit) {
-                            *xat = *(uint16_t*)vga.s3.hgc.forestack;
+                            *xat = VGA_CursorColor<uint16_t>(vga.s3.hgc.forestack);
                         } else {
-                            *xat = *(uint16_t*)vga.s3.hgc.backstack;
+                            *xat = VGA_CursorColor<uint16_t>(vga.s3.hgc.backstack);
                         }
                     }
                 } else {
@@ -2147,9 +2386,9 @@ static uint8_t * VGA_Draw_LIN32_Line_HWMouse_Base(Bitu vidstart, Bitu /*line*/) 
                         if (bitsB&bit) *xat ^= ~0U;
                         //else Transparent
                     } else if (bitsB&bit) {
-                        *xat = *(uint32_t*)vga.s3.hgc.forestack;
+                        *xat = VGA_CursorColor<uint32_t>(vga.s3.hgc.forestack);
                     } else {
-                        *xat = *(uint32_t*)vga.s3.hgc.backstack;
+                        *xat = VGA_CursorColor<uint32_t>(vga.s3.hgc.backstack);
                     }
                 }
                 xat++;
@@ -3004,7 +3243,40 @@ template <const unsigned int card,typename templine_type_t> static inline uint8_
         return NULL;
 }
 
-static uint8_t* EGAVGA_TEXT_Combined_Draw_Line_SuperMegazeux(uint8_t *dst,Bitu vidstart,Bitu line) {
+static uint8_t* EGAVGA_TEXT_Combined_Draw_Line_SuperMegazeux(uint8_t *dst,Bitu vidstart,Bitu line,
+        VGA_TextFeedback *feedback = nullptr, size_t capacity = 0) {
+
+    // Restore prior logical byte history before EGA emits current glyph pixels.
+    // Never rewrite output after the consumer has received it to normalize packing.
+    const size_t feedback_offset = 16u + (vga.draw.width & ~1u);
+    const unsigned destination_shifts[4] = {
+        unsigned(GFX_Rshift), unsigned(GFX_Gshift), unsigned(GFX_Bshift), 24};
+    if (feedback) {
+        uint8_t checked = 0;
+        // The explicit context introduces accesses outside the glyph producer's
+        // stores. Validate their complete extent before the first write.
+        if (vga.draw.width > (std::numeric_limits<size_t>::max() - 16) / 4)
+            return nullptr;
+        const size_t output_end = size_t(16) + size_t(vga.draw.width) * 4;
+        // Glyph production is byte-oriented here, and its blocks/panning are
+        // independent of the later expanded output width. Bound BOTH writers
+        // before restoring history or invoking the glyph producer.
+        const size_t dots = vga.draw.char9dot ? 9u : 8u;
+        const size_t extra = vga.draw.panning ? 1u : 0u;
+        if (vga.draw.panning > 16 ||
+            vga.draw.blocks > (std::numeric_limits<size_t>::max()-16)/dots-extra)
+            return nullptr;
+        const size_t glyph_end = (16u-vga.draw.panning) +
+            (size_t(vga.draw.blocks)+extra)*dots;
+        if (capacity < glyph_end) return nullptr;
+        if (!dst || vga.draw.width < 4 || capacity < output_end ||
+            feedback_offset >= capacity || feedback->nibble > 15 ||
+            !VGA_TextSourceByte(0, unsigned(feedback_offset & 3u),
+                feedback->source_shifts, destination_shifts, checked))
+            return nullptr; // malformed context has no producer effects
+        VGA_SupersedeLiveText(feedback); // validated producer owns shared scratch
+        dst[feedback_offset] = uint8_t((dst[feedback_offset] & 0xf0) | feedback->nibble);
+    }
 	/* Render it like EGA so that only that part of the VGA pipeline is simulated, to produce
 	 * the 6-bit attribute controller values PRIOR to color palette translation that this
 	 * function needs to pair, take the low 4 bits, and combine into an 8-bit value in the
@@ -3055,6 +3327,15 @@ static uint8_t* EGAVGA_TEXT_Combined_Draw_Line_SuperMegazeux(uint8_t *dst,Bitu v
 		} while (1);
 	}
 
+    if (feedback) {
+        uint32_t pixel = 0;
+        std::memcpy(&pixel, dst + (feedback_offset & ~size_t(3)), sizeof(pixel));
+        uint8_t source_value = 0;
+        VGA_TextSourceByte(pixel, unsigned(feedback_offset & 3u),
+            feedback->source_shifts, destination_shifts, source_value);
+        feedback->nibble = source_value & 15;
+    }
+
 	return row;
 }
 
@@ -3064,11 +3345,49 @@ static uint8_t* EGA_TEXT_Xlat8_Draw_Line(Bitu vidstart, Bitu line) {
 }
 
 // combined 8/9-dot wide text mode 16bpp line drawing function
-static uint8_t* VGA_TEXT_Xlat32_Draw_Line(Bitu vidstart, Bitu line) {
+static uint8_t* VGA_TEXT_Xlat32_Draw_Line_Context(Bitu vidstart, Bitu line, VGA_TextFeedback *feedback) {
+
     /* Pixels are 8 bits wide (two four), which is NORMALLY used in 256-color mode.
      * Why would anyone set this bit in text mode? Super Megazeux tweakmode, 256-color text mode, of course! */
-    if ((vga.attr.mode_control & 0x40) && enable_supermegazeux_256colortext) return EGAVGA_TEXT_Combined_Draw_Line_SuperMegazeux(TempLine,vidstart,line);
-    return EGAVGA_TEXT_Combined_Draw_Line<MCH_VGA,uint32_t>(TempLine,vidstart,line);
+    if ((vga.attr.mode_control & 0x40) && enable_supermegazeux_256colortext)
+        return EGAVGA_TEXT_Combined_Draw_Line_SuperMegazeux(TempLine,vidstart,line,feedback,TempLineSize);
+    const size_t tail = 16u + (vga.draw.width & ~1u);
+    const unsigned shifts[4] = {unsigned(GFX_Rshift),unsigned(GFX_Gshift),unsigned(GFX_Bshift),24};
+    if (feedback) {
+        uint8_t checked = 0;
+        // Ordinary text writes 32-bit pixels starting at 16-panning pixels,
+        // unlike the byte-oriented SuperMegazeux glyph stage. Check the
+        // complete producer extent before even restoring the feedback byte.
+        const size_t dots = vga.draw.char9dot ? 9u : 8u;
+        const size_t maximum_pixels = std::numeric_limits<size_t>::max() / 4;
+        const size_t extra_block = vga.draw.panning ? 1u : 0u;
+        if (vga.draw.panning > 16 || vga.draw.blocks > maximum_pixels / dots - extra_block)
+            return nullptr;
+        const size_t pixels = (size_t(vga.draw.blocks) + extra_block) * dots;
+        const size_t prefix = 16u - vga.draw.panning;
+        if (pixels > maximum_pixels - prefix ||
+            TempLineSize < (pixels + prefix) * 4)
+            return nullptr;
+        if (!TempLine || tail > TempLineSize || TempLineSize-tail < 4 || feedback->nibble > 15 ||
+            !VGA_TextSourceByte(0,unsigned(tail & 3u),feedback->source_shifts,shifts,checked))
+            return nullptr;
+        VGA_SupersedeLiveText(feedback);
+        TempLine[tail] = uint8_t((TempLine[tail] & 0xf0) | feedback->nibble);
+    }
+    auto *row = EGAVGA_TEXT_Combined_Draw_Line<MCH_VGA,uint32_t>(TempLine,vidstart,line);
+    if (feedback) {
+        uint32_t pixel = 0;
+        std::memcpy(&pixel,TempLine+(tail & ~size_t(3)),sizeof(pixel));
+        uint8_t value = 0;
+        VGA_TextSourceByte(pixel,unsigned(tail & 3u),feedback->source_shifts,shifts,value);
+        feedback->nibble = value & 15;
+    }
+    return row;
+}
+
+static uint8_t* VGA_TEXT_Xlat32_Draw_Line(Bitu vidstart, Bitu line) {
+    VGA_InvalidateLiveText(); // legacy direct callers also overwrite scratch
+    return VGA_TEXT_Xlat32_Draw_Line_Context(vidstart,line,nullptr);
 }
 
 static void VGA_TEXT_Xlat32_RawDraw_Line(uint8_t *dst,Bitu vidstart, Bitu line) {
@@ -3742,7 +4061,7 @@ static uint8_t VGA_GetBlankedIndex() {
 /* this is now called PER LINE because most VGA cards do not double-buffer the value.
  * a few demos rely on line compare schenanigans to play with the raster, as does my own VGA test program --J.C. */
 void VGA_Update_SplitLineCompare() {
-    vga.draw.split_line = (vga.config.line_compare + 1) / vga.draw.render_max;
+
 
     if (svgaCard==SVGA_S3Trio) {
         /* FIXME: Is this really necessary? Is this what S3 chipsets do?
@@ -3769,12 +4088,11 @@ void VGA_Update_SplitLineCompare() {
          *        on line 3, it can begin updating line compare to continue repeating the first scanline.
          *
          * TODO: Pull out some S3 graphics cards and check split line behavior when line_compare == 0 */
-        if (vga.config.line_compare==0) vga.draw.split_line=0;
-        if (vga.s3.reg_42 & 0x20) { // interlaced mode
-            vga.draw.split_line *= 2;
-        }
+
     }
-    vga.draw.split_line -= vga.draw.vblank_skip;
+    VGA_ApplySplitCompare(effective_split_compare,vga.draw,
+        {2,svgaCard==SVGA_S3Trio,(vga.s3.reg_42 & 0x20)!=0,
+         vga.config.line_compare,vga.draw.render_max,vga.draw.vblank_skip});
 }
 
 void VGA_DAC_DeferredUpdateColorPalette();
@@ -3823,8 +4141,19 @@ struct BIOSlogo_t {
 
 static BIOSlogo_t BIOSlogo;
 
-static uint8_t *VGA_DrawLineBiosLogoOverlay(Bitu vidstart, Bitu line) {
-	uint8_t *r = BIOSlogo.DrawLine(vidstart,line);
+static uint8_t *VGA_DrawLineBiosLogoOverlayContext(Bitu vidstart, Bitu line, VGA_TextFeedback *feedback) {
+    if (feedback) {
+        uint8_t checked = 0;
+        const unsigned shifts[4] = {unsigned(GFX_Rshift),unsigned(GFX_Gshift),unsigned(GFX_Bshift),24};
+        if (feedback->nibble > 15 ||
+            !VGA_TextSourceByte(0,0,feedback->source_shifts,shifts,checked)) return nullptr;
+    }
+    // Compose the underlying text producer's recurrence even when the logo
+    // misses it. A later overlay update only replaces the covered coordinate.
+    uint8_t *r = feedback && BIOSlogo.DrawLine == VGA_TEXT_Xlat32_Draw_Line
+        ? VGA_TEXT_Xlat32_Draw_Line_Context(vidstart,line,feedback)
+        : BIOSlogo.DrawLine(vidstart,line);
+    if (!r) return nullptr;
 
 	/* Remember my snarky comments below about how somehow drawing on the scaline corrupts video memory
 	 * even if the scanline is a translated copy of the video memory? This applies here to. Why? Who
@@ -3845,6 +4174,21 @@ static uint8_t *VGA_DrawLineBiosLogoOverlay(Bitu vidstart, Bitu line) {
 					while (x < m && x < vga.draw.width) {
 						const unsigned char pixel = *src++;
 						const unsigned char *p = BIOSlogo.palette + (pixel * 3u);
+                        if (feedback) {
+                            const size_t coordinate = size_t(16) + (vga.draw.width & ~1u);
+                            const size_t pixel_offset = size_t(bofs) + size_t(x)*4;
+                            if (coordinate >= pixel_offset && coordinate-pixel_offset < 4) {
+                                // The historical overlay is NOT canonical RGBA:
+                                // its blue term adds the shift. Preserve local
+                                // output, but derive recurrence in source packing.
+                                const uint32_t source_pixel =
+                                    (uint32_t(p[0]) << feedback->source_shifts[0]) +
+                                    (uint32_t(p[1]) << feedback->source_shifts[1]) +
+                                    (uint32_t(p[2]) + feedback->source_shifts[2]);
+                                feedback->nibble = uint8_t(source_pixel >>
+                                    (unsigned(coordinate-pixel_offset)*8u)) & 15;
+                            }
+                        }
 						*dst++ = (p[0] << GFX_Rshift) + (p[1] << GFX_Gshift) + (p[2] + GFX_Bshift); x++;
 					}
 				}
@@ -3854,6 +4198,8 @@ static uint8_t *VGA_DrawLineBiosLogoOverlay(Bitu vidstart, Bitu line) {
 					unsigned int x = BIOSlogo.x;
 					while (x < m && x < vga.draw.width) {
 						const unsigned char pixel = *src++;
+                        if (feedback && size_t(bofs)+x == size_t(16)+(vga.draw.width & ~1u))
+                            feedback->nibble = pixel & 15;
 						*dst++ = (pixel & 0x3Fu) + 0xC0u; x++; /* use the last 64 colors, first 64 used by rendering */
 					}
 				}
@@ -3862,6 +4208,71 @@ static uint8_t *VGA_DrawLineBiosLogoOverlay(Bitu vidstart, Bitu line) {
 	}
 
 	return r;
+}
+
+static uint8_t *VGA_DrawLineBiosLogoOverlay(Bitu vidstart, Bitu line) {
+    return VGA_DrawLineBiosLogoOverlayContext(vidstart,line,nullptr);
+}
+
+// One selected-handler boundary for explicit continuation ownership. Legacy
+// drawing remains unrestricted; a supplied context must never silently fall
+// through to a producer which cannot maintain it.
+static uint8_t *VGA_DrawSelectedLine(Bitu address, Bitu line,
+        VGA_TextFeedback *feedback = nullptr) {
+    if (!VGA_DrawLine) return nullptr;
+    if (!feedback) {
+        const bool text = VGA_DrawLine == VGA_TEXT_Xlat32_Draw_Line ||
+            (VGA_DrawLine == VGA_DrawLineBiosLogoOverlay &&
+             BIOSlogo.DrawLine == VGA_TEXT_Xlat32_Draw_Line);
+        const unsigned shifts[4] = {unsigned(GFX_Rshift),unsigned(GFX_Gshift),unsigned(GFX_Bshift),24};
+        bool same = VGA_LiveTextValid && VGA_LiveTextWidth == vga.draw.width;
+        if (!text) {
+            VGA_InvalidateLiveText();
+            return VGA_DrawLine(address,line);
+        }
+        if (!same) {
+            VGA_LiveTextValid = false;
+            VGA_TextFeedback initial;
+            for (unsigned c=0;c<4;++c) initial.source_shifts[c] = shifts[c];
+            if (VGA_LiveUniformValid) {
+                const size_t coordinate = size_t(16)+(vga.draw.width & ~1u);
+                // Interpret the repeated source word in the same native byte
+                // order as the actual fill, independently of the new width.
+                uint8_t pattern[4] = {};
+                if (VGA_LiveUniformBytes == 1) pattern[0] = uint8_t(VGA_LiveUniformPixel);
+                else if (VGA_LiveUniformBytes == 2) {
+                    const uint16_t word = uint16_t(VGA_LiveUniformPixel);
+                    std::memcpy(pattern,&word,2);
+                } else std::memcpy(pattern,&VGA_LiveUniformPixel,4);
+                initial.nibble = pattern[coordinate % VGA_LiveUniformBytes] & 15;
+            } else if (!VGA_TextFeedbackObserve(initial,vga.draw.width,TempLine,TempLineSize,shifts))
+                return VGA_DrawLine(address,line); // legacy path, not qualified continuation
+            VGA_LiveTextFeedback = initial;
+            VGA_LiveTextWidth = vga.draw.width;
+        }
+        VGA_LiveUniformValid = false; // the selected producer now owns writes
+        VGA_LiveTextValid = true;
+        auto *result = VGA_DrawSelectedLine(address,line,&VGA_LiveTextFeedback);
+        if (!result) {
+            VGA_LiveTextValid = false;
+            return VGA_DrawLine(address,line); // preserve ordinary execution semantics
+        }
+        return result;
+    }
+    uint8_t *result = nullptr;
+    if (VGA_DrawLine == VGA_TEXT_Xlat32_Draw_Line)
+        result = VGA_TEXT_Xlat32_Draw_Line_Context(address,line,feedback);
+    else if (VGA_DrawLine == VGA_DrawLineBiosLogoOverlay &&
+             BIOSlogo.DrawLine == VGA_TEXT_Xlat32_Draw_Line)
+        result = VGA_DrawLineBiosLogoOverlayContext(address,line,feedback);
+    if (result) {
+        // Publish the producer's SOURCE recurrence, never re-observe destination
+        // pixels: BIOS arithmetic is deliberately not an RGBA permutation.
+        VGA_LiveTextFeedback = *feedback;
+        VGA_LiveTextWidth = vga.draw.width;
+        VGA_LiveTextValid = true;
+    }
+    return result; // unsupported or malformed explicit owner has no effects
 }
 
 void VGA_BIOSLogoUpdatePalette(void) {
@@ -3913,6 +4324,69 @@ void VGA_WriteBiosLogoPalette(unsigned int start,unsigned int count,unsigned cha
 
 void VGA_FreeBiosLogo(void) {
 	BIOSlogo.free();
+}
+
+// Common blank writer: context, when supplied by a continuation owner, is
+// reconciled by the same operation that emits the uniform scratch contents.
+static bool VGA_BlankScanline(VGA_TextFeedback *feedback = nullptr) {
+    if (!feedback) feedback = VGA_LiveTextForWriter(vga.draw.width,vga.draw.bpp);
+    const unsigned shifts[4] = {unsigned(GFX_Rshift),unsigned(GFX_Gshift),unsigned(GFX_Bshift),24};
+    VGA_TextFeedback next;
+    if (feedback) {
+        if (feedback->nibble > 15) return false;
+        next = *feedback;
+        const size_t tail = 16u + (vga.draw.width & ~1u);
+        if (!TempLine || tail >= TempLineSize || !vga.draw.width) return false;
+        if (vga.draw.bpp == 32) {
+            if (!VGA_TextFeedbackFromPixel(next,vga.draw.width,vga.dac.xlat32[bg_color_index],shifts)) return false;
+        } else if (vga.draw.bpp == 16) {
+            // Repeated guest pixel word, not destination RGBA presentation.
+            const uint16_t word = vga.dac.xlat16[bg_color_index];
+            next.nibble = uint8_t(word >> ((tail & 1u)*8u)) & 15;
+        } else if (vga.draw.bpp == 8) {
+            next.nibble = uint8_t(bg_color_index) & 15;
+        } else return false;
+    }
+    VGA_SupersedeLiveText(feedback);
+    if (vga.draw.bpp==8) {
+        memset(TempLine, bg_color_index, TempLineSize);
+    } else if (vga.draw.bpp==16) {
+        uint16_t* wptr = (uint16_t*) TempLine;
+        uint16_t value = vga.dac.xlat16[bg_color_index];
+        for (Bitu i = 0; i < TempLineSize/2; i++) {
+            wptr[i] = value;
+        }
+    } else if (vga.draw.bpp==32) {
+        uint32_t* wptr = (uint32_t*) TempLine;
+        uint32_t value = vga.dac.xlat32[bg_color_index];
+        for (Bitu i = 0; i < TempLineSize/4; i++) {
+            wptr[i] = value;
+        }
+    }
+
+    if (feedback) *feedback = next;
+    if (vga.draw.bpp == 8) VGA_RememberUniform(uint8_t(bg_color_index),1);
+    else if (vga.draw.bpp == 16) VGA_RememberUniform(vga.dac.xlat16[bg_color_index],2);
+    else if (vga.draw.bpp == 32) VGA_RememberUniform(vga.dac.xlat32[bg_color_index],4);
+    return true;
+}
+
+
+// Disabled EGA output overwrites the complete allocation, independently of
+// palette and output pixel format. Its next-use recurrence is exactly zero.
+static bool VGA_ClearScanline(VGA_TextFeedback *feedback = nullptr) {
+    if (!TempLine || !TempLineSize) return false;
+    if (!feedback && VGA_LiveTextValid) {
+        // A full clear replaces history even when geometry/packing changed;
+        // retain that identity for a same-geometry next consumer only.
+        feedback = VGA_LiveTextForWriter(vga.draw.width,vga.draw.bpp);
+    }
+    if (feedback && feedback->nibble > 15) return false;
+    VGA_SupersedeLiveText(feedback);
+    memset(TempLine,0,TempLineSize);
+    if (feedback) feedback->nibble = 0;
+    VGA_RememberUniform(0,1);
+    return true;
 }
 
 static void VGA_DrawSingleLine(Bitu /*blah*/) {
@@ -3993,33 +4467,11 @@ again:
                     bg_color_index = 0;
                     break;
             }
-            if (vga.draw.bpp==8) {
-                memset(TempLine, bg_color_index, TempLineSize);
-            } else if (vga.draw.bpp==16) {
-                uint16_t* wptr = (uint16_t*) TempLine;
-                uint16_t value = vga.dac.xlat16[bg_color_index];
-                for (Bitu i = 0; i < TempLineSize/2; i++) {
-                    wptr[i] = value;
-                }
-            } else if (vga.draw.bpp==32) {
-                uint32_t* wptr = (uint32_t*) TempLine;
-                uint32_t value = vga.dac.xlat32[bg_color_index];
-                for (Bitu i = 0; i < TempLineSize/4; i++) {
-                    wptr[i] = value;
-                }
-            }
+            VGA_BlankScanline();
 
-            if (vga_page_flip_occurred) {
-                memxor(TempLine,0xFF,vga.draw.width*(vga.draw.bpp>>3));
-                vga_page_flip_occurred = false;
-            }
-            if (vga_3da_polled) {
-                if (vga.draw.bpp==32)
-                    memxor_greendotted_32bpp((uint32_t*)TempLine,(vga.draw.width>>1)*(vga.draw.bpp>>3),vga.draw.lines_done);
-                else
-                    memxor_greendotted_16bpp((uint16_t*)TempLine,(vga.draw.width>>1)*(vga.draw.bpp>>3),vga.draw.lines_done);
-                vga_3da_polled = false;
-            }
+            VGA_DebugScanline(TempLine,vga.draw.width,vga.draw.bpp,vga.draw.lines_done,vga_page_flip_occurred,vga_3da_polled);
+            vga_page_flip_occurred = false;
+            vga_3da_polled = false;
             RENDER_DrawLine(TempLine);
         } else {
             if ((CaptureState & CAPTURE_RAWIMAGE) && VGA_DrawRawLine && rawshot.capturing) {
@@ -4030,7 +4482,7 @@ again:
                     rawshot.render_y++;
                 }
             }
-            uint8_t * data=VGA_DrawLine( vga.draw.address, vga.draw.address_line );
+            uint8_t * data=VGA_DrawSelectedLine( vga.draw.address, vga.draw.address_line );
             /* WARNING: For magic reasons possibly related to gremlins added by the GNU C++ compiler or other otherworldly phenomena,
              *          modifying the rendered scanline pointed to by *data somehow corrupts the video memory of the guest, even though
              *          *data is 8bpp or 32bpp pixel data that was translated FROM the guest video memory TO a host bitmap and writing
@@ -4063,21 +4515,12 @@ again:
                 if (video_debug_overlay && vga.draw.width < render.src.width)
                     VGA_DrawDebugLine(TempLine+size_t(data-TempLine)+(vga.draw.width*((vga.draw.bpp+7u)>>3u)),render.src.width-vga.draw.width);
 
-                if (vga_page_flip_occurred) {
-                    memxor(data,0xFF,vga.draw.width*(vga.draw.bpp>>3));
-                    vga_page_flip_occurred = false;
-                }
-
-                if (vga_3da_polled) {
-                    if (vga.draw.bpp==32)
-                        memxor_greendotted_32bpp((uint32_t*)data,(vga.draw.width>>1)*(vga.draw.bpp>>3),vga.draw.lines_done);
-                    else
-                        memxor_greendotted_16bpp((uint16_t*)data,(vga.draw.width>>1)*(vga.draw.bpp>>3),vga.draw.lines_done);
-
-                    vga_3da_polled = false;
-                }
+                VGA_DebugScanline(data,vga.draw.width,vga.draw.bpp,vga.draw.lines_done,vga_page_flip_occurred,vga_3da_polled);
+                vga_page_flip_occurred = false;
+                vga_3da_polled = false;
             }
 
+            if (video_debug_overlay) VGA_InvalidateLiveText();
             RENDER_DrawLine(data);
         }
     }
@@ -4151,7 +4594,7 @@ static void VGA_DrawEGASingleLine(Bitu /*blah*/) {
 
     if (!skiprender) {
         if (GCC_UNLIKELY(vga.attr.disabled && !vga.dosboxig.svga)) {
-            memset(TempLine, 0, TempLineSize);
+            VGA_ClearScanline();
             RENDER_DrawLine(TempLine);
         } else {
             Bitu address = vga.draw.address;
@@ -4177,9 +4620,10 @@ static void VGA_DrawEGASingleLine(Bitu /*blah*/) {
                     rawshot.render_y++;
                 }
             }
-            uint8_t * data=VGA_DrawLine(address, vga.draw.address_line ); 
+            uint8_t * data=VGA_DrawSelectedLine(address, vga.draw.address_line );
             if (video_debug_overlay && vga.draw.width < render.src.width) VGA_DrawDebugLine(data+(vga.draw.width*((vga.draw.bpp+7u)>>3u)),render.src.width-vga.draw.width);
 
+            if (video_debug_overlay) VGA_InvalidateLiveText();
             RENDER_DrawLine(data);
         }
     }
@@ -6458,20 +6902,23 @@ static void VGA_VerticalTimer(Bitu /*val*/) {
 	vga.draw.address_line = vga.config.hlines_skip;
 	if (IS_EGAVGA_ARCH) VGA_Update_SplitLineCompare();
 	vga.draw.address = vga.config.real_start;
-	vga.draw.byte_panning_shift = 0;
+	VGA_ApplyPanningScale(effective_panning_source,vga.draw,VGA_PanningSource::Reset);
 
 	float draw_skip = 0.0;
 
+    vga.draw.linear_mask=VGA_ResolveFrameMask(vga.draw.linear_mask,vga.mem.memmask,
+        vga.mode,machine,vga.dosboxig.svga,vga.config.compatible_chain4,
+        svgaCard==SVGA_None,svgaCard==SVGA_TsengET3K || svgaCard==SVGA_TsengET4K,
+        hercCard==HERC_InColor,vga.attr.mode_control,vga.gfx.mode);
 	if (vga.dosboxig.svga) {
 		vga.draw.address = vga.dosboxig.display_offset;
-		vga.draw.linear_mask = vga.mem.memmask;
 		vga.draw.address_line = 0;
 	}
 	else {
 		switch (vga.mode) {
 			case M_EGA:
 			case M_LIN4:
-				vga.draw.byte_panning_shift = 4u;
+				VGA_ApplyPanningScale(effective_panning_source,vga.draw,VGA_PanningSource::Planar);
 				vga.draw.address += vga.draw.bytes_skip;
 				vga.draw.address *= vga.draw.byte_panning_shift;
 
@@ -6479,26 +6926,17 @@ static void VGA_VerticalTimer(Bitu /*val*/) {
 				 * switch the CRTC to other non-BYTE modes:
 				 *
 				 * - "Unreal" by Future Crew, "Vectorballs", CRTC WORD mode */
-				if (vga.config.compatible_chain4 || svgaCard == SVGA_None)
-					vga.draw.linear_mask = 0x3ffffu & vga.mem.memmask; /* NTS: We allow EGA with less than 256KB! */
-				else
-					vga.draw.linear_mask = vga.mem.memmask;
 
 				vga.draw.address *= (Bitu)1u << (Bitu)vga.config.addr_shift; /* NTS: Remember the bizarre 4 x 4 mode most SVGA chipsets do */
 				break;
 			case M_VGA:
 				/* TODO: Various SVGA chipsets have a bit to enable/disable 256KB wrapping */
-				if (vga.config.compatible_chain4 || svgaCard == SVGA_None)
-					vga.draw.linear_mask = 0x3ffffu;
-				else
-					vga.draw.linear_mask = vga.mem.memmask;
 
 				if (svgaCard == SVGA_TsengET3K || svgaCard == SVGA_TsengET4K) {
 					if (vga.config.addr_shift == 1) /* NTS: Remember the ET4K steps by 4 pixels, one per byteplane, treats BYTE and DWORD modes the same */
 						vga.draw.address *= 2u;
 				}
 				else if (machine == MCH_MCGA) {
-					vga.draw.linear_mask = 0xffffu;
 					vga.draw.address *= 2u;
 					break;// don't fall through
 				}
@@ -6507,22 +6945,13 @@ static void VGA_VerticalTimer(Bitu /*val*/) {
 				}
 				/* fall through */
 			case M_LIN8:
-				if (svgaCard == SVGA_TsengET3K || svgaCard == SVGA_TsengET4K) {
-					// HACK: Disable 256KB VGA masking if we detect the SVGA modes.
-					if (vga.attr.mode_control & 1) {
-						if (vga.gfx.mode & 0x40) {
-							if (!(vga.attr.mode_control & 0x40)) {
-								vga.draw.linear_mask = vga.mem.memmask; // SVGA text mode
-							}
-						}
-					}
-				}
+
 				/* fall through */
 			case M_LIN15:
 			case M_LIN16:
 			case M_LIN24:
 			case M_LIN32:
-				vga.draw.byte_panning_shift = 4;
+				VGA_ApplyPanningScale(effective_panning_source,vga.draw,VGA_PanningSource::Linear);
 				vga.draw.address += vga.draw.bytes_skip;
 				vga.draw.address *= vga.draw.byte_panning_shift;
 				vga.draw.address += vga.draw.panning;
@@ -6539,31 +6968,22 @@ static void VGA_VerticalTimer(Bitu /*val*/) {
 				}
 				break;
 			case M_PACKED4:
-				vga.draw.byte_panning_shift = 4u;
+				VGA_ApplyPanningScale(effective_panning_source,vga.draw,VGA_PanningSource::Packed);
 				vga.draw.address += vga.draw.bytes_skip;
 				vga.draw.address *= vga.draw.byte_panning_shift;
 				break;
 			case M_PC98:
-				vga.draw.linear_mask = 0xfff; // 1 page
-				vga.draw.byte_panning_shift = 2;
+				VGA_ApplyPanningScale(effective_panning_source,vga.draw,VGA_PanningSource::Pc98);
 				vga.draw.address += vga.draw.bytes_skip;
 				vga.draw.cursor.address = vga.config.cursor_start;
 				break;
 			case M_TEXT:
-				vga.draw.byte_panning_shift = 2;
+				VGA_ApplyPanningScale(effective_panning_source,vga.draw,VGA_PanningSource::Text);
 				vga.draw.address += vga.draw.bytes_skip;
 				// fall-through
 			case M_TANDY_TEXT:
 			case M_HERC_TEXT:
-				if (machine==MCH_HERC && hercCard == HERC_InColor) vga.draw.linear_mask = 0x3fff; // 1 page x 4 bitplanes
-				else if (machine==MCH_HERC || machine==MCH_MDA) vga.draw.linear_mask = 0xfff; // 1 page
-				else if (IS_EGAVGA_ARCH || machine == MCH_MCGA) {
-					if (vga.config.compatible_chain4 || svgaCard == SVGA_None)
-						vga.draw.linear_mask = vga.mem.memmask & 0x3ffff;
-					else
-						vga.draw.linear_mask = vga.mem.memmask; // SVGA text mode
-				}
-				else vga.draw.linear_mask = 0x3fff; // CGA, Tandy 4 pages
+
 				if (IS_EGAVGA_ARCH) {
 					vga.draw.cursor.address=vga.config.cursor_start<<vga.config.addr_shift;
 					vga.draw.address <<= vga.config.addr_shift;
@@ -6582,8 +7002,7 @@ static void VGA_VerticalTimer(Bitu /*val*/) {
 						|| !vga.draw.blinking) ? true:false;
 				break;
 			case M_HERC_GFX:
-				if (machine==MCH_HERC && hercCard == HERC_InColor) vga.draw.linear_mask = 0x1ffff; // 32KB x 4 bitplanes
-														   // fall through
+				// fall through
 			case M_CGA4:
 			case M_CGA2:
 			case M_DCGA:
@@ -6601,17 +7020,11 @@ static void VGA_VerticalTimer(Bitu /*val*/) {
 				break;
 		}
 
-		/* EGA/VGA have a memory mode bit that enables >64KB.
-		 * We have to emulate this bit in order for 640x350x4 EGA mode to work */
-		if (IS_EGAVGA_ARCH && !(vga.seq.memory_mode&2/*Extended Memory*/) && !(vga_ignore_extended_memory_bit && IS_VGA_ARCH))
-			vga.draw.linear_mask &= 0xFFFFu;
-
-		if (IS_EGAVGA_ARCH)
-			vga.draw.planar_mask = vga.draw.linear_mask >> 2;
-		else if (machine == MCH_HERC && hercCard >= HERC_InColor)
-			vga.draw.planar_mask = vga.draw.linear_mask >> 2;
-		else
-			vga.draw.planar_mask = vga.draw.linear_mask >> 1;
+        const auto masks=VGA_ResolveFrameMaskTail(vga.draw.linear_mask,
+            vga.draw.planar_mask,false,machine,hercCard>=HERC_InColor,
+            (vga.seq.memory_mode&2)!=0,vga_ignore_extended_memory_bit);
+        vga.draw.linear_mask=masks.linear;
+        vga.draw.planar_mask=masks.planar;
 
 		/* ET4000 High Sierra DAC programs can change SVGA mode */
 		if ((vga.mode == M_LIN15 || vga.mode == M_LIN16) && (svgaCard == SVGA_TsengET3K || svgaCard == SVGA_TsengET4K)) {
@@ -6640,50 +7053,13 @@ static void VGA_VerticalTimer(Bitu /*val*/) {
 		}
 	}
 
-	// default catch all memory access to trigger updates
-	vga.draw.draw_base_planar = 0;
-	vga.draw.draw_base_size = 0xFFFFFFFFu;
-
-	if (IS_PC98_ARCH) {
-		// TODO
-	}
-	// EGA/VGA: The mem write range check must be kept simple! if ((addr-base) < size)...  anything more complex will slow emulation down.
-	//          That means if the line compare is in use to split the screen (Epic Pinball) then we have to set the range to count any change
-	//          from VGA base memory to line compare as visible.
-	//
-	//          NTS: address_add was already multiplied by 1 << addr_shift
-	//
-	// FIXME: This works for standard VGA modes but does not take SVGA bank switching into account!
-	//        Perhaps this should move into a central function that both vertical timer and the SVGA bank switching handling
-	//        can call to correctly map planar writes (0xA0000-0xBFFFF) to the vga draw address to determine when writes lie
-	//        within the visible video memory.
-	else if (IS_EGAVGA_ARCH) {
-		if (vga.draw.split_line < vga.draw.height) {
-			vga.draw.draw_base_planar = 0;
-			vga.draw.draw_base_size = vga.draw.address +
-				(vga.draw.address_add *
-					((vga.draw.split_line + vga.draw.address_line_total - 1) / vga.draw.address_line_total));
-		}
-		else {
-			vga.draw.draw_base_planar = vga.draw.address;
-			vga.draw.draw_base_size = vga.draw.address_add *
-				((vga.draw.height + vga.draw.address_line_total - 1) / vga.draw.address_line_total);
-		}
-
-		// FIXME: The planar render code counts bytes in vram buffer, not planar bytes.
-		//        M_EGA/M_LIN4 should count by planar bytes as it does now for the DOSBox IG version of planar 16-color.
-		if (vga.mode == M_EGA || vga.mode == M_LIN4) {
-			vga.draw.draw_base_planar >>= 2u;
-			vga.draw.draw_base_size >>= 2u;
-		}
-		else if (vga.mode == M_VGA) {
-			vga.draw.draw_base_planar >>= 2u;
-			vga.draw.draw_base_size >>= 2u;
-		}
-	}
-	else {
-		// TODO
-	}
+    // Applied write-visibility range: retain native split/rounding/unit order.
+    // Existing limitation: SVGA bank switching is not accounted for here.
+    const VGA_WriteVisibilityInputs visibility_inputs=IS_EGAVGA_ARCH?
+        VGA_WriteVisibilityInputs{true,true,vga.mode==M_EGA || vga.mode==M_LIN4 || vga.mode==M_VGA,
+            vga.draw.address,vga.draw.address_add,vga.draw.split_line,vga.draw.height,vga.draw.address_line_total}:
+        VGA_WriteVisibilityInputs{true,false,false,0,0,0,0,0};
+    VGA_ApplyWriteVisibility(effective_write_visibility,vga.draw,visibility_inputs);
 
 #if 0//DEBUG
 	if (vga.draw.draw_base_size != 0) {
@@ -7051,120 +7427,24 @@ void VGA_ResetDebugOverrides(void) {
 }
 
 void VGA_CheckScanLength(void) {
-	if (vga.dosboxig.svga) {
-		vga.draw.address_add=vga.dosboxig.bytes_per_scanline;
-		return;
-	}
+    const auto next=VGA_ScanAddressingInputs(vga.mode,machine,svgaCard,
+        IS_EGAVGA_ARCH,vga.dosboxig.svga,vga.dosboxig.bytes_per_scanline,
+        vga.config.scan_len,vga.config.addr_shift,vga.draw.blocks);
+    VGA_ApplyEffectiveAddressing(effective_addressing,vga.draw,next);
+    if (!vga.dosboxig.svga && machine == MCH_3270PC && vga.mode == M_CGA2)
+        VGA_SetIntegratedScanStride(vga.draw.blocks*vga.draw.address_line_total);
+}
 
-	switch (vga.mode) {
-		case M_EGA:
-		case M_LIN4:
-			vga.draw.address_add=vga.config.scan_len*(8u<<(unsigned int)vga.config.addr_shift);
-			break;
-		case M_PACKED4:
-			vga.draw.address_add=vga.config.scan_len*8;
-			break;
-		case M_VGA:
-		case M_LIN8:
-		case M_LIN15:
-		case M_LIN16:
-		case M_LIN24:
-		case M_LIN32:
-			if (vga.mode == M_VGA) {
-				if (svgaCard == SVGA_TsengET3K || svgaCard == SVGA_TsengET4K) {
-					/* Observed ET4000AX behavior:
-					 *    byte mode OR dword mode scans 256-color 4-pixel groups byte by byte from
-					 *    planar RAM. word mode scans every other byte (skips by two).
-					 *    We can just scan the buffer normally as linear because of the address
-					 *    translation carried out by the ET4000 in chained mode:
-					 *
-					 *    plane = (addr & 3)   addr = (addr >> 2)
-					 *
-					 *    TODO: Validate that this is correct. */
-					vga.draw.address_add=vga.config.scan_len*((vga.config.addr_shift == 1)?16:8);
-				}
-				else if (machine == MCH_MCGA) {
-					vga.draw.address_add=vga.draw.blocks*4;
-				}
-				else {
-					/* Most (almost ALL) VGA clones render chained modes as 4 8-bit planes one DWORD apart.
-					 * They all act as if writes to chained VGA memory are translated as:
-					 * addr = ((addr & ~3) << 2) + (addr & 3) */
-					vga.draw.address_add=(unsigned int)vga.config.scan_len*((unsigned int)(2*4)<<(unsigned int)vga.config.addr_shift);
-				}
-			}
-			else {
-				/* the rest (SVGA modes) can be rendered with sanity */
-				if (svgaCard == SVGA_TsengET3K || svgaCard == SVGA_TsengET4K || svgaCard == SVGA_S3Trio) {
-					// Real hardware testing (Tseng ET4000) shows that in SVGA modes the
-					// standard VGA byte/word/dword mode bits have no effect.
-					//
-					// This was verified by using TMOTSENG.EXE on real hardware, setting
-					// mode 0x2F (640x400 256-color mode) and then playing with the
-					// word/dword/byte mode bits.
-					//
-					// Also noted is that the "count memory clock by 4" bit is set. If
-					// you clear it, the hardware acts as if it completes the scanline
-					// early and 3/4ths of the screen is the last 4-pixel block repeated.
-					//
-					// S3 Trio: Testing on a real S3 Virge PCI card shows that the
-					//          byte/word/dword bits have no effect on SVGA modes other
-					//          than the 16-color 800x600 SVGA mode.
-					vga.draw.address_add=vga.config.scan_len*(2u<<2u);
-				}
-				else {
-					// Other cards (?)
-					vga.draw.address_add=vga.config.scan_len*(2u<<vga.config.addr_shift);
-				}
-			}
-			break;
-		case M_PC98:
-			vga.draw.address_add=vga.draw.blocks;
-			break;
-		case M_TEXT:
-		case M_CGA2:
-		case M_CGA16:
-		case M_DCGA:
-		case M_AMSTRAD: // Next line.
-			if (IS_EGAVGA_ARCH)
-				vga.draw.address_add=vga.config.scan_len*(2u<<vga.config.addr_shift);
-			else if (machine == MCH_3270PC && vga.mode == M_CGA2) // 3270 APA 720x350: linear, scanlines contiguous
-				vga.draw.address_add=vga.draw.blocks*vga.draw.address_line_total;
-			else
-				vga.draw.address_add=vga.draw.blocks;
-			break;
-		case M_CGA4:
-			// 2023/04/26: This path M_CGA2 and M_CGA4 is no longer set for EGA/VGA.
-			if (machine == MCH_3270PC) // 3270 APA 360x350: linear, scanlines contiguous
-				vga.draw.address_add=vga.draw.blocks*vga.draw.address_line_total;
-			else
-				vga.draw.address_add=vga.draw.blocks;
-			break;
-		case M_TANDY2:
-			if (machine == MCH_MCGA)
-				vga.draw.address_add=vga.draw.blocks;
-			else
-				vga.draw.address_add=vga.draw.blocks/4u;
-			break;
-		case M_TANDY4:
-			vga.draw.address_add=vga.draw.blocks;
-			break;
-		case M_TANDY16:
-			vga.draw.address_add=vga.draw.blocks;
-			break;
-		case M_TANDY_TEXT:
-			vga.draw.address_add=vga.draw.blocks*2;
-			break;
-		case M_HERC_TEXT:
-			vga.draw.address_add=vga.draw.blocks*2;
-			break;
-		case M_HERC_GFX:
-			vga.draw.address_add=vga.draw.blocks;
-			break;
-		default:
-			vga.draw.address_add=vga.draw.blocks*8;
-			break;
-	}
+void VGA_SetIntegratedScanStride(Bitu stride) {
+    VGA_EffectiveAddressing next;
+    next.source=VGA_AddressingSource::Integrated;next.stride=stride;
+    VGA_ApplyEffectiveAddressing(effective_addressing,vga.draw,next);
+}
+
+void VGA_SetTextScanColumns(Bitu columns) {
+    VGA_EffectiveAddressing next;
+    next.source=VGA_AddressingSource::TextColumns;next.columns=columns;
+    VGA_ApplyEffectiveAddressing(effective_addressing,vga.draw,next);
 }
 
 void VGA_ActivateHardwareCursor(void) {
@@ -7296,29 +7576,9 @@ void VGA_SetupDrawing(Bitu /*val*/) {
 	rawshot.free();
 	rawshot.capturing = false;
 
-	// set the drawing mode
-	switch (machine) {
-		case MCH_CGA:
-		case MCH_MCGA:
-		case MCH_PCJR:
-		case MCH_TANDY:
-			vga.draw.mode = DRAWLINE;
-			break;
-		case MCH_EGA:
-			// Note: The Paradise SVGA uses the same panning mechanism as EGA
-			vga.draw.mode = EGALINE;
-			break;
-		case MCH_VGA:
-		case MCH_PC98:
-			if (svgaCard==SVGA_None) {
-				vga.draw.mode = DRAWLINE;
-				break;
-			}
-			// fall-through
-		default:
-			vga.draw.mode = DRAWLINE;
-			break;
-	}
+    // EGA alone uses its line/panning scheduling path. All remaining model
+    // branches (including VGA with/without an SVGA card) resolve to DRAWLINE.
+    vga.draw.mode=machine==MCH_EGA?EGALINE:DRAWLINE;
 
 	/* Calculate the FPS for this screen */
 	Bitu oscclock = 0, clock;
@@ -7518,7 +7778,7 @@ void VGA_SetupDrawing(Bitu /*val*/) {
 		}
 	} else {
 		// not EGAVGA_ARCH
-		vga.draw.split_line = 0x10000;  // don't care
+		VGA_ApplySplitCompare(effective_split_compare,vga.draw,{1,false,false,0,0,0}); // non-EGAVGA sentinel
 
 		htotal = vga.other.htotal + 1u;
 		hdend = vga.other.hdend;
@@ -7540,13 +7800,13 @@ void VGA_SetupDrawing(Bitu /*val*/) {
 		hrstart = vga.other.hsyncp;
 		hrend = hrstart + (vga.other.hsyncw) ;
 
-		vga.draw.address_line_total = vga.other.max_scanline + 1u;
+		VGA_ApplyRowExtent(effective_row_extent,vga.draw,{1,vga.other.max_scanline,false,false});
 
 		if (machine == MCH_MCGA) {
 			// mode 0x11 and 0x13 on real hardware have max_scanline == 0,
 			// will need doubling again to work properly.
 			if (vga.other.mcga_mode_control & 3)
-				vga.draw.address_line_total *= 2;
+				VGA_ApplyRowExtent(effective_row_extent,vga.draw,{effective_row_extent.source,effective_row_extent.count,true,false});
 
 			// 80x25 has horizontal timings like 40x25, but the hardware
 			// knows if 80x25 text is intended by bit 0 of port 3D8h and
@@ -7642,7 +7902,7 @@ void VGA_SetupDrawing(Bitu /*val*/) {
 				oscclock = clock * 8;
 				break;
 		}
-		vga.draw.delay.hdend = hdend*1000.0/clock; //in milliseconds
+		VGA_ApplyHorizontalEnd(effective_scan_timing,vga.draw.delay,hdend,clock);
 	}
 #if C_DEBUG
 	LOG(LOG_VGA,LOG_NORMAL)("h total %3d end %3d blank (%3d/%3d) retrace (%3d/%3d)",
@@ -7679,58 +7939,27 @@ void VGA_SetupDrawing(Bitu /*val*/) {
 		vdend = vtotal;
 	}
 
-	// Horizontal total (that's how long a line takes with whistles and bells)
-	vga.draw.delay.htotal = htotal*1000.0/clock; //in milliseconds
-	// Start and End of horizontal blanking
-	vga.draw.delay.hblkstart = hbstart*1000.0/clock; //in milliseconds
-	vga.draw.delay.hblkend = hbend*1000.0/clock; 
-	// Start and End of horizontal retrace
-	vga.draw.delay.hrstart = hrstart*1000.0/clock;
-	vga.draw.delay.hrend = hrend*1000.0/clock;
-	// Start and End of vertical blanking
-	vga.draw.delay.vblkstart = vbstart * vga.draw.delay.htotal;
-	vga.draw.delay.vblkend = vbend * vga.draw.delay.htotal;
-	// Start and End of vertical retrace pulse
-	vga.draw.delay.vrstart = vrstart * vga.draw.delay.htotal;
-	vga.draw.delay.vrend = vrend * vga.draw.delay.htotal;
+	VGA_ApplyScanTiming(effective_scan_timing,vga.draw.delay,clock,htotal,hbstart,hbend,
+	    hrstart,hrend,vbstart,vbend,vrstart,vrend);
 
-	// Vertical blanking tricks
-	vblank_skip = 0;
-	if ((IS_VGA_ARCH || IS_PC98_ARCH) && !ignore_vblank_wraparound) { // others need more investigation
-		if (vbstart < vtotal) { // There will be no blanking at all otherwise
-			if (vbend > vtotal) {
-				// blanking wraps to the start of the screen
-				vblank_skip = vbend&0x7f;
-
-				// on blanking wrap to 0, the first line is not blanked
-				// this is used by the S3 BIOS and other S3 drivers in some SVGA modes
-				if ((vbend&0x7f)==1) vblank_skip = 0;
-
-				// it might also cut some lines off the bottom
-				if (vbstart < vdend) {
-					vdend = vbstart;
-				}
-				LOG(LOG_VGA,LOG_WARN)("Blanking wrap to line %d", (int)vblank_skip);
-			} else if (vbstart<=1) {
-				// blanking is used to cut lines at the start of the screen
-				vblank_skip = vbend;
-				LOG(LOG_VGA,LOG_WARN)("Upper %d lines of the screen blanked", (int)vblank_skip);
-			} else if (vbstart < vdend) {
-				if (vbend < vdend) {
-					// the game wants a black bar somewhere on the screen
-					LOG(LOG_VGA,LOG_WARN)("Unsupported blanking: line %d-%d",(int)vbstart,(int)vbend);
-				} else {
-					// blanking is used to cut off some lines from the bottom
-					vdend = vbstart;
-				}
-			}
-			vdend -= vblank_skip;
-		}
-	}
-	vga.draw.vblank_skip = vblank_skip;
+    // Vertical blanking tricks: reconstruct logical geometry without events or setup.
+    const VGA_BlankInputs blank_inputs={true,(IS_VGA_ARCH || IS_PC98_ARCH) && !ignore_vblank_wraparound,vdend,vtotal,vbstart,vbend};
+    const auto blank=VGA_ResolveBlankGeometry(vdend,vtotal,vbstart,vbend,
+        (IS_VGA_ARCH || IS_PC98_ARCH) && !ignore_vblank_wraparound);
+    vdend=blank.display_end;vblank_skip=blank.skip;
+    switch(blank.notice){
+    case VGA_BlankNotice::Wrap:
+        LOG(LOG_VGA,LOG_WARN)("Blanking wrap to line %d",(int)vblank_skip);break;
+    case VGA_BlankNotice::Upper:
+        LOG(LOG_VGA,LOG_WARN)("Upper %d lines of the screen blanked",(int)vblank_skip);break;
+    case VGA_BlankNotice::Unsupported:
+        LOG(LOG_VGA,LOG_WARN)("Unsupported blanking: line %d-%d",(int)vbstart,(int)vbend);break;
+    default:break;
+    }
+    VGA_ApplyBlankInputs(effective_blank_inputs,vga.draw,blank_inputs);
 
 	// Display end
-	vga.draw.delay.vdend = vdend * vga.draw.delay.htotal;
+	VGA_ApplyDisplayEnd(effective_scan_timing,vga.draw.delay,vdend);
 
 	// Hercules InColor outputs EGA-like 64 color EGA mode (350 lines) and I don't think there's ever a case where it would do 200-line CGA modes
 	// even though you COULD do that.
@@ -7789,8 +8018,8 @@ void VGA_SetupDrawing(Bitu /*val*/) {
 	Bitu height=vdend;
 
 	if (vga.dosboxig.svga) {
-		vga.draw.address_add = vga.dosboxig.bytes_per_scanline;
-		vga.draw.address_line_total = 1 + vga.dosboxig.vscale;
+		VGA_SetIntegratedScanStride(vga.dosboxig.bytes_per_scanline);
+		VGA_ApplyRowExtent(effective_row_extent,vga.draw,{2,vga.dosboxig.vscale,false,false});
 		vga.draw.render_max = 1;
 
 		/* if doublescan=false and line_total is even, then halve the height.
@@ -7803,13 +8032,13 @@ void VGA_SetupDrawing(Bitu /*val*/) {
 			vga.draw.doublescan_effect = false;
 		}
 
-		if ((!vga.draw.doublescan_effect) && (vga.draw.address_line_total & 1) == 0)
-			height /= 2;
-		else
-			vga.draw.doublescan_effect = true;
+        const auto policy=VGA_ResolveScanPolicy(vga.draw.doublescan_effect,true,
+            vga.draw.address_line_total,true);
+        if(policy.halve_height)height/=2;
+        vga.draw.doublescan_effect=policy.doublescan;
 	}
 	else if (IS_EGAVGA_ARCH || IS_PC98_ARCH) {
-		vga.draw.address_line_total=(vga.crtc.maximum_scan_line&0x1fu)+1u;
+		VGA_ApplyRowExtent(effective_row_extent,vga.draw,{3,vga.crtc.maximum_scan_line,false,false});
 		switch(vga.mode) {
 			case M_CGA16:
 			case M_CGA2:
@@ -7827,15 +8056,15 @@ void VGA_SetupDrawing(Bitu /*val*/) {
 				}
 
 				if (vga.crtc.maximum_scan_line & 0x80)
-					vga.draw.address_line_total *= 2;
+					VGA_ApplyRowExtent(effective_row_extent,vga.draw,{effective_row_extent.source,effective_row_extent.count,true,false});
 
 				/* if doublescan=false and line_total is even, then halve the height.
 				 * the VGA raster scan will skip every other line to accommodate that. */
 				/* 2023/04/26 bug fix: Do not divide by 2 unless VGA output! This broke EGA 200-line modes until this fix! */
-				if ((!vga.draw.doublescan_effect) && (vga.draw.address_line_total & 1) == 0 && IS_VGA_ARCH && vga.mode != M_TEXT)
-					height /= 2;
-				else
-					vga.draw.doublescan_effect = true;
+                const auto policy=VGA_ResolveScanPolicy(vga.draw.doublescan_effect,true,
+                    vga.draw.address_line_total,IS_VGA_ARCH && vga.mode!=M_TEXT);
+                if(policy.halve_height)height/=2;
+                vga.draw.doublescan_effect=policy.doublescan;
 
 				break;
 		}
@@ -7843,6 +8072,8 @@ void VGA_SetupDrawing(Bitu /*val*/) {
 
 	if (!vga.draw.doublescan_effect)
 		vga.draw.render_max = 2; /* count all lines but render only every other line */
+    VGA_ApplyScanSchedule(effective_scan_schedule,vga.draw,
+        {uint8_t(vga.draw.doublescan_effect?1:2)});
 
 	//Set the bpp
 	Bitu bpp;
@@ -7862,25 +8093,8 @@ void VGA_SetupDrawing(Bitu /*val*/) {
 			break;
 	}
 	vga.draw.linear_base = vga.mem.linear;
-	vga.draw.linear_mask = vga.mem.memmask;
-
-	/* Some games and plenty of demoscene productions like to rely on
-	 * the fact that the standard VGA modes wrap around at 256KB even
-	 * on SVGA hardware. Without this check, those demos will show
-	 * credits that scroll upward to blackness before "popping" back
-	 * onto the screen. */
-	if (vga.dosboxig.svga) {
-		/* no restrictions */
-	}
-	else if (IS_VGA_ARCH) {
-		/* NTS: S3 emulation ties "compatible chain4" to CRTC register 31 bit 3 which controls
-		 *      whether access to > 256KB of video RAM is enabled, which is why it's used here */
-		if (vga.config.compatible_chain4 || svgaCard == SVGA_None)
-			vga.draw.linear_mask &= 0x3FFFF;
-	}
-	else if (IS_EGA_ARCH) {
-		vga.draw.linear_mask &= 0x3FFFF;
-	}
+    vga.draw.linear_mask=VGA_DrawLinearMask(vga.mem.memmask,vga.dosboxig.svga,
+        IS_VGA_ARCH,IS_EGA_ARCH,vga.config.compatible_chain4,svgaCard==SVGA_None);
 
 	if (IS_EGAVGA_ARCH)
 		vga.draw.planar_mask = vga.draw.linear_mask >> 2;
@@ -8295,7 +8509,7 @@ void VGA_SetupDrawing(Bitu /*val*/) {
 	}
 	VGA_CheckScanLength();
 #if defined(USE_TTF)
-	if (ttf.inUse) vga.draw.address_add = ttf.cols * 2;
+	if (ttf.inUse) VGA_SetTextScanColumns(ttf.cols);
 #endif
 
 	/* for MCGA, need to "double scan" the screen in some cases */
@@ -8306,7 +8520,7 @@ void VGA_SetupDrawing(Bitu /*val*/) {
 	else if (machine == MCH_MCGA && vga.mode == M_TANDY_TEXT) { // MCGA text mode
 		height *= 2;
 		mcga_double_scan = true;
-		vga.draw.address_line_total *= 2;
+		VGA_ApplyRowExtent(effective_row_extent,vga.draw,{effective_row_extent.source,effective_row_extent.count,effective_row_extent.doubled,true});
 	}
 	else {
 		mcga_double_scan = false;
@@ -8319,102 +8533,18 @@ void VGA_SetupDrawing(Bitu /*val*/) {
 
 	vga.draw.lines_done = 0;
 	vga.draw.lines_total = height;
-	vga.draw.line_length = width * ((bpp + 1) / 8);
+    effective_geometry.setup_height=height;
+	VGA_ApplyLineLayout(effective_line_layout,vga.draw,width,bpp);
 	vga.draw.oscclock = oscclock;
 	vga.draw.clock = clock;
 
-	double vratio = ((double)width)/(double)height; // ratio if pixels were square
-
-	// the picture ratio factor
-	double scanratio = ((double)hdend/(double)(htotal-(hrend-hrstart))) / ((double)vdend/(double)(vtotal-(vrend-vrstart)));
-
-	double scanfield_ratio = 4.0/3.0;
-
-	switch(machine) {
-		case MCH_CGA:
-		case MCH_MCGA:
-		case MCH_PCJR:
-		case MCH_TANDY:
-			scanfield_ratio = 1.382;
-			break;
-		case MCH_OLIVETTI:
-			// ponytail: M24/6300 monitor is ~4:3; 1.382 (CGA-class) is a close default for both the
-			//           CGA-compatible modes and native 640x400. Tune if the 640x400 aspect looks off.
-			scanfield_ratio = 1.382;
-			break;
-		case MCH_3270PC:
-			// ponytail: 3270 PC 5272 monitor ~4:3; use the MDA/Hercules 720x350-class field ratio for the
-			//           APA modes and CGA-class otherwise. Tune if the APA aspect looks off.
-			scanfield_ratio = (vga.mode == M_CGA2 || vga.mode == M_CGA4) ? 1.535 : 1.382;
-			break;
-		case MCH_MDA:
-		case MCH_HERC:
-			scanfield_ratio = 1.535;
-			break;
-		case MCH_EGA:
-			switch (vga.misc_output >> 6) {
-				case 0: // 200 lines:
-					scanfield_ratio = 1.085; // DOSBugs
-					//scanfield_ratio = 1.375; // IBM EGA BIOS
-					break;
-				case 2: // 350 lines
-					// TODO monitors seem to display this with a bit of black borders on top and bottom
-					scanfield_ratio = 1.45;
-					break;
-				default:
-					// other cases are undefined for EGA - scale them to 4:3
-					scanfield_ratio = (4.0/3.0) / scanratio;
-					break;
-			}
-			break;
-		case MCH_PC98:
-			/* NTS: According to Spaztron64 PC-98 monitors have a 16:10 aspect ratio, not a 4:3 aspect ratio.
-			 *      [https://github.com/joncampbell123/dosbox-x/issues/3032] */
-			if (height >= 480)
-				scanfield_ratio = (4.0/3.0) / scanratio;
-			else
-				scanfield_ratio = (16.0/10.0) / scanratio;
-			break;
-
-		default: // VGA
-			switch (vga.misc_output >> 6) {
-				case 0: // VESA: "OTHER" scanline amount
-					scanfield_ratio = (4.0/3.0) / scanratio;
-					break;
-				case 1: // 400 lines
-					scanfield_ratio = 1.312;
-					break;
-				case 2: // 350 lines
-					scanfield_ratio = 1.249;
-					break;
-				case 3: // 480 lines
-					scanfield_ratio = 1.345;
-					break;
-			}
-			break;
-	}
-
-	// calculate screen ratio
-	double screenratio = scanratio * scanfield_ratio;
-
-	// unless DOSBox IG says otherwise, pixels are always square.
-	// the 16:9 HD VESA modes are impossible to display properly otherwise.
-	if (vga.dosboxig.svga) {
-		screenratio = (double)vga.dosboxig.width / (double)vga.dosboxig.height;
-
-		if (vga.dosboxig.dar_width != 0 || vga.dosboxig.dar_height != 0)
-			screenratio = (double)vga.dosboxig.dar_width / (double)vga.dosboxig.dar_height;
-	}
-	// override screenratio for certain cases:
-	else if (!IS_PC98_ARCH) {
-		if (vratio == 1.6) screenratio = 4.0 / 3.0;
-		else if (vratio == 0.8) screenratio = 4.0 / 3.0;
-		else if (vratio == 3.2) screenratio = 4.0 / 3.0;
-		else if (vratio == (4.0/3.0)) screenratio = 4.0 / 3.0;
-		else if (vratio == (2.0/3.0)) screenratio = 4.0 / 3.0;
-		else if ((width >= 800)&&(height>=600)) screenratio = 4.0 / 3.0;
-		else if (render.aspect) screenratio = 4.0 / 3.0;
-	}
+    const VGA_OutputRatioInputs ratio_inputs={machine,vga.misc_output,
+        vga.dosboxig.svga,render.aspect,vga.dosboxig.width,vga.dosboxig.height,
+        vga.dosboxig.dar_width,vga.dosboxig.dar_height,vga.mode};
+    const auto ratios=VGA_ReconstructOutputRatios(ratio_inputs,width,height,hdend,
+        htotal,hrstart,hrend,vdend,vtotal,vrstart,vrend);
+    const double screenratio=ratios.screen,scanfield_ratio=ratios.scanfield,
+        scanratio=ratios.scan,vratio=ratios.vertical;
 
 #if C_DEBUG
 	LOG(LOG_VGA,LOG_NORMAL)("screen: %1.3f, scanfield: %1.3f, scan: %1.3f, vratio: %1.3f",
@@ -8449,10 +8579,9 @@ void VGA_SetupDrawing(Bitu /*val*/) {
 
 		VGA_KillDrawing();
 
-		vga.draw.width = width;
-		vga.draw.height = height;
-		vga.draw.screen_ratio = screenratio;
-		vga.draw.bpp = bpp;
+        const VGA_EffectiveGeometry geometry_inputs={true,ratio_inputs,width,height,bpp,
+            hdend,htotal,hrstart,hrend,vdend,vtotal,vrstart,vrend};
+        VGA_CommitEffectiveGeometry(effective_geometry,vga.draw,geometry_inputs,screenratio);
 #if C_DEBUG
 		LOG(LOG_VGA,LOG_NORMAL)("%dx%d, %3.2fHz, %dbpp, screen %1.3f",(int)width,(int)height,fps,(int)bpp,screenratio);
 #endif
@@ -8466,13 +8595,13 @@ void VGA_SetupDrawing(Bitu /*val*/) {
 			PIC_RemoveEvents(VGA_VerticalTimer);
 			PIC_RemoveEvents(VGA_PanningLatch);
 			PIC_RemoveEvents(VGA_DisplayStartLatch);
-			vga.draw.delay.vtotal = 1000.0 / fps;
+			VGA_ApplyVerticalRate(effective_scan_timing,vga.draw.delay,fps);
 			vga.draw.lines_done = vga.draw.lines_total;
 			vga_fps = fps;
 			VGA_VerticalTimer(0);
 		}
 	}
-	vga.draw.delay.singleline_delay = (float)vga.draw.delay.htotal;
+	VGA_ApplyLineDelay(effective_scan_timing,vga.draw.delay);
 	vga.draw.must_complete_frame = true;
 
 	if (machine == MCH_HERC && hercCard == HERC_InColor) {
@@ -8621,11 +8750,285 @@ void *VGA_VertInterrupt_PIC_Event = (void*)((uintptr_t)VGA_VertInterrupt);
 void *VGA_VerticalTimer_PIC_Event = (void*)((uintptr_t)VGA_VerticalTimer);
 
 
+#include "vga_draw_handlers.h"
+static uint8_t VGA_DrawHandlerId(VGA_Line_Handler handler) {
+#define VGA_IDENTIFY(id,name) if(handler==name)return id;
+    VGA_DRAW_HANDLERS(VGA_IDENTIFY)
+#undef VGA_IDENTIFY
+    return 0;
+}
+static VGA_Line_Handler VGA_DrawHandlerResolve(uint8_t id) {
+    switch(id){
+#define VGA_RESOLVE(id,name) case id:return name;
+    VGA_DRAW_HANDLERS(VGA_RESOLVE)
+#undef VGA_RESOLVE
+    default:return nullptr;
+    }
+}
+#include "vga_draw_bundle.h"
+#include "vga_text_frame_record.h"
+#include "vga_producer_history.h"
+#include "vga_draw_scanline.h"
+static bool VGA_DrawScanlineChildBytes(std::string &bytes,bool install,bool encode,std::string *mode=nullptr) {
+    unsigned source_width=unsigned(render.src.width);
+    if(mode){
+        if(mode->size()!=37 || mode->compare(0,4,"RI07"))return false;
+        uint64_t width=0;for(unsigned b=0;b<8;++b)width|=uint64_t(uint8_t((*mode)[7+b]))<<(8*b);
+        if(!width || width>65536)return false;
+        source_width=unsigned(width);
+    }
+    auto owner=VGA_CurrentTextOwner();std::string history,child;
+    if(!encode){
+        if(bytes.size()<28 || bytes.compare(0,4,"VC36"))return false;
+        history=bytes.substr(4,24);child=bytes.substr(28);
+        if(!VGA_TextOwnerRecord(history,true,false,owner))return false;
+    }else if(!VGA_TextOwnerRecord(history,false,true,owner))return false;
+    const unsigned shifts[4]={unsigned(GFX_Rshift),unsigned(GFX_Gshift),unsigned(GFX_Bshift),24};
+    uint8_t handler=VGA_DrawHandlerId(VGA_DrawLine);
+    if(!VGA_DrawScanlineRecord(child,install,encode,vga.draw,vga.mem.linear,
+        size_t(vga.mem.memsize),IS_EGAVGA_ARCH,vga_fps,vga_mode_time_base,
+        vga_mode_frames_since_time_base,handler,TempLine,TempLineSize,hretrace_fx_avg,temp,FontMask,bg_color_index,vga.latch.d,vga.config,vga.seq,vga.gfx,vga.svga,vga.complexity.flags,unsigned(vga.mode),enable_supermegazeux_256colortext,source_width,shifts))return false;
+    if(encode)bytes="VC36"+history+child;
+    if(install && !encode) {
+        VGA_InstallTextOwner(owner);
+        VGA_DrawLine=VGA_DrawHandlerResolve(handler);
+    }
+    return true;
+}
+
+#include "vga_page_record.h"
+#include "vga_dac_record.h"
+#include "../gui/render_palette_record.h"
+static bool VGA_DrawPaletteChildBytes(std::string &bytes,bool install,bool encode,std::string *mode=nullptr) {
+    // Split and preflight every child before fallible draw publication.
+    std::string renderer,palette,lfb,pages,draw;
+    constexpr size_t prefix=4+RENDER_PaletteRecordSize+VGA_DacRecordSize+55+VGA_PageRecordSize;
+    if(encode){
+        if(!RENDER_PaletteLogicalBytes(renderer,false,true) || !VGA_DacLogicalBytes(palette,false,true) || !VGA_LFBLogicalBytes(lfb,false,true) ||
+           !VGA_PageLogicalBytes(pages,false,true) || !VGA_DrawScanlineChildBytes(draw,false,true))return false;
+        std::string out="VC11";out+=renderer;out+=palette;out+=lfb;out+=pages;out+=draw;bytes.swap(out);return true;
+    }
+    if(bytes.size()<prefix || bytes.compare(0,4,"VC11"))return false;
+    renderer=bytes.substr(4,RENDER_PaletteRecordSize);
+    palette=bytes.substr(4+RENDER_PaletteRecordSize,VGA_DacRecordSize);
+    lfb=bytes.substr(4+RENDER_PaletteRecordSize+VGA_DacRecordSize,55);
+    pages=bytes.substr(4+RENDER_PaletteRecordSize+VGA_DacRecordSize+55,VGA_PageRecordSize);draw=bytes.substr(prefix);
+    if(!(mode?RENDER_PaletteModePreflightBytes(renderer,*mode):RENDER_PaletteLogicalBytes(renderer,false,false)) || !VGA_DacLogicalBytes(palette,false,false) || !VGA_LFBLogicalBytes(lfb,false,false) ||
+       !VGA_PageLogicalBytes(pages,false,false) || !VGA_DrawScanlineChildBytes(draw,false,false,mode))return false;
+    if(!install)return true;
+    if(!VGA_DrawScanlineChildBytes(draw,true,false))return false;
+    // Validated fixed-width child installs allocate nothing; no I/O writers.
+    return RENDER_PaletteLogicalBytes(renderer,true,false) && VGA_DacLogicalBytes(palette,true,false) && VGA_LFBLogicalBytes(lfb,true,false) && VGA_PageLogicalBytes(pages,true,false);
+}
+
+static bool VGA_DrawCacheChildBytes(std::string &bytes,bool install,bool encode,std::string *mode=nullptr,std::string *phase=nullptr) {
+    std::string lines,source,child;
+    if(encode){
+        if(!RENDER_LinesLogicalBytes(lines,false,true) || !RENDER_SourceLogicalBytes(source,false,true) || !VGA_DrawPaletteChildBytes(child,false,true) || source.size()>UINT32_MAX || lines.size()>UINT32_MAX)return false;
+        std::string out="VC13";
+        const uint32_t line_length=uint32_t(lines.size());
+        for(unsigned b=0;b<4;++b)out.push_back(char(line_length>>(8*b)));
+        out+=lines;
+        const uint32_t length=uint32_t(source.size());
+        for(unsigned b=0;b<4;++b)out.push_back(char(length>>(8*b)));
+        out+=source;out+=child;bytes.swap(out);return true;
+    }
+    if(bytes.size()<12 || bytes.compare(0,4,"VC13"))return false;
+    uint32_t line_length=0;for(unsigned b=0;b<4;++b)line_length|=uint32_t(static_cast<unsigned char>(bytes[4+b]))<<(8*b);
+    if(line_length>bytes.size()-12)return false;
+    lines=bytes.substr(8,line_length);
+    const size_t source_at=8+size_t(line_length);
+    uint32_t length=0;for(unsigned b=0;b<4;++b)length|=uint32_t(static_cast<unsigned char>(bytes[source_at+b]))<<(8*b);
+    if(length>bytes.size()-source_at-4)return false;
+    source=bytes.substr(source_at+4,length);child=bytes.substr(source_at+4+length);
+    if(!(mode?(phase?RENDER_LinesPhasePreflightBytes(lines,*mode,*phase):RENDER_LinesModePreflightBytes(lines,*mode)):RENDER_LinesLogicalBytes(lines,false,false)) || !(mode?RENDER_SourceModePreflightBytes(source,*mode):RENDER_SourceLogicalBytes(source,false,false)) || !VGA_DrawPaletteChildBytes(child,false,false,mode))return false;
+    if(!install)return true;
+    if(!VGA_DrawPaletteChildBytes(child,true,false))return false;
+    return RENDER_LinesLogicalBytes(lines,true,false) && RENDER_SourceLogicalBytes(source,true,false);
+}
+
+static bool VGA_DrawProgressChildBytes(std::string &bytes,bool install,bool encode,std::string *mode=nullptr,std::string *phase=nullptr) {
+    std::string progress,child;
+    if(encode){
+        if(!RENDER_ProgressLogicalBytes(progress,false,true) || !VGA_DrawCacheChildBytes(child,false,true))return false;
+        std::string out="VC14";out+=progress;out+=child;bytes.swap(out);return true;
+    }
+    if(bytes.size()<40 || bytes.compare(0,4,"VC14"))return false;
+    progress=bytes.substr(4,36);child=bytes.substr(40);
+    if(!(mode?RENDER_ProgressModePreflightBytes(progress,*mode):RENDER_ProgressLogicalBytes(progress,false,false)) || !VGA_DrawCacheChildBytes(child,false,false,mode,phase))return false;
+    if(!install)return true;
+    if(!VGA_DrawCacheChildBytes(child,true,false))return false;
+    return RENDER_ProgressLogicalBytes(progress,true,false);
+}
+
+bool VGA_DrawScanlineLogicalBytes(std::string &bytes,bool install,bool encode) {
+    std::string crtc,attr,frame,identity,phase,dispatch,child;
+    if(encode){
+        if(!VGA_CrtcLogicalBytes(crtc,false,true) || !VGA_AttrLogicalBytes(attr,false,true) || !RENDER_FrameLogicalBytes(frame,false,true) || !RENDER_ScalerIdentityLogicalBytes(identity,false,true) || !RENDER_PhaseLogicalBytes(phase,false,true) || !RENDER_DispatchLogicalBytes(dispatch,false,true) || !VGA_DrawProgressChildBytes(child,false,true))return false;
+        if(phase.size()>UINT32_MAX)return false;
+        std::string out="VC26";
+        for(unsigned b=0;b<4;++b)out.push_back(char(uint32_t(phase.size())>>(8*b)));
+        out+=phase;out+=dispatch;out+=identity;out+=frame;out+=attr;out+=crtc;out+=child;bytes.swap(out);return true;
+    }
+    if(bytes.size()<154 || bytes.compare(0,4,"VC26"))return false;
+    uint32_t length=0;for(unsigned b=0;b<4;++b)length|=uint32_t(static_cast<unsigned char>(bytes[4+b]))<<(8*b);
+    if(length>bytes.size()-154)return false;
+    phase=bytes.substr(8,length);dispatch=bytes.substr(8+size_t(length),5);identity=bytes.substr(13+size_t(length),37);frame=bytes.substr(50+size_t(length),45);attr=bytes.substr(95+size_t(length),28);crtc=bytes.substr(123+size_t(length),31);child=bytes.substr(154+size_t(length));
+    if(!VGA_CrtcLogicalBytes(crtc,false,false) || !VGA_AttrLogicalBytes(attr,false,false) || !RENDER_FrameLogicalBytes(frame,false,false) || !RENDER_ScalerIdentityLogicalBytes(identity,false,false) || !RENDER_PhaseLogicalBytes(phase,false,false) || !RENDER_DispatchModePreflightBytes(dispatch,identity) || !VGA_DrawProgressChildBytes(child,false,false,&identity,&phase))return false;
+    if(!install)return true;
+    // All children validated with the detached mode context before any store.
+    // Later failure is partial mutation, handled by the strict fatal owner.
+    if(!RENDER_ScalerIdentityLogicalBytes(identity,true,false) || !VGA_DrawProgressChildBytes(child,true,false))return false;
+    return VGA_CrtcLogicalBytes(crtc,true,false) && VGA_AttrLogicalBytes(attr,true,false) && RENDER_FrameLogicalBytes(frame,true,false) && RENDER_PhaseLogicalBytes(phase,true,false) && RENDER_DispatchLogicalBytes(dispatch,true,false);
+}
+
+bool VGA_DrawBundleWithFonts(std::string &bytes,bool install,bool encode,const VGA_PlanarFontInputs &fonts) {
+    auto owner=VGA_CurrentTextOwner();std::string frame,history,producer,child;
+    if(!fonts.source_width)return false;
+    if(encode){
+        if(!VGA_TextOwnerRecord(history,false,true,owner) ||
+           !VGA_TextFrameRecord(frame,false,true,FontMask[1],bg_color_index,hretrace_fx_avg))return false;
+    }else{
+        if(bytes.size()<49 || bytes.compare(0,4,"JD04"))return false;
+        frame=bytes.substr(4,13);history=bytes.substr(17,24);
+        uint64_t length=0;for(unsigned b=0;b<8;++b)length|=uint64_t(uint8_t(bytes[41+b]))<<(8*b);
+        if(length>bytes.size()-49)return false;
+        producer=bytes.substr(49,size_t(length));child=bytes.substr(49+size_t(length));
+        if(!VGA_TextOwnerRecord(history,true,false,owner) ||
+           !VGA_TextFrameRecord(frame,false,false,FontMask[1],bg_color_index,hretrace_fx_avg))return false;
+    }
+    uint32_t saved_mask=FontMask[1];uint8_t saved_background=bg_color_index;
+    float saved_filter=hretrace_fx_avg;
+    if(!VGA_TextFrameRecord(frame,true,false,saved_mask,saved_background,saved_filter))return false;
+    const bool ega_scan=machine==MCH_EGA;
+    uint8_t handler=VGA_DrawHandlerId(VGA_DrawLine);
+    VGA_Draw decoded=vga.draw;
+    if(!VGA_DrawBundleRecord(child,false,encode,vga.draw,vga.mem.linear,
+        size_t(vga.mem.memsize),IS_EGAVGA_ARCH,vga_fps,vga_mode_time_base,
+        vga_mode_frames_since_time_base,handler,&decoded,&fonts,&effective_scan_timing,&effective_line_layout,&effective_addressing,&effective_geometry,&effective_split_compare,&effective_row_extent,&effective_scan_schedule,&effective_panning_source,&effective_blank_inputs,&ega_scan,&effective_write_visibility))return false;
+    const uint8_t producer_id=encode?handler:uint8_t(child[4]);
+    const unsigned shifts[4]={unsigned(GFX_Rshift),unsigned(GFX_Gshift),unsigned(GFX_Bshift),24};
+    if(!VGA_ProducerHistoryRecord(producer,false,encode,TempLine,TempLineSize,
+        hretrace_fx_avg,producer_id,decoded,fonts.source_width,shifts,false))return false;
+    if(!VGA_ProducerFilterMatches(producer,saved_filter))return false;
+    // Stage native allocation/history separately; a failed allocation or child
+    // admission cannot overwrite destination scratch or logical draw state.
+    uint8_t *next_line=nullptr;unsigned next_size=0;float next_filter=hretrace_fx_avg;
+    std::unique_ptr<uint8_t,decltype(&std::free)> staged(nullptr,&std::free);
+    if(install && !encode){
+        if(!VGA_ProducerHistoryRecord(producer,true,false,next_line,next_size,
+            next_filter,producer_id,decoded,fonts.source_width,shifts,false))return false;
+        staged.reset(next_line);
+        if(!VGA_DrawBundleRecord(child,true,false,vga.draw,vga.mem.linear,
+        size_t(vga.mem.memsize),IS_EGAVGA_ARCH,vga_fps,vga_mode_time_base,
+        vga_mode_frames_since_time_base,handler,static_cast<VGA_Draw*>(nullptr),&fonts,&effective_scan_timing,&effective_line_layout,&effective_addressing,&effective_geometry,&effective_split_compare,&effective_row_extent,&effective_scan_schedule,&effective_panning_source,&effective_blank_inputs,&ega_scan,&effective_write_visibility))return false;
+    }
+    if(encode){std::string out="JD04";out+=frame;out+=history;
+        for(unsigned b=0;b<8;++b)out.push_back(char(uint64_t(producer.size())>>(8*b)));
+        out+=producer;out+=child;bytes.swap(out);}
+    if(install && !encode){
+        VGA_TextFrameRecord(frame,true,false,FontMask[1],bg_color_index,hretrace_fx_avg);
+        std::free(TempLine);TempLine=staged.release();TempLineSize=next_size;
+        VGA_InstallTextOwner(owner);
+        VGA_DrawLine=VGA_DrawHandlerResolve(handler);
+        VGA_RebuildTextBackground(TXT_BG_Table,vga.draw.blinking!=0);
+    }
+    return true;
+}
+
+bool VGA_PrepareDrawBundleWithFonts(const std::string &input,const VGA_PlanarFontInputs &fonts,std::function<bool()> &prepared) {
+    auto bytes=input;const bool install=true,encode=false;
+    if(!IS_EGAVGA_ARCH || !vga.mem.linear)return false;
+    auto next_draw=std::make_shared<VGA_Draw>(vga.draw);
+    auto timing=effective_scan_timing;auto layout=effective_line_layout;auto addressing=effective_addressing;
+    auto geometry=effective_geometry;auto split=effective_split_compare;auto row=effective_row_extent;
+    auto schedule=effective_scan_schedule;auto panning=effective_panning_source;auto blank=effective_blank_inputs;
+    auto visibility=effective_write_visibility;auto fps=vga_fps,base=vga_mode_time_base;auto frames=vga_mode_frames_since_time_base;
+    auto owner=VGA_CurrentTextOwner();std::string frame,history,producer,child;
+    if(!fonts.source_width)return false;
+    if(encode){
+        if(!VGA_TextOwnerRecord(history,false,true,owner) ||
+           !VGA_TextFrameRecord(frame,false,true,FontMask[1],bg_color_index,hretrace_fx_avg))return false;
+    }else{
+        if(bytes.size()<49 || bytes.compare(0,4,"JD04"))return false;
+        frame=bytes.substr(4,13);history=bytes.substr(17,24);
+        uint64_t length=0;for(unsigned b=0;b<8;++b)length|=uint64_t(uint8_t(bytes[41+b]))<<(8*b);
+        if(length>bytes.size()-49)return false;
+        producer=bytes.substr(49,size_t(length));child=bytes.substr(49+size_t(length));
+        if(!VGA_TextOwnerRecord(history,true,false,owner) ||
+           !VGA_TextFrameRecord(frame,false,false,FontMask[1],bg_color_index,hretrace_fx_avg))return false;
+    }
+    uint32_t saved_mask=FontMask[1];uint8_t saved_background=bg_color_index;
+    float saved_filter=hretrace_fx_avg;
+    if(!VGA_TextFrameRecord(frame,true,false,saved_mask,saved_background,saved_filter))return false;
+    const bool ega_scan=machine==MCH_EGA;
+    uint8_t handler=VGA_DrawHandlerId(VGA_DrawLine);
+    VGA_Draw decoded=vga.draw;
+    if(!VGA_DrawBundleRecord(child,false,encode,*next_draw,vga.mem.linear,
+        size_t(vga.mem.memsize),IS_EGAVGA_ARCH,fps,base,
+        frames,handler,&decoded,&fonts,&timing,&layout,&addressing,&geometry,&split,&row,&schedule,&panning,&blank,&ega_scan,&visibility))return false;
+    const uint8_t producer_id=encode?handler:uint8_t(child[4]);
+    const unsigned shifts[4]={unsigned(GFX_Rshift),unsigned(GFX_Gshift),unsigned(GFX_Bshift),24};
+    if(!VGA_ProducerHistoryRecord(producer,false,encode,TempLine,TempLineSize,
+        hretrace_fx_avg,producer_id,decoded,fonts.source_width,shifts,false))return false;
+    if(!VGA_ProducerFilterMatches(producer,saved_filter))return false;
+    // Stage native allocation/history separately; a failed allocation or child
+    // admission cannot overwrite destination scratch or logical draw state.
+    uint8_t *next_line=nullptr;unsigned next_size=0;float next_filter=hretrace_fx_avg;
+    std::unique_ptr<uint8_t,decltype(&std::free)> staged(nullptr,&std::free);
+    if(install && !encode){
+        if(!VGA_ProducerHistoryRecord(producer,true,false,next_line,next_size,
+            next_filter,producer_id,decoded,fonts.source_width,shifts,false))return false;
+        staged.reset(next_line);
+        if(!VGA_DrawBundleRecord(child,true,false,*next_draw,vga.mem.linear,
+        size_t(vga.mem.memsize),IS_EGAVGA_ARCH,fps,base,
+        frames,handler,static_cast<VGA_Draw*>(nullptr),&fonts,&timing,&layout,&addressing,&geometry,&split,&row,&schedule,&panning,&blank,&ega_scan,&visibility))return false;
+    }
+    if(encode){std::string out="JD04";out+=frame;out+=history;
+        for(unsigned b=0;b<8;++b)out.push_back(char(uint64_t(producer.size())>>(8*b)));
+        out+=producer;out+=child;bytes.swap(out);}
+    struct Storage {uint8_t *data=nullptr;~Storage(){free(data);}};
+    auto storage=std::make_shared<Storage>();storage->data=staged.release();
+    auto *memory=vga.mem.linear;const auto memory_size=vga.mem.memsize;
+    const auto resolved=VGA_DrawHandlerResolve(handler);if(!resolved)return false;
+    prepared=[=](){
+        if(!storage->data || vga.mem.linear!=memory || vga.mem.memsize!=memory_size ||
+           VGA_DrawHandlerResolve(handler)!=resolved)return false;
+        effective_scan_timing=timing;effective_line_layout=layout;effective_addressing=addressing;
+        effective_geometry=geometry;effective_split_compare=split;effective_row_extent=row;
+        effective_scan_schedule=schedule;effective_panning_source=panning;effective_blank_inputs=blank;
+        effective_write_visibility=visibility;vga.draw=*next_draw;
+        vga_fps=fps;vga_mode_time_base=base;vga_mode_frames_since_time_base=frames;
+        FontMask[1]=saved_mask;bg_color_index=saved_background;hretrace_fx_avg=saved_filter;
+        free(TempLine);TempLine=storage->data;storage->data=nullptr;TempLineSize=next_size;
+        VGA_InstallTextOwner(owner);VGA_DrawLine=resolved;
+        VGA_RebuildTextBackground(TXT_BG_Table,vga.draw.blinking!=0);return true;
+    };return true;
+}
+
+bool VGA_DrawBundleLogicalBytes(std::string &bytes,bool install,bool encode) {
+    const VGA_PlanarFontInputs fonts{vga.draw.planar_mask,vga.seq.character_map_select,IS_VGA_ARCH,uint32_t(render.src.width)};
+    return VGA_DrawBundleWithFonts(bytes,install,encode,fonts);
+}
+
+bool VGA_DrawHandlerLogicalBytes(std::string &bytes,bool install,bool encode) {
+    if(encode){
+        const uint8_t id=VGA_DrawHandlerId(VGA_DrawLine);
+        if(!id)return false;
+        std::string out="VH01";out.push_back(char(id));bytes.swap(out);return true;
+    }
+    if(bytes.size()!=5 || bytes.compare(0,4,"VH01")!=0)return false;
+    auto resolved=VGA_DrawHandlerResolve(static_cast<uint8_t>(bytes[4]));
+    if(!resolved)return false;
+    if(install)VGA_DrawLine=resolved;
+    return true;
+}
+
 void POD_Save_VGA_Draw( std::ostream& stream )
 {
-	uint8_t linear_base_idx;
-	uint8_t font_tables_idx[2];
-	uint8_t drawline_idx = 0u; // fix: was uninitialised; if/else below covers only 14 of ~46 VGA_DrawLine variants, so unmatched modes wrote stack garbage
+	uint8_t linear_base_idx = 0xff;
+	uint8_t font_tables_idx[2] = {0xff, 0xff};
+	uint8_t drawline_idx = 0u; // Unknown callbacks must refuse before capture output.
 
 
 	if(0) {}
@@ -8658,28 +9061,28 @@ void POD_Save_VGA_Draw( std::ostream& stream )
 	}
 
 
-	if( VGA_DrawLine == VGA_Draw_1BPP_Line ) drawline_idx = 1;
-	else if( VGA_DrawLine == VGA_Draw_2BPP_Line ) drawline_idx = 3;
-	else if( VGA_DrawLine == VGA_Draw_2BPPHiRes_Line ) drawline_idx = 4;
-	else if( VGA_DrawLine == VGA_Draw_CGA16_Line ) drawline_idx = 5;
-	else if( VGA_DrawLine == VGA_Draw_4BPP_Line ) drawline_idx = 6;
-	else if( VGA_DrawLine == VGA_Draw_4BPP_Line_Double ) drawline_idx = 7;
-	else if( VGA_DrawLine == VGA_Draw_Linear_Line ) drawline_idx = 8;
-	else if( VGA_DrawLine == VGA_Draw_Xlat32_Linear_Line ) drawline_idx = 9;
-	else if( VGA_DrawLine == VGA_Draw_VGA_Line_HWMouse ) drawline_idx = 11;
-	else if( VGA_DrawLine == VGA_Draw_LIN16_Line_HWMouse ) drawline_idx = 12;
-	else if( VGA_DrawLine == VGA_Draw_LIN32_Line_HWMouse ) drawline_idx = 13;
-	else if( VGA_DrawLine == VGA_TEXT_Draw_Line ) drawline_idx = 14;
-	else if( VGA_DrawLine == VGA_TEXT8_Herc_Draw_Line ) drawline_idx = 15;
-	else if( VGA_DrawLine == VGA_TEXT_Xlat32_Draw_Line ) drawline_idx = 17;
-	else if( VGA_DrawLine == VGA_Draw_3270_1BPP_Line ) drawline_idx = 18;
-	else if( VGA_DrawLine == VGA_Draw_3270_2BPP_Line ) drawline_idx = 19;
+	drawline_idx = VGA_DrawHandlerId(VGA_DrawLine);
 
 	//**********************************************
 	//**********************************************
 
-	// - near-pure (struct) data
-	WRITE_POD( &vga.draw, vga.draw );
+	// Refuse unmappable relocations before any output. Never serialize stack
+	// garbage or a nominal drawline zero and let load retain stale pointers.
+	if (linear_base_idx == 0xff || font_tables_idx[0] == 0xff ||
+	    font_tables_idx[1] == 0xff || !drawline_idx ||
+	    (TempLineSize && (!TempLine || TempLineSize<1024 ||
+                              (TempLineSize-1024)%4))) {
+		stream.setstate(std::ios::failbit);
+		return;
+	}
+
+	// Relocations below are the authority for pointers. Do not leak native
+	// addresses in the redundant struct slots (layout remains unchanged).
+	auto captured_draw = vga.draw;
+	captured_draw.linear_base = nullptr;
+	captured_draw.font_tables[0] = nullptr;
+	captured_draw.font_tables[1] = nullptr;
+	WRITE_POD( &captured_draw, captured_draw );
 
 
 	// - reloc ptr
@@ -8714,115 +9117,67 @@ void POD_Save_VGA_Draw( std::ostream& stream )
 
 void POD_Load_VGA_Draw( std::istream& stream )
 {
-	uint8_t linear_base_idx;
-	uint8_t font_tables_idx[2];
-	uint8_t drawline_idx;
+    // Preflight the complete local record before touching the live renderer.
+    // This preserves the legacy layout, not a portable strict-file schema.
+    auto staged_draw = vga.draw;
+    decltype(temp) staged_temp{};
+    decltype(FontMask) staged_fontmask{};
+    auto staged_bg = bg_color_index;
+    uint8_t linear_base_idx=0xff, font_tables_idx[2]={0xff,0xff}, drawline_idx=0;
+    unsigned int staged_size=0;
+    READ_POD(&staged_draw, staged_draw);
+    READ_POD(&linear_base_idx, linear_base_idx);
+    READ_POD(&font_tables_idx, font_tables_idx);
+    READ_POD(&drawline_idx, drawline_idx);
+    READ_POD(&staged_size, staged_size);
+    const bool known_drawline = VGA_DrawHandlerKnown(drawline_idx);
+    if (!stream || linear_base_idx!=0 || font_tables_idx[0]>7 ||
+        font_tables_idx[1]>7 || !known_drawline || !vga.mem.linear ||
+        (staged_size && (staged_size<1024 || (staged_size-1024)%4))) {
+        stream.setstate(std::ios::failbit);
+        return;
+    }
+    std::vector<uint8_t> staged_line;
+    try {
+        staged_line.resize(staged_size);
+    } catch (const std::bad_alloc&) {
+        stream.setstate(std::ios::failbit);
+        return;
+    }
+    if (staged_size) READ_POD_SIZE(staged_line.data(), staged_size);
+    READ_POD(&staged_temp, staged_temp);
+    READ_POD(&staged_fontmask, staged_fontmask);
+    READ_POD(&staged_bg, staged_bg);
+    if (!stream) return;
+    // Allocate replacement before freeing the live buffer. Failed allocation
+    // leaves pointer, dimensions, continuation fields and callbacks unchanged.
+    std::unique_ptr<uint8_t, decltype(&free)> replacement(nullptr, &free);
+    if (staged_size && (staged_size!=TempLineSize || !TempLine)) {
+        replacement.reset(static_cast<uint8_t*>(malloc(staged_size)));
+        if (!replacement) {stream.setstate(std::ios::failbit);return;}
+    }
+    if (replacement || !staged_size) {
+        TempLineFree();
+        TempLine=replacement.release();
+    }
+    VGA_InvalidateLiveText();
+    TempLineSize=staged_size;
+    if (staged_size) memcpy(TempLine, staged_line.data(), staged_size);
+    // Discard redundant raw pointer slots even when reading older records.
+    // Resolve into the staged object before publishing it to live consumers.
+    staged_draw.linear_base=vga.mem.linear;
+    for (unsigned i=0;i<2;++i)
+        staged_draw.font_tables[i]=IS_EGAVGA_ARCH
+            ? vga.mem.linear + unsigned(font_tables_idx[i])*32768u + 2u
+            : staged_draw.font + unsigned(font_tables_idx[i])*8192u;
+    vga.draw=staged_draw;
+    // Non-EGA font storage belongs to the destination, not the staged copy.
+    if (!IS_EGAVGA_ARCH)
+        for (unsigned i=0;i<2;++i)
+            vga.draw.font_tables[i]=vga.draw.font + unsigned(font_tables_idx[i])*8192u;
+    memcpy(&temp, &staged_temp, sizeof(temp));
+    memcpy(&FontMask, &staged_fontmask, sizeof(FontMask));
+    bg_color_index=staged_bg;
 
-	//**********************************************
-	//**********************************************
-
-	// - near-pure (struct) data
-	READ_POD( &vga.draw, vga.draw );
-
-
-	// - reloc ptr
-	READ_POD( &linear_base_idx, linear_base_idx );
-	READ_POD( &font_tables_idx, font_tables_idx );
-
-	//**********************************************
-	//**********************************************
-
-	// static globals
-
-	// - reloc function ptr
-	READ_POD( &drawline_idx, drawline_idx );
-
-
-	// - pure data
-	const unsigned int oldTempLineSize = TempLineSize;
-
-	READ_POD( &TempLineSize, TempLineSize );
-
-	if( oldTempLineSize != TempLineSize ) {
-		TempLineFree();
-
-		if(	TempLineAlloc(( TempLineSize - 1024 ) / 4 )) {
-			READ_POD_SIZE( TempLine, TempLineSize );
-		} else {
-			LOG( LOG_VGA, LOG_ERROR )("Savestate load could not allocate TempLine");
-			stream.seekg( TempLineSize, stream.cur );
-		}
-	} else {
-		// read directly into the old address
-		READ_POD_SIZE( TempLine, TempLineSize );
-	}
-
-
-	// - system data
-	//READ_POD( &vsync, vsync );
-	//READ_POD( &uservsyncjolt, uservsyncjolt );
-
-
-	// - pure data
-	READ_POD( &temp, temp );
-	READ_POD( &FontMask, FontMask );
-	READ_POD( &bg_color_index, bg_color_index );
-
-	//**********************************************
-	//**********************************************
-
-	switch( linear_base_idx ) {
-		case 0: vga.draw.linear_base = vga.mem.linear; break;
-		//case 1: vga.draw.linear_base = vga.fastmem; break;
-	}
-
-
-	if (IS_EGAVGA_ARCH) {
-		for( int lcv=0; lcv<2; lcv++ ) {
-			switch( font_tables_idx[lcv] ) {
-				case 0: vga.draw.font_tables[lcv] = &(vga.mem.linear[0*1024*4 + 2]); break;
-				case 1: vga.draw.font_tables[lcv] = &(vga.mem.linear[8*1024*4 + 2]); break;
-				case 2: vga.draw.font_tables[lcv] = &(vga.mem.linear[16*1024*4 + 2]); break;
-				case 3: vga.draw.font_tables[lcv] = &(vga.mem.linear[24*1024*4 + 2]); break;
-				case 4: vga.draw.font_tables[lcv] = &(vga.mem.linear[32*1024*4 + 2]); break;
-				case 5: vga.draw.font_tables[lcv] = &(vga.mem.linear[40*1024*4 + 2]); break;
-				case 6: vga.draw.font_tables[lcv] = &(vga.mem.linear[48*1024*4 + 2]); break;
-				case 7: vga.draw.font_tables[lcv] = &(vga.mem.linear[56*1024*4 + 2]); break;
-			}
-		}
-	}
-	else {
-		for( int lcv=0; lcv<2; lcv++ ) {
-			switch( font_tables_idx[lcv] ) {
-				case 0: vga.draw.font_tables[lcv] = &(vga.draw.font[0*1024]); break;
-				case 1: vga.draw.font_tables[lcv] = &(vga.draw.font[8*1024]); break;
-				case 2: vga.draw.font_tables[lcv] = &(vga.draw.font[16*1024]); break;
-				case 3: vga.draw.font_tables[lcv] = &(vga.draw.font[24*1024]); break;
-				case 4: vga.draw.font_tables[lcv] = &(vga.draw.font[32*1024]); break;
-				case 5: vga.draw.font_tables[lcv] = &(vga.draw.font[40*1024]); break;
-				case 6: vga.draw.font_tables[lcv] = &(vga.draw.font[48*1024]); break;
-				case 7: vga.draw.font_tables[lcv] = &(vga.draw.font[56*1024]); break;
-			}
-		}
-	}
-
-
-	switch( drawline_idx ) {
-		case 1: VGA_DrawLine = VGA_Draw_1BPP_Line; break;
-		case 3: VGA_DrawLine = VGA_Draw_2BPP_Line; break;
-		case 4: VGA_DrawLine = VGA_Draw_2BPPHiRes_Line; break;
-		case 5: VGA_DrawLine = VGA_Draw_CGA16_Line; break;
-		case 6: VGA_DrawLine = VGA_Draw_4BPP_Line; break;
-		case 7: VGA_DrawLine = VGA_Draw_4BPP_Line_Double; break;
-		case 8: VGA_DrawLine = VGA_Draw_Linear_Line; break;
-		case 9: VGA_DrawLine = VGA_Draw_Xlat32_Linear_Line; break;
-		case 11: VGA_DrawLine = VGA_Draw_VGA_Line_HWMouse; break;
-		case 12: VGA_DrawLine = VGA_Draw_LIN16_Line_HWMouse; break;
-		case 13: VGA_DrawLine = VGA_Draw_LIN32_Line_HWMouse; break;
-		case 14: VGA_DrawLine = VGA_TEXT_Draw_Line; break;
-		case 15: VGA_DrawLine = VGA_TEXT8_Herc_Draw_Line; break;
-		case 17: VGA_DrawLine = VGA_TEXT_Xlat32_Draw_Line; break;
-		case 18: VGA_DrawLine = VGA_Draw_3270_1BPP_Line; break;
-		case 19: VGA_DrawLine = VGA_Draw_3270_2BPP_Line; break;
-	}
+    VGA_DrawLine=VGA_DrawHandlerResolve(drawline_idx);
 }

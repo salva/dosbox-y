@@ -60,5 +60,7 @@ struct DB_Midi {
 
 extern bool roland_gs_sysex;
 extern DB_Midi midi;
+// Selected explicit none sink / empty config / non-delayed, uncaptured MIDI.
+bool MIDI_CheckpointProfileReady();
 
 #endif

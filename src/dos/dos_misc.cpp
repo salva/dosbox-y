@@ -31,8 +31,9 @@
 #include <array>
 #include <cstring>
 #include <list>
-#include <set>
 #include <string>
+#include <map>
+#include <set>
 #include <SDL.h>
 
 uint32_t DOS_HMA_LIMIT();
@@ -59,6 +60,7 @@ bool enable_a20_on_windows_init = false;
 static Bitu call_int2f,call_int2a;
 
 static std::list<MultiplexHandler*> Multiplex;
+static std::map<MultiplexHandler*,std::string> MultiplexIdentities;
 typedef std::list<MultiplexHandler*>::iterator Multiplex_it;
 
 const char *Win_NameThatVXD(uint16_t devid) {
@@ -83,15 +85,71 @@ const char *Win_NameThatVXD(uint16_t devid) {
 	return NULL;
 }
 
-void DOS_AddMultiplexHandler(MultiplexHandler * handler) {
-	Multiplex.push_front(handler);
+void DOS_AddMultiplexHandler(MultiplexHandler * handler,const char *identity) {
+    // Preserve ordinary registration behavior, including unnamed extensions.
+    // Strict persistence refuses unknown identities rather than assigning one.
+    if(identity)MultiplexIdentities[handler]=identity;
+    Multiplex.push_front(handler);
+}
+
+static bool DOS_CheckpointMultiplexBytes(std::string &bytes,bool capture,DOS_CheckpointMultiplexStage *stage) {
+    std::map<std::string,MultiplexHandler*> owners;
+    for(auto *handler:Multiplex) {
+        const auto found=MultiplexIdentities.find(handler);
+        if(!handler || found==MultiplexIdentities.end())return false;
+        const auto &id=found->second;
+        if(id.empty() || id.size()>63)return false;
+        for(unsigned char c:id)if(!((c>='a' && c<='z') || (c>='0' && c<='9') || c=='-'))return false;
+        if(!owners.emplace(id,handler).second)return false;
+    }
+    if(owners.size()>255)return false;
+    if(capture) {
+        std::string saved="DMX1";saved.push_back(char(owners.size()));
+        for(auto *handler:Multiplex) {
+            const auto &id=MultiplexIdentities.at(handler);
+            saved.push_back(char(id.size()));saved+=id;
+        }
+        bytes.swap(saved);return true;
+    }
+    if(bytes.size()<5 || bytes.compare(0,4,"DMX1") || uint8_t(bytes[4])!=owners.size())return false;
+    size_t at=5;std::list<MultiplexHandler*> staged;
+    std::set<std::string> seen;
+    for(unsigned i=0;i<uint8_t(bytes[4]);++i) {
+        if(at>=bytes.size())return false;
+        const size_t size=uint8_t(bytes[at++]);if(size>bytes.size()-at)return false;
+        const auto id=bytes.substr(at,size);at+=size;
+        const auto found=owners.find(id);
+        if(found==owners.end() || !seen.insert(id).second)return false;
+        staged.push_back(found->second);
+    }
+    if(at!=bytes.size())return false;
+    if(stage){stage->source=Multiplex;stage->ordered.swap(staged);stage->prepared=true;}
+    return true;
+}
+
+bool DOS_CheckpointPrepareMultiplex(std::string &bytes,DOS_CheckpointMultiplexStage &stage) {
+    stage.prepared=false;
+    return DOS_CheckpointMultiplexBytes(bytes,false,&stage);
+}
+bool DOS_CheckpointCommitMultiplex(DOS_CheckpointMultiplexStage &stage) {
+    if(!stage.prepared)return false;
+    stage.prepared=false;
+    if(stage.source!=Multiplex)return false;
+    Multiplex.swap(stage.ordered);return true;
+}
+bool DOS_CheckpointMultiplex(std::string &bytes,bool capture,bool apply) {
+    if(capture)return DOS_CheckpointMultiplexBytes(bytes,true,nullptr);
+    DOS_CheckpointMultiplexStage stage;
+    return DOS_CheckpointPrepareMultiplex(bytes,stage) && (!apply || DOS_CheckpointCommitMultiplex(stage));
 }
 
 void DOS_DelMultiplexHandler(MultiplexHandler * handler) {
 	for(Multiplex_it it =Multiplex.begin();it != Multiplex.end();++it) {
 		if(*it == handler) {
-			Multiplex.erase(it);
-			return;
+            Multiplex.erase(it);
+            bool remains=false;for(auto *entry:Multiplex)if(entry==handler)remains=true;
+            if(!remains)MultiplexIdentities.erase(handler);
+            return;
 		}
 	}
 }
@@ -963,7 +1021,7 @@ void DOS_SetupMisc(void) {
 	call_int2f=CALLBACK_Allocate();
 	CALLBACK_Setup(call_int2f,&INT2F_Handler,CB_IRET,"DOS Int 2f");
 	RealSetVec(0x2f,CALLBACK_RealPointer(call_int2f));
-	DOS_AddMultiplexHandler(DOS_MultiplexFunctions);
+	DOS_AddMultiplexHandler(DOS_MultiplexFunctions,"dos-default");
 	/* Setup the dos network interrupt */
 	call_int2a=CALLBACK_Allocate();
 	CALLBACK_Setup(call_int2a,&INT2A_Handler,CB_IRET,"DOS Int 2a");

@@ -28,6 +28,32 @@ class CSerialDummy : public CSerial {
 public:
 	CSerialDummy(Bitu id, CommandLine* cmd);
 	virtual ~CSerialDummy();
+    bool checkpointUpperEvent(uint16_t event) const override {
+        return event==SERIAL_TX_EVENT || event==SERIAL_THR_EVENT;
+    }
+    bool checkpointBackend(std::string &out) const override {
+#ifdef CHECKIT_TESTPLUG
+        // The optional testplug has separate loopbackdata history, not the
+        // production dummy backend's empty contribution.
+        return false;
+#else
+        out="DU01";return true;
+#endif
+    }
+    bool restoreCheckpointBackend(const std::string &bytes,bool) override {
+#ifdef CHECKIT_TESTPLUG
+        return false;
+#else
+        return bytes=="DU01";
+#endif
+    }
+
+
+    bool prepareCheckpointBackend(const std::string &bytes,std::function<bool()> &commit) override {
+        if(!restoreCheckpointBackend(bytes,false))return false;
+        // Dummy backend has no mutable data, host resources or replay step.
+        commit=[](){return true;};return true;
+    }
 
 	void setRTSDTR(bool rts, bool dtr) override;
 	void setRTS(bool val) override;

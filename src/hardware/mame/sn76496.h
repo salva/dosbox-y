@@ -39,6 +39,7 @@ public:
 //	auto ready_cb() { return m_ready_handler.bind(); }
 
 	void convert_samplerate(int32_t target_rate);
+	bool LogicalBytes(std::string &bytes,bool install,bool encode);
 	void SaveState( std::ostream& stream );
     void LoadState( std::istream& stream );
 protected:

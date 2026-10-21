@@ -1,3 +1,5 @@
+#include <vector>
+#include <utility>
 /*
  *  Copyright (C) 2002-2021  The DOSBox Team
  *
@@ -1036,6 +1038,32 @@ skipWrite:
 Chip
 */
 
+// Two timers plus polling history form one status-read continuation.
+bool Chip::LogicalBytes(std::string &bytes,bool install,bool encode) {
+    Chip next=*this;
+    if(encode){
+        std::string a,b;
+        if(!timer0.LogicalBytes(a,false,true)||!timer1.LogicalBytes(b,false,true)||
+           !std::isfinite(last_poll)||last_poll<0)return false;
+        bytes="AC01";bytes.push_back(adlib_force_timer_overflow_on_polling?1:0);
+        bytes+=a;bytes+=b;
+        uint64_t bits=0;memcpy(&bits,&last_poll,8);
+        for(unsigned j=0;j<8;++j)bytes.push_back(char(bits>>(8*j)));
+        for(unsigned j=0;j<4;++j)bytes.push_back(char(uint32_t(poll_counter)>>(8*j)));
+        return true;
+    }
+    if(bytes.size()!=97 || bytes.compare(0,4,"AC01") ||
+       static_cast<unsigned char>(bytes[4])!=(adlib_force_timer_overflow_on_polling?1:0))return false;
+    auto a=bytes.substr(5,40),b=bytes.substr(45,40);
+    if(!next.timer0.LogicalBytes(a,true,false)||!next.timer1.LogicalBytes(b,true,false))return false;
+    uint64_t bits=0;for(unsigned j=0;j<8;++j)bits|=uint64_t(static_cast<unsigned char>(bytes[85+j]))<<(8*j);
+    memcpy(&next.last_poll,&bits,8);next.poll_counter=0;
+    for(unsigned j=0;j<4;++j)next.poll_counter|=unsigned(static_cast<unsigned char>(bytes[93+j]))<<(8*j);
+    if(!std::isfinite(next.last_poll)||next.last_poll<0)return false;
+    if(install)*this=next;
+    return true;
+}
+
 Chip::Chip() : timer0(80), timer1(320) {
 }
 
@@ -1722,6 +1750,14 @@ Module::Module( Section* configuration ) : Module_base(configuration) {
 			break;
 	}
 
+    InstallFileRoutes(base,sb_addr,single);
+
+	//MAPPER_AddHandler(OPL_SaveRawEvent,MK_nothing,0,"caprawopl","Cap OPL",&item);
+	//item->set_text("Record FM (OPL) output");
+}
+
+void Module::InstallFileRoutes(Bitu base,Bitu sb_addr,bool single) {
+
 	if (IS_PC98_ARCH) {
 		/* needs to match the low 8 bits */
 		assert(sb_addr != 0);
@@ -1770,8 +1806,9 @@ Module::Module( Section* configuration ) : Module_base(configuration) {
 		ReadHandler[2].Install(base+8,OPL_Read,IO_MB, 1);
 	}
 
-	//MAPPER_AddHandler(OPL_SaveRawEvent,MK_nothing,0,"caprawopl","Cap OPL",&item);
-	//item->set_text("Record FM (OPL) output");
+    file_base=uint32_t(base);file_single=single;
+    file_routes_ready=!IS_PC98_ARCH && base<=0xfff6;
+
 }
 
 Module::~Module() {
@@ -1814,6 +1851,36 @@ void OPL_Init(Section* sec,OPL_Mode oplmode) {
 	module = new Adlib::Module( sec );
 }
 
+// Actual installed synthesis backend/lifecycle, not requested oplemu text.
+// File record and full host/device qualification remain separate checks.
+bool Adlib::Module::CheckpointProfileReady() const {
+    return oplmode==OPL_opl3 &&
+        dynamic_cast<DBOPL::Handler*>(handler)!=nullptr &&
+        file_routes_ready && mixerChan && mixerChan->handler==OPL_CallBack;
+}
+bool OPL_CheckpointProfileReady() {
+    return module && module->CheckpointProfileReady();
+}
+bool OPL_FileRecord(std::string &,bool,bool);
+bool OPL_DescribeFileMachine(SaveState::FileMachineDescription &description) {
+    if(!OPL_CheckpointProfileReady())return false;
+    std::string record;if(!OPL_FileRecord(record,false,true) || record.size()<8)return false;
+    if(uint8_t(record[4])!=0x20 || uint8_t(record[5])!=2 || uint8_t(record[6])!=0)return false;
+    SaveState::FileMachineOwner owner;
+    owner.instance="opl0";owner.model="dosbox-x.dbopl-opl3";
+    owner.model_schema=1;owner.hardware=true;
+    SaveState::FileMachineValue v;v.name="pcm_boost_enable";
+    v.type=SaveState::FileMachineValue::Type::boolean;v.number=uint8_t(record[7]);
+    owner.configuration.push_back(v);description.owners.push_back(std::move(owner));
+    description.resources.push_back({"opl0","port",0x388,4});
+    description.resources.push_back({"opl0","port",0x220,4});
+    description.resources.push_back({"opl0","port",0x228,2});
+    description.links.push_back({"opl0","output","mixer0"});
+    description.bindings.push_back({"opl0","Mixer","opl","mixer0",1});
+    return true;
+}
+
+
 void OPL_ShutDown(Section* sec){
 	(void)sec;//UNUSED
 	delete module;
@@ -1821,6 +1888,190 @@ void OPL_ShutDown(Section* sec){
 }
 
 // savestate support
+// Logical control-plane prefix. Synthesis handler and channel must be composed
+// by the enclosing record; exposing this prefix does not qualify a file payload.
+bool Adlib::Module::ControlLogicalBytes(std::string &bytes,bool install,bool encode) {
+    return ControlLogicalBytesImpl(bytes,install,encode,nullptr,nullptr);
+}
+bool Adlib::Module::ControlLogicalBytesImpl(std::string &bytes,bool install,bool encode,
+    bool(*commit)(void*),void *context,std::function<bool()> *prepared) {
+    if(mode==MODE_ESFM || capture || !handler || !mixerChan)return false;
+    auto next_reg=reg;auto next_ctrl=ctrl;auto ticks=lastUsed;
+    Chip next_chips[2]={chip[0],chip[1]};RegisterCache next_cache;
+    memcpy(next_cache,cache,sizeof(cache));
+    std::string chips[2];
+    if(encode){
+        if(!chip[0].LogicalBytes(chips[0],false,true)||
+           !chip[1].LogicalBytes(chips[1],false,true))return false;
+        bytes="AP01";bytes.push_back(char(mode));bytes.push_back(char(oplmode));
+        // Only the semantically selected union member is wire state.
+        if(mode==MODE_DUALOPL2){bytes.push_back(char(reg.dual[0]));bytes.push_back(char(reg.dual[1]));}
+        else {if(reg.normal>(mode==MODE_OPL2?255u:511u))return false;bytes.push_back(char(reg.normal));bytes.push_back(char(reg.normal>>8));}
+        bytes.push_back(ctrl.active?1:0);bytes.push_back(char(ctrl.index));
+        bytes.push_back(char(ctrl.lvol));bytes.push_back(char(ctrl.rvol));bytes.push_back(ctrl.mixer?1:0);
+        for(unsigned j=0;j<4;++j)bytes.push_back(char(ticks>>(8*j)));
+        bytes.append(reinterpret_cast<const char*>(cache),sizeof(cache));
+        bytes+=chips[0];bytes+=chips[1];return true;
+    }
+    if(bytes.size()!=723 || bytes.compare(0,4,"AP01") ||
+       static_cast<unsigned char>(bytes[4])!=unsigned(mode) ||
+       static_cast<unsigned char>(bytes[5])!=unsigned(oplmode))return false;
+    auto byte=[&](size_t at){return static_cast<unsigned char>(bytes[at]);};
+    next_reg={};
+    if(mode==MODE_DUALOPL2){next_reg.dual[0]=byte(6);next_reg.dual[1]=byte(7);}
+    else {next_reg.normal=byte(6)|(uint32_t(byte(7))<<8);if(next_reg.normal>(mode==MODE_OPL2?255u:511u))return false;}
+    if(byte(8)>1||byte(12)>1||bool(byte(12))!=ctrl.mixer)return false;
+    next_ctrl.active=byte(8)!=0;next_ctrl.index=byte(9);
+    next_ctrl.lvol=byte(10);next_ctrl.rvol=byte(11);
+    ticks=0;for(unsigned j=0;j<4;++j)ticks|=uint32_t(byte(13+j))<<(8*j);
+    memcpy(next_cache,bytes.data()+17,sizeof(cache));
+    for(unsigned j=0;j<2;++j){chips[j]=bytes.substr(529+97*j,97);
+        if(!next_chips[j].LogicalBytes(chips[j],true,false))return false;}
+    if(install || prepared){
+        const auto saved_mode=mode;const auto saved_oplmode=oplmode;
+        auto *saved_handler=handler;auto *saved_channel=mixerChan;
+        const bool saved_mixer=ctrl.mixer;
+        auto apply=[=](){
+            if(mode!=saved_mode || oplmode!=saved_oplmode || capture ||
+               handler!=saved_handler || mixerChan!=saved_channel || ctrl.mixer!=saved_mixer)return false;
+            reg=next_reg;ctrl=next_ctrl;lastUsed=ticks;
+            memcpy(cache,next_cache,sizeof(cache));chip[0]=next_chips[0];chip[1]=next_chips[1];
+            return true;
+        };
+        if(prepared)*prepared=std::move(apply);
+        else {if(commit && !commit(context))return false;return apply();}
+    }
+    return true;
+}
+
+// AM01 selected Handler dispatch plus complete Module control prefix.
+// Unsupported handlers refuse through their native virtual capability.
+bool Adlib::Module::LogicalBytes(std::string &bytes,bool install,bool encode) {
+    return PrepareLogicalBytes(bytes,install,encode,nullptr);
+}
+bool Adlib::Module::PrepareLogicalBytes(std::string &bytes,bool install,bool encode,std::function<bool()> *prepared) {
+    if(!handler || !mixerChan)return false;
+    if(encode){std::string control,synthesis;
+        if(!ControlLogicalBytes(control,false,true) ||
+           !handler->ChannelLogicalBytes(*mixerChan,synthesis,false,true))return false;
+        bytes="AM01";bytes+=control;bytes+=synthesis;return true;
+    }
+    if(bytes.size()<727 || bytes.compare(0,4,"AM01"))return false;
+    auto control=bytes.substr(4,723),synthesis=bytes.substr(727);
+    if(!handler->ChannelLogicalBytes(*mixerChan,synthesis,false,false))return false;
+    if(prepared){
+        std::function<bool()> prefix;
+        if(!ControlLogicalBytesImpl(control,false,false,nullptr,nullptr,&prefix))return false;
+        auto *binding=handler;auto *channel=mixerChan;
+        std::function<bool()> synth;
+        if(!binding->PrepareChannelLogicalBytes(*channel,synthesis,synth))return false;
+        *prepared=[this,binding,channel,prefix,synth]() {
+            if(handler!=binding || mixerChan!=channel)return false;
+            if(!synth())return false;
+            return prefix();
+        };
+        return true;
+    }
+    struct Context {Handler *handler;MixerChannel *channel;std::string *bytes;};
+    Context context{handler,mixerChan,&synthesis};
+    auto commit=[](void *opaque)->bool{
+        auto &c=*static_cast<Context*>(opaque);
+        return c.handler->ChannelLogicalBytes(*c.channel,*c.bytes,true,false);
+    };
+    // Control parses/allocates before callback; after successful Handler
+    // staging+commit only fixed scalar/array Module assignments remain.
+    return ControlLogicalBytesImpl(control,install,false,commit,&context);
+}
+
+// AF01 active VGA lifecycle/current byte-route envelope. Absent and PC98
+// profiles remain unsupported, not empty qualified records.
+bool Adlib::Module::FileRecord(std::string &bytes,bool install,bool encode) {
+    return PrepareFileRecord(bytes,install,encode,nullptr);
+}
+bool Adlib::Module::PrepareFileRecord(std::string &bytes,bool install,bool encode,std::function<bool()> *prepared) {
+    if(machine!=MCH_VGA || !file_routes_ready || file_base>0xfff6 ||
+       !handler || !mixerChan || mixerChan->handler!=OPL_CallBack)return false;
+    for(unsigned j=0;j<4;++j){
+        if(io_writehandlers[0][0x388+j]!=OPL_Write ||
+           io_readhandlers[0][0x388+j]!=OPL_Read)return false;
+        if(!file_single && (io_writehandlers[0][file_base+j]!=OPL_Write ||
+           io_readhandlers[0][file_base+j]!=OPL_Read))return false;
+    }
+    for(unsigned j=0;j<2;++j)if(io_writehandlers[0][file_base+8+j]!=OPL_Write)return false;
+    if(io_readhandlers[0][file_base+8]!=OPL_Read)return false;
+    // OPL_Write owns PCM-detection history outside Module. It affects the
+    // selected Handler's next samples and must travel with the file record.
+    uint64_t significand=0;unsigned exponent=0;
+    auto clock=last_opl_write;
+    constexpr int digits=std::numeric_limits<pic_tickindex_t>::digits;
+    static_assert(std::numeric_limits<pic_tickindex_t>::radix==2 && digits<=64,"OPL binary clock");
+    if(encode){
+        if(!std::isfinite(clock)||clock<0||single_opl_write_counter>1500)return false;
+        if(clock!=0){int e=0;auto fraction=std::frexp(clock,&e);
+            if(e<=-32768||e>32767)return false;
+            significand=uint64_t(std::ldexp(fraction,digits));exponent=unsigned(e+32768);}
+        std::string payload;if(!LogicalBytes(payload,false,true))return false;
+        bytes="AF03";bytes.push_back(char(file_base));bytes.push_back(char(file_base>>8));
+        bytes.push_back(file_single?1:0);bytes.push_back(adlib_pcm_boost_enable?1:0);
+        bytes.push_back(adlib_pcm_boost?1:0);
+        bytes.push_back(char(single_opl_write_counter));bytes.push_back(char(single_opl_write_counter>>8));
+        for(unsigned j=0;j<8;++j)bytes.push_back(char(significand>>(8*j)));
+        bytes.push_back(char(exponent));bytes.push_back(char(exponent>>8));
+                // Adaptive sample boost owns mutable gain/DC history as well.
+        for(auto value:{adlib_pcm_gain_max,adlib_pcm_gain,adlib_pcm_dc[0],adlib_pcm_dc[1]})
+            for(unsigned j=0;j<4;++j)bytes.push_back(char(uint32_t(value)>>(8*j)));
+        bytes+=payload;return true;
+    }
+    if(bytes.size()<37 || bytes.compare(0,4,"AF03") ||
+       static_cast<unsigned char>(bytes[4])!=(file_base&255) ||
+       static_cast<unsigned char>(bytes[5])!=(file_base>>8) ||
+       static_cast<unsigned char>(bytes[6])!=unsigned(file_single) ||
+       static_cast<unsigned char>(bytes[7])!=unsigned(adlib_pcm_boost_enable))return false;
+    auto byte=[&](size_t at){return static_cast<unsigned char>(bytes[at]);};
+    if(byte(8)>1)return false;
+    unsigned counter=byte(9)|(unsigned(byte(10))<<8);if(counter>1500)return false;
+    for(unsigned j=0;j<8;++j)significand|=uint64_t(byte(11+j))<<(8*j);
+    exponent=byte(19)|(unsigned(byte(20))<<8);
+    if(!significand){if(exponent)return false;clock=0;}
+    else {
+        if(!(significand&(uint64_t(1)<<(digits-1)))||!exponent)return false;
+        clock=std::ldexp(pic_tickindex_t(significand),int(exponent)-32768-digits);
+        if(!std::isfinite(clock)||clock<=0)return false;
+        int e=0;auto fraction=std::frexp(clock,&e);
+        if(uint64_t(std::ldexp(fraction,digits))!=significand||e!=int(exponent)-32768)return false;
+    }
+    auto signed_word=[&](size_t at){uint32_t value=0;
+        for(unsigned j=0;j<4;++j)value|=uint32_t(byte(at+j))<<(8*j);
+        return value<=INT32_MAX?int32_t(value):-1-int32_t(~value);};
+    if(signed_word(21)!=adlib_pcm_gain_max)return false;
+    auto gain=signed_word(25),dc0=signed_word(29),dc1=signed_word(33);
+    auto payload=bytes.substr(37);
+    if(prepared){
+        std::function<bool()> logical;
+        if(!PrepareLogicalBytes(payload,false,false,&logical))return false;
+        const auto base=file_base;const bool single=file_single,boost_enable=adlib_pcm_boost_enable;
+        const auto maximum=adlib_pcm_gain_max;const bool boost=byte(8)!=0;
+        *prepared=[=](){
+            if(machine!=MCH_VGA || !file_routes_ready || file_base!=base || file_single!=single ||
+               adlib_pcm_boost_enable!=boost_enable || adlib_pcm_gain_max!=maximum ||
+               !handler || !mixerChan || mixerChan->handler!=OPL_CallBack)return false;
+            for(unsigned j=0;j<4;++j){
+                if(io_writehandlers[0][0x388+j]!=OPL_Write || io_readhandlers[0][0x388+j]!=OPL_Read)return false;
+                if(!single && (io_writehandlers[0][base+j]!=OPL_Write || io_readhandlers[0][base+j]!=OPL_Read))return false;
+            }
+            for(unsigned j=0;j<2;++j)if(io_writehandlers[0][base+8+j]!=OPL_Write)return false;
+            if(io_readhandlers[0][base+8]!=OPL_Read || !logical())return false;
+            last_opl_write=clock;single_opl_write_counter=counter;adlib_pcm_boost=boost;
+            adlib_pcm_gain=gain;adlib_pcm_dc[0]=dc0;adlib_pcm_dc[1]=dc1;return true;
+        };
+        return true;
+    }
+    if(!LogicalBytes(payload,install,false))return false;
+    if(install){last_opl_write=clock;single_opl_write_counter=counter;adlib_pcm_boost=byte(8)!=0;
+        adlib_pcm_gain=gain;adlib_pcm_dc[0]=dc0;adlib_pcm_dc[1]=dc1;}
+    return true;
+}
+
 void Adlib::Module::SaveState( std::ostream& stream )
 {
 	// - pure data
@@ -1849,6 +2100,19 @@ void Adlib::Module::LoadState( std::istream& stream )
 
 	READ_POD( &cache, cache );
 	READ_POD( &chip, chip );
+}
+
+// Enclosing Mixer uses the installed global owner, never a separately
+// constructed nominal Module. No module/device creation during preflight.
+bool OPL_PrepareFileRecord(const std::string &bytes,std::function<bool()> &prepared) {
+    if(!module)return false;
+    auto *binding=module;auto copy=bytes;std::function<bool()> logical;
+    if(!binding->PrepareFileRecord(copy,false,false,&logical))return false;
+    prepared=[binding,logical](){return module==binding && logical();};return true;
+}
+bool OPL_FileRecord(std::string &bytes,bool install,bool encode) {
+    if(!module)return false;
+    return module->FileRecord(bytes,install,encode);
 }
 
 void POD_Save_Adlib(std::ostream& stream)
@@ -1892,4 +2156,11 @@ void POD_Load_Adlib(std::istream& stream)
 
 	module->LoadState(stream);
 	module->mixerChan->LoadState(stream);
+}
+
+// Stable strict IO02 handler identities; no native pointers enter archive.
+void IO_CheckpointRegistry_src_hardware_adlib_cpp(std::vector<std::pair<IO_ReadHandler*,uint16_t>> &reads,
+        std::vector<std::pair<IO_WriteHandler*,uint16_t>> &writes) {
+    reads.push_back({OPL_Read,1});
+    writes.push_back({OPL_Write,1});
 }

@@ -30,6 +30,24 @@ CPrinterRedir::CPrinterRedir(Bitu nr, uint8_t initIrq, CommandLine* cmd)
 	InstallationSuccessful = PRINTER_isInited();
 }
 
+bool CPrinterRedir::describeCheckpointOwner(SaveState::FileMachineOwner &out) const {
+    if(!InstallationSuccessful || !PRINTER_isInited() || port_nr>=9 || base>0xfffd || irq>15)return false;
+    SaveState::FileMachineOwner model;
+    model.instance="lpt"+std::to_string(port_nr+1);
+    model.model="dosbox-x.parallel.printer-redirection";
+    model.model_schema=1;model.hardware=true;
+    const char *names[]={"index","base","irq"};
+    const uint64_t values[]={port_nr,base,irq};
+    for(unsigned i=0;i<3;++i){
+        SaveState::FileMachineValue field;field.name=names[i];field.number=values[i];
+        field.type=SaveState::FileMachineValue::Type::unsigned_integer;
+        model.configuration.push_back(field);
+    }
+    // Registers/decoder/engine are a shared printer-service owner, not per-slot
+    // hardware fields. The parallel coordinator adds the service edge/binding.
+    out=std::move(model);return true;
+}
+
 CPrinterRedir::~CPrinterRedir () {
 	// close file
 }

@@ -19,6 +19,7 @@
 #ifndef DOSBOX_REGS_H
 #define DOSBOX_REGS_H
 
+#include <functional>
 #include "mem.h"
 
 #define FLAG_CF		0x00000001U
@@ -94,6 +95,8 @@ struct CPU_Regs {
 
 extern Segments Segs;
 extern CPU_Regs cpu_regs;
+// Architectural integer/segment data only; not full CPU continuation.
+bool CPU_RegistersLogicalBytes(std::string &bytes, bool install, bool encode, std::function<bool()> *prepared=nullptr);
 
 static INLINE PhysPt SegLimit(SegNames index) {
 	return Segs.limit[index];

@@ -14,6 +14,7 @@ public:
 
 	~CPrinterRedir();
 	
+	bool describeCheckpointOwner(SaveState::FileMachineOwner &) const;
 	bool InstallationSuccessful;	// check after constructing. If
 									// something was wrong, delete it right away.
 	Bitu Read_PR() override;

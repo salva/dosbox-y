@@ -18,6 +18,22 @@
 
 #ifndef DOSBOX_RENDER_H
 #define DOSBOX_RENDER_H
+#include <string>
+#include "../src/gui/render_dispatch_record.h"
+bool RENDER_FrameLogicalBytes(std::string &bytes,bool install,bool encode);
+bool RENDER_PhaseLogicalBytes(std::string &bytes,bool install,bool encode);
+bool RENDER_ScalerIdentityLogicalBytes(std::string &bytes,bool install,bool encode);
+bool RENDER_DispatchModePreflightBytes(std::string &bytes,std::string &mode);
+bool RENDER_DispatchLogicalBytes(std::string &bytes,bool install,bool encode);
+bool RENDER_ProgressLogicalBytes(std::string &bytes,bool install,bool encode);
+bool RENDER_LinesPhasePreflightBytes(std::string &bytes,std::string &mode,std::string &phase);
+bool RENDER_LinesModePreflightBytes(std::string &bytes,std::string &mode);
+bool RENDER_LinesLogicalBytes(std::string &bytes,bool install,bool encode);
+bool RENDER_SourceModePreflightBytes(std::string &bytes,std::string &mode);
+bool RENDER_ProgressModePreflightBytes(std::string &bytes,std::string &mode);
+bool RENDER_SourceLogicalBytes(std::string &bytes,bool install,bool encode);
+bool RENDER_PaletteModePreflightBytes(std::string &bytes,std::string &mode);
+bool RENDER_PaletteLogicalBytes(std::string &bytes,bool install,bool encode);
 
 // 0: complex scalers off, scaler cache off, some simple scalers off, memory requirements reduced
 // 1: complex scalers off, scaler cache off, all simple scalers on
@@ -50,7 +66,7 @@ typedef struct {
 		uint8_t green;
 		uint8_t blue;
 		uint8_t unused;
-	} rgb[256];
+	} rgb[256], effective[256];
 	union {
 		uint16_t b16[256];
 		uint32_t b32[256];
@@ -62,6 +78,7 @@ typedef struct {
 } RenderPal_t;
 
 typedef struct Render_t {
+    RenderContinuation continuation=RenderContinuation::Idle;
 	struct {
 		Bitu width, start;
 		Bitu height;
@@ -82,14 +99,22 @@ typedef struct Render_t {
 		scalerMode_t inMode;
 		scalerMode_t outMode;
 		scalerOperation_t op;
+        // Local optimization validity, never machine-state payload. A restore
+        // may rebuild storage without historical comparison bytes.
+        bool sourceCacheInvalid;
 		bool clearCache;
 		bool forced;
 		bool prompt;
 		bool hardware;
+        // Destination color packing adapter, rebuilt from backend resources.
+        Bitu (*mapRGB32)(uint8_t,uint8_t,uint8_t);
 		ScalerLineHandler_t lineHandler;
 		ScalerLineHandler_t linePalHandler;
 		ScalerComplexHandler_t complexHandler;
 		Bitu blocks, lastBlock;
+		// Completed output rows at whole-scanline owner boundaries; independent
+		// of backend acquisition and native output addresses.
+		Bitu completedOutputRows;
 		Bitu outPitch;
 		uint8_t *outWrite;
 		Bitu cachePitch;
@@ -194,8 +219,16 @@ bool RENDER_GetForceUpdate(void);
 void RENDER_SetForceUpdate(bool);
 
 bool TempLineAlloc(unsigned int w);
+// Reconstruct derived scratch from validated logical source width.
+bool TempLineRebuild(unsigned int width);
 void TempLineFree(void);
 void scalerSourceCacheBufferFree(void);
 bool scalerSourceCacheBufferAlloc(unsigned int p,unsigned int h);
+
+// Native emulator-thread frame observer; NOT a completed-PNG API.
+#include "capture_frame.h"
+bool RENDER_SetCompletedFrameObserver(CaptureFrame::Observer observer, void *context);
+uint64_t RENDER_CompletedFrameSequence();
+bool RENDER_CompletedFrameExhausted();
 
 #endif

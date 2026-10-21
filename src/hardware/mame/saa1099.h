@@ -8,6 +8,7 @@
 #define MAME_SOUND_SAA1099_H
 
 #pragma once
+#include <string>
 
 //**************************************************************************
 //  INTERFACE CONFIGURATION MACROS
@@ -62,6 +63,7 @@ public:
 	// sound stream update overrides
 	void sound_stream_update(sound_stream &stream, stream_sample_t **inputs, stream_sample_t **outputs, int samples) override;
 
+	bool LogicalBytes(std::string &bytes,bool install,bool encode);
 	void SaveState( std::ostream& stream );
 	void LoadState( std::istream& stream );
 

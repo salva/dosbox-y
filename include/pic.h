@@ -82,6 +82,9 @@ bool PIC_RunQueue(void);
 
 //Delay in milliseconds
 void PIC_AddEvent(PIC_EventHandler handler,pic_tickindex_t delay,Bitu val=0);
+// Observational held-checkpoint query. False means queue structure/service is
+// unsafe to inspect; pending is initialized false even on refusal.
+bool PIC_CheckpointEventPending(PIC_EventHandler handler, bool &pending);
 void PIC_RemoveEvents(PIC_EventHandler handler);
 void PIC_RemoveSpecificEvents(PIC_EventHandler handler, Bitu val);
 

@@ -22,10 +22,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <limits>
 #include <time.h>
 #include <errno.h>
 #include <limits.h>
 #include <cassert>
+#include <stdexcept>
 #if defined(MACOSX)
 #define _DARWIN_C_SOURCE
 #endif
@@ -3345,3 +3347,461 @@ Bits cdromDrive::UnMount(void) {
 	return 2;
 }
 #endif
+
+// Native readiness observes actual cache lifetimes, not the current guest DTA.
+void DOS_CheckpointSearchInventory(bool &live,bool &unknown_owner,bool &history_unknown,bool &terminal_excess) {
+    live=false;unknown_owner=false;
+    history_unknown=false;terminal_excess=false;size_t terminal_count=0;
+    for(unsigned i=0;i<DOS_DRIVES;i++)if(Drives[i]) {
+        if(typeid(*Drives[i])==typeid(localDrive)) {
+            if(static_cast<localDrive*>(Drives[i])->CheckpointLiveSearches())live=true;
+            if(!static_cast<localDrive*>(Drives[i])->CheckpointSearchHistoryKnown())history_unknown=true;
+            terminal_count+=static_cast<localDrive*>(Drives[i])->CheckpointTerminalSearches();
+
+        } else if(typeid(*Drives[i])==typeid(Virtual_Drive)) {
+            if(static_cast<Virtual_Drive*>(Drives[i])->CheckpointLiveSearches())live=true;
+            if(!static_cast<Virtual_Drive*>(Drives[i])->CheckpointSearchHistoryKnown())history_unknown=true;
+            terminal_count+=static_cast<Virtual_Drive*>(Drives[i])->CheckpointTerminalSearches();
+
+            // Neutral virtual owners participate in the actual DN19 export /
+            // fresh import join. Nonempty terminal identity/replacement remains
+            // unqualified; do not infer its semantics from an empty inventory.
+            if(static_cast<Virtual_Drive*>(Drives[i])->CheckpointTerminalSearches())
+                unknown_owner=true;
+        } else unknown_owner=true;
+    }
+    terminal_excess=terminal_count>64;
+}
+
+// Build a complete, deterministic capture-side inventory before publishing any
+// output. A failure never leaves the caller with a partially qualified record.
+bool DOS_CheckpointExecutable(uint16_t handle,std::string &out)
+{
+    const unsigned index=RealHandle(handle);
+    if(index>=DOS_FILES || !Files[index] || !Files[index]->IsOpen())return false;
+    const unsigned letter=Files[index]->GetDrive();
+    if(letter>=DOS_DRIVES || !Drives[letter] ||
+       typeid(*Drives[letter])!=typeid(localDrive) || !Drives[letter]->readonly)return false;
+    const char *name=Files[index]->GetName();
+    if(!name || !*name)return false;
+    auto local=static_cast<localDrive*>(Drives[letter]);
+    const auto host=local->GetHostName(name);
+    if(host.empty())return false;
+    char *base_raw=realpath(local->getBasedir(),nullptr);
+    if(!base_raw)return false;
+    std::string base=base_raw;free(base_raw);
+    char *file_raw=realpath(host.c_str(),nullptr);
+    if(!file_raw)return false;
+    const std::string file=file_raw;free(file_raw);
+    if(base!="/")base+="/";
+    if(file.compare(0,base.size(),base) || file.size()<=base.size())return false;
+    const std::string relative=file.substr(base.size());
+    // Selected profile: unambiguous DOS/host representation only. Do not invent
+    // alias/code-page semantics or certify symlinked paths through realpath.
+    std::string requested=name;std::replace(requested.begin(),requested.end(),'\\','/');
+    if(requested.empty() || requested.front()=='/' || requested.back()=='/')return false;
+    size_t at=0;
+    while(at<requested.size()) {
+        auto end=requested.find('/',at);if(end==std::string::npos)end=requested.size();
+        const auto part=requested.substr(at,end-at);
+        if(part.empty() || part=="." || part=="..")return false;
+        at=end+1;
+    }
+    for(unsigned char c:relative)if(c<32 || c>=127 || c==':' || c=='\\')return false;
+    // Case mapping may be provided by the DOS cache; names must otherwise agree.
+    if(strcasecmp(requested.c_str(),relative.c_str()))return false;
+    // The host scanner independently refuses symlinks/special files at inventory.
+    std::string value(1,char('A'+letter));value+=":\\";value+=relative;
+    std::replace(value.begin()+3,value.end(),'/','\\');
+    out.swap(value);return true;
+}
+
+bool DOS_CheckpointManifestDrives(const std::function<bool()> &stop,
+        std::vector<SaveState::FileManifestDrive> &out)
+{
+    if(!stop || stop())return false;
+    // Capture the complete mount shape before host IO, and compare again after.
+    DOS_Drive *owners[DOS_DRIVES]={};
+    std::string paths[DOS_DRIVES];
+    for(unsigned i=0;i<DOS_DRIVES;++i)if(Drives[i]) {
+        owners[i]=Drives[i];
+        if(typeid(*Drives[i])==typeid(Virtual_Drive))continue;
+        if(typeid(*Drives[i])!=typeid(localDrive) || !Drives[i]->readonly)return false;
+        const char *base=static_cast<localDrive*>(Drives[i])->getBasedir();
+        if(!base || !*base)return false;
+        char *canonical=realpath(base,nullptr);
+        if(!canonical)return false;
+        paths[i]=canonical;free(canonical);
+    }
+    auto unchanged=[&]() {
+        if(stop())return false;
+        for(unsigned i=0;i<DOS_DRIVES;++i) {
+            if(Drives[i]!=owners[i])return false;
+            if(!owners[i] || paths[i].empty())continue;
+            if(typeid(*Drives[i])!=typeid(localDrive) || !Drives[i]->readonly)return false;
+            char *canonical=realpath(static_cast<localDrive*>(Drives[i])->getBasedir(),nullptr);
+            if(!canonical)return false;
+            const bool same=paths[i]==canonical;free(canonical);
+            if(!same)return false;
+        }
+        // Disk handle qualification is the DOS file owner's duty. In this
+        // selected profile there may be no live external disk handles.
+        for(unsigned i=0;i<DOS_FILES;++i)
+            if(Files[i] && Files[i]->GetDrive()<DOS_DRIVES)return false;
+        return true;
+    };
+    if(!unchanged())return false;
+    std::vector<SaveState::FileManifestDrive> value;
+    for(unsigned i=0;i<DOS_DRIVES;++i)if(!paths[i].empty()) {
+        SaveState::FileManifestDrive drive;
+        if(!SaveState::captureFileManifestDrive('A'+i,paths[i],stop,drive) || !unchanged())return false;
+        value.push_back(std::move(drive));
+    }
+    if(value.empty() || !unchanged())return false;
+    out.swap(value);return true;
+}
+
+// Re-admit the complete native mount set, not merely the directories that
+// happened to be listed by an earlier caller. Detect added/removed/retyped or
+// writable mounts and external handles as well as changed file bytes.
+bool DOS_CheckpointValidateManifestDrives(
+        const std::vector<SaveState::FileManifestDrive> &expected,
+        const std::function<bool()> &stop)
+{
+    std::vector<SaveState::FileManifestDrive> actual;
+    if(!DOS_CheckpointManifestDrives(stop,actual) || actual.size()!=expected.size())return false;
+    for(size_t i=0;i<actual.size();++i) {
+        const auto &a=actual[i];const auto &b=expected[i];
+        if(a.letter!=b.letter || a.host_path!=b.host_path || a.files.size()!=b.files.size())return false;
+        for(size_t j=0;j<a.files.size();++j)
+            if(a.files[j].path!=b.files[j].path || a.files[j].size!=b.files[j].size ||
+               a.files[j].sha256!=b.files[j].sha256)return false;
+    }
+    return !stop();
+}
+
+bool DOS_CheckpointExportSearches(DOS_CheckpointSearchState &out) {
+    DOS_CheckpointSearchState value{};
+    for(unsigned drive=0;drive<DOS_DRIVES;drive++)if(Drives[drive]) {
+        auto &owner=value.owner[value.owners];
+        owner.drive=drive;
+        if(typeid(*Drives[drive])==typeid(localDrive)) {
+            DOS_Drive_Cache::CheckpointSearchState local{};
+            if(!static_cast<localDrive*>(Drives[drive])->CheckpointExportSearches(local))return false;
+            owner.kind=1;owner.next=local.next;
+            if(value.terminals+local.count>64)return false;
+            for(unsigned i=0;i<local.count;i++) {
+                auto &record=value.terminal[value.terminals++];
+                record.drive=drive;record.slot=local.terminal[i];record.error=DOSERR_NO_MORE_FILES;
+            }
+        } else if(typeid(*Drives[drive])==typeid(Virtual_Drive)) {
+            Virtual_Drive::CheckpointSearchState internal{};
+            if(!static_cast<Virtual_Drive*>(Drives[drive])->CheckpointExportSearches(internal))return false;
+            owner.kind=2;
+            if(value.terminals+internal.count>64)return false;
+            for(unsigned i=0;i<internal.count;i++) {
+                auto &record=value.terminal[value.terminals++];
+                record.drive=drive;record.slot=internal.terminal[i];record.error=DOSERR_NO_MORE_FILES;
+            }
+        } else return false;
+        ++value.owners;
+    }
+    if(!value.valid())return false;
+    out=value;return true;
+}
+
+// Preflight every owner before the first write. No allocation, callbacks, guest
+// execution or registry changes occur between these two passes. The stopped-state
+// lease is the orchestrator's obligation, not acquired by this helper.
+bool DOS_CheckpointImportSearches(const DOS_CheckpointSearchState &value,bool apply) {
+    if(!value.valid())return false;
+    unsigned owners=0;
+    for(unsigned drive=0;drive<DOS_DRIVES;drive++)if(Drives[drive]) {
+        // Different drive letters must not commit twice into one mutable owner.
+        // An alias would pass both dry runs then reject after the first install.
+        for(unsigned earlier=0;earlier<drive;earlier++)
+            if(Drives[earlier]==Drives[drive])return false;
+        if(owners>=value.owners || value.owner[owners].drive!=drive)return false;
+        const auto &owner=value.owner[owners++];
+        if(owner.kind==1) {
+            if(typeid(*Drives[drive])!=typeid(localDrive))return false;
+            DOS_Drive_Cache::CheckpointSearchState local{};local.next=owner.next;
+            for(unsigned i=0;i<value.terminals;i++)if(value.terminal[i].drive==drive)
+                local.terminal[local.count++]=value.terminal[i].slot;
+            if(!static_cast<localDrive*>(Drives[drive])->CheckpointImportSearches(local,false))return false;
+        } else {
+            if(typeid(*Drives[drive])!=typeid(Virtual_Drive))return false;
+            Virtual_Drive::CheckpointSearchState internal{};
+            for(unsigned i=0;i<value.terminals;i++)if(value.terminal[i].drive==drive)
+                internal.terminal[internal.count++]=value.terminal[i].slot;
+            if(!static_cast<Virtual_Drive*>(Drives[drive])->CheckpointImportSearches(internal,false))return false;
+        }
+    }
+    if(owners!=value.owners)return false;
+    if(!apply)return true;
+    for(unsigned index=0;index<value.owners;index++) {
+        const auto &owner=value.owner[index];
+        bool installed=false;
+        if(owner.kind==1) {
+            DOS_Drive_Cache::CheckpointSearchState local{};local.next=owner.next;
+            for(unsigned i=0;i<value.terminals;i++)if(value.terminal[i].drive==owner.drive)
+                local.terminal[local.count++]=value.terminal[i].slot;
+            installed=static_cast<localDrive*>(Drives[owner.drive])->CheckpointImportSearches(local,true);
+        } else {
+            Virtual_Drive::CheckpointSearchState internal{};
+            for(unsigned i=0;i<value.terminals;i++)if(value.terminal[i].drive==owner.drive)
+                internal.terminal[internal.count++]=value.terminal[i].slot;
+            installed=static_cast<Virtual_Drive*>(Drives[owner.drive])->CheckpointImportSearches(internal,true);
+        }
+        // Under the unchanged stopped-owner contract the same no-allocation
+        // validation cannot newly reject. Do not return an ordinary refusal
+        // after partial writes if that invariant is violated.
+        if(!installed)throw std::logic_error("search owner changed after preflight");
+    }
+    return true;
+}
+
+// Nested search record: SRS1, LE u16 owner/terminal counts, packed owners
+// (drive u8, kind u8, allocator u16), then terminals (drive u8, slot/error u16).
+// Never serialize native structure padding, pointers or inactive array tails.
+bool DOS_CheckpointSearchState::encode(std::vector<uint8_t> &out) const {
+    if(!valid())return false;
+    std::vector<uint8_t> bytes;
+    bytes.reserve(8u+4u*owners+5u*terminals);
+    auto word=[&](uint16_t v){bytes.push_back(v&255);bytes.push_back(v>>8);};
+    bytes.insert(bytes.end(),{'S','R','S','1'});word(owners);word(terminals);
+    for(unsigned i=0;i<owners;i++) {
+        bytes.push_back(owner[i].drive);bytes.push_back(owner[i].kind);word(owner[i].next);
+    }
+    for(unsigned i=0;i<terminals;i++) {
+        bytes.push_back(terminal[i].drive);word(terminal[i].slot);word(terminal[i].error);
+    }
+    out.swap(bytes);return true;
+}
+
+bool DOS_CheckpointSearchState::decode(const uint8_t *bytes,size_t size,
+                                     DOS_CheckpointSearchState &out) {
+    if(!bytes || size<8 || bytes[0]!='S' || bytes[1]!='R' ||
+       bytes[2]!='S' || bytes[3]!='1')return false;
+    size_t at=4;
+    auto word=[&](){const uint16_t v=uint16_t(bytes[at])|(uint16_t(bytes[at+1])<<8);at+=2;return v;};
+    DOS_CheckpointSearchState value{};
+    value.owners=word();value.terminals=word();
+    if(value.owners>DOS_DRIVES || value.terminals>64 ||
+       size!=8u+4u*value.owners+5u*value.terminals)return false;
+    for(unsigned i=0;i<value.owners;i++) {
+        value.owner[i].drive=bytes[at++];value.owner[i].kind=bytes[at++];
+        value.owner[i].next=word();
+    }
+    for(unsigned i=0;i<value.terminals;i++) {
+        value.terminal[i].drive=bytes[at++];value.terminal[i].slot=word();
+        value.terminal[i].error=word();
+    }
+    if(!value.valid())return false;
+    out=value;return true;
+}
+
+// Base logical drive values and exact existing mount identity only. Host paths
+// are compared, never rewritten/remounted. Complete local cache/allocation/profile
+// qualification belongs the enclosing strict DOS owner, not this nested record.
+static bool DOS_CheckpointInstallBaseDrives(const std::string &bytes,bool apply) {
+    if(bytes.size()<5 || bytes.compare(0,4,"DDV3"))return false;
+    const uint8_t selected=static_cast<unsigned char>(bytes[4]);
+    uint8_t current=0;if(selected>=DOS_DRIVES || !DriveManager::CheckpointState(current,false))return false;
+    size_t at=5;
+    auto word=[&](){unsigned value=static_cast<unsigned char>(bytes[at++]);
+        return value|(unsigned(static_cast<unsigned char>(bytes[at++]))<<8);};
+    for(unsigned slot=0;slot<DOS_DRIVES;slot++) {
+        if(at>=bytes.size())return false;
+        const unsigned kind=static_cast<unsigned char>(bytes[at++]);
+        auto *drive=Drives[slot];
+        if(!kind) {if(drive)return false;continue;}
+        if(!drive || kind>2 || (kind==1 ? typeid(*drive)!=typeid(localDrive) :
+           typeid(*drive)!=typeid(Virtual_Drive)) || bytes.size()-at<6)return false;
+        for(unsigned earlier=0;earlier<slot;earlier++)if(Drives[earlier]==drive)return false;
+        const unsigned readonly=static_cast<unsigned char>(bytes[at++]);
+        const unsigned nocache=static_cast<unsigned char>(bytes[at++]);
+        const unsigned info_size=word(),dir_size=word();
+        if(readonly>1 || nocache>1 || readonly!=drive->readonly || nocache!=drive->nocachedir ||
+           (kind==1 && !readonly) || info_size>=sizeof(drive->info) || dir_size>=sizeof(drive->curdir) ||
+           info_size>bytes.size()-at || dir_size>bytes.size()-at-info_size)return false;
+        if(bytes.find('\0',at)<at+info_size+dir_size ||
+           (memchr(drive->info,0,sizeof(drive->info))!=drive->info+info_size) || bytes.compare(at,info_size,drive->info))return false;
+        at+=info_size+dir_size;
+        if(kind==1) {
+            if(bytes.size()-at<17 || !static_cast<localDrive*>(drive)->CheckpointInstallAllocation(bytes,false,at))return false;
+            at+=17;
+            if(bytes.size()-at<CROSS_LEN+1 || !static_cast<localDrive*>(drive)->CheckpointInstallLabel(bytes,false,at))return false;
+            at+=CROSS_LEN+1;
+        }
+    }
+    if(at!=bytes.size())return false;
+    if(!apply)return true;
+    at=5;
+    for(unsigned slot=0;slot<DOS_DRIVES;slot++) {
+        const unsigned kind=static_cast<unsigned char>(bytes[at++]);if(!kind)continue;
+        at+=2;const unsigned info_size=word(),dir_size=word();at+=info_size;
+        memcpy(Drives[slot]->curdir,bytes.data()+at,dir_size);Drives[slot]->curdir[dir_size]=0;at+=dir_size;
+        if(kind==1) {
+            if(!static_cast<localDrive*>(Drives[slot])->CheckpointInstallAllocation(bytes,true,at))
+                throw std::logic_error("local allocation changed after preflight");
+            at+=17;
+            if(!static_cast<localDrive*>(Drives[slot])->CheckpointInstallLabel(bytes,true,at))
+                throw std::logic_error("cache label changed after preflight");
+            at+=CROSS_LEN+1;
+        }
+    }
+    uint8_t install=selected;
+    if(!DriveManager::CheckpointState(install,true))throw std::logic_error("drive manager changed after preflight");
+    return true;
+}
+
+static bool DOS_CheckpointCaptureBaseDrives(std::string &out) {
+    uint8_t selected=0;if(!DriveManager::CheckpointState(selected,false))return false;
+    std::string bytes("DDV3",4);bytes.push_back(char(selected));
+    auto word=[&](unsigned v){bytes.push_back(char(v&255));bytes.push_back(char(v>>8));};
+    for(unsigned slot=0;slot<DOS_DRIVES;slot++) {
+        auto *drive=Drives[slot];if(!drive){bytes.push_back(0);continue;}
+        const unsigned kind=typeid(*drive)==typeid(localDrive)?1:typeid(*drive)==typeid(Virtual_Drive)?2:0;
+        if(!kind)return false;
+        const auto *info_end=static_cast<const char*>(memchr(drive->info,0,sizeof(drive->info)));
+        const auto *dir_end=static_cast<const char*>(memchr(drive->curdir,0,sizeof(drive->curdir)));
+        if(!info_end || !dir_end)return false;
+        bytes.push_back(char(kind));bytes.push_back(drive->readonly);bytes.push_back(drive->nocachedir);
+        word(info_end-drive->info);word(dir_end-drive->curdir);
+        bytes.append(drive->info,info_end-drive->info);bytes.append(drive->curdir,dir_end-drive->curdir);
+        if(kind==1) {
+            std::string geometry;
+            if(!static_cast<localDrive*>(drive)->CheckpointAllocationBytes(geometry))return false;
+            bytes.append(geometry);
+            std::string label;
+            if(!static_cast<localDrive*>(drive)->CheckpointLabelBytes(label))return false;
+            bytes.append(label);
+        }
+    }
+    if(!DOS_CheckpointInstallBaseDrives(bytes,false))return false;
+    out.swap(bytes);return true;
+}
+
+// Fixed local allocation values: explicit widths, no native unsigned-long bytes.
+// Geometry/media/remote mode are destination configuration, initial free counter
+// is logical state used by freesizecap arithmetic. No host filesystem query here.
+bool localDrive::CheckpointInstallAllocation(const std::string &bytes,bool apply,size_t offset) {
+    if(offset>bytes.size() || bytes.size()-offset<17 || (!offset && bytes.size()!=17))return false;
+    size_t at=offset;
+    auto word=[&](unsigned count){uint64_t value=0;for(unsigned i=0;i<count;i++)
+        value|=uint64_t(static_cast<unsigned char>(bytes[at++]))<<(8*i);return value;};
+    const auto sector=word(2),cluster=word(1),total=word(2),free=word(2),media=word(1),initial=word(8),mode=word(1);
+    if(sector!=allocation.bytes_sector || cluster!=allocation.sectors_cluster ||
+       total!=allocation.total_clusters || free!=allocation.free_clusters || media!=allocation.mediaid ||
+       mode>2 || remote!=int(mode)-1 || initial>std::numeric_limits<unsigned long>::max())return false;
+    if(apply)allocation.initfree=static_cast<unsigned long>(initial);
+    return true;
+}
+
+bool localDrive::CheckpointAllocationBytes(std::string &out) const {
+    if(remote < -1 || remote>1)return false;
+    std::string bytes;
+    auto word=[&](uint64_t v,unsigned count){for(unsigned i=0;i<count;i++)bytes.push_back(char((v>>(8*i))&255));};
+    word(allocation.bytes_sector,2);word(allocation.sectors_cluster,1);
+    word(allocation.total_clusters,2);word(allocation.free_clusters,2);word(allocation.mediaid,1);
+    word(allocation.initfree,8);word(remote+1,1);
+    out.swap(bytes);return true;
+}
+
+// DDV4 joins exact mount/base state with persistent local cache stages. All
+// allocation happens in prepare, before the enclosing DOS owner begins mutation.
+bool DOS_CheckpointPrepareDrives(const std::string &bytes,const DOS_CheckpointSearchState &searches,
+                                 DOS_CheckpointDriveStage &stage) {
+    if(!searches.valid() || bytes.size()<8 || bytes.compare(0,4,"DDV4"))return false;
+    size_t at=4;
+    auto word=[&](uint32_t &value) {
+        if(bytes.size()-at<4)return false;value=0;
+        for(unsigned i=0;i<4;i++)value|=uint32_t(static_cast<unsigned char>(bytes[at++]))<<(8*i);
+        return true;
+    };
+    uint32_t length=0;if(!word(length) || length>bytes.size()-at)return false;
+    DOS_CheckpointDriveStage value;
+    value.base=bytes.substr(at,length);at+=length;
+    if(!DOS_CheckpointInstallBaseDrives(value.base,false))return false;
+    value.caches.resize(DOS_DRIVES);
+    size_t base_at=5; // validated DDV3 record cursor
+    for(unsigned slot=0;slot<DOS_DRIVES;slot++) {
+        auto *owner=Drives[slot];value.owners[slot]=owner;
+        const unsigned kind=static_cast<unsigned char>(value.base[base_at++]);
+        size_t label_at=0;
+        if(kind) {
+            base_at+=2; // readonly/nocache
+            auto base_word=[&]() {
+                const unsigned low=static_cast<unsigned char>(value.base[base_at++]);
+                return low|(unsigned(static_cast<unsigned char>(value.base[base_at++]))<<8);
+            };
+            const unsigned info_size=base_word(),dir_size=base_word();
+            base_at+=info_size+dir_size;
+            if(kind==1) {base_at+=17;label_at=base_at;base_at+=CROSS_LEN+1;}
+        }
+        if(!owner || typeid(*owner)!=typeid(localDrive))continue;
+        if(!word(length) || length>bytes.size()-at)return false;
+        auto cache=std::unique_ptr<DOS_Drive_Cache::CheckpointCacheState>(new DOS_Drive_Cache::CheckpointCacheState);
+        if(!static_cast<localDrive*>(owner)->CheckpointPrepareCache(bytes.substr(at,length),*cache))return false;
+        at+=length;
+        // DDV3 and DC01 both carry label/update. Do not silently let the later
+        // cache commit override a contradictory base record after effects.
+        if(strcmp(value.base.data()+label_at,cache->volume) ||
+           (value.base[label_at+CROSS_LEN]!=0)!=cache->update)return false;
+        const DOS_CheckpointSearchState::Owner *search=nullptr;
+        for(unsigned i=0;i<searches.owners;i++)if(searches.owner[i].drive==slot)search=&searches.owner[i];
+        if(!search || search->kind!=1 || search->next!=cache->next)return false;
+        // Compare every slot, not only the set bits, to prevent resurrecting
+        // omitted saved-DTA terminal identities from a contradictory record.
+        for(unsigned id=0;id<MAX_OPENDIRS;id++) {
+            bool terminal=false;
+            for(unsigned i=0;i<searches.terminals;i++)
+                if(searches.terminal[i].drive==slot && searches.terminal[i].slot==id)terminal=true;
+            if(cache->terminal[id]!=terminal)return false;
+        }
+        value.caches[slot]=std::move(cache);
+    }
+    if(at!=bytes.size())return false;
+    value.prepared=true;
+    stage.base.swap(value.base);stage.caches.swap(value.caches);
+    std::copy(value.owners,value.owners+DOS_DRIVES,stage.owners);stage.prepared=true;
+    return true;
+}
+
+void DOS_CheckpointCommitDrives(DOS_CheckpointDriveStage &stage) {
+    if(!stage.prepared)return;
+    // Detect owner loss before any effects; under the held native lease these
+    // owners must remain fixed from aggregate preparation through final commit.
+    for(unsigned slot=0;slot<DOS_DRIVES;slot++)if(Drives[slot]!=stage.owners[slot])
+        throw std::logic_error("drive owner changed after prepare");
+    stage.prepared=false;
+    if(!DOS_CheckpointInstallBaseDrives(stage.base,true))
+        throw std::logic_error("base drives changed after prepare");
+    for(unsigned slot=0;slot<DOS_DRIVES;slot++)if(stage.caches[slot])
+        static_cast<localDrive*>(stage.owners[slot])->CheckpointCommitCache(*stage.caches[slot]);
+}
+
+bool DOS_CheckpointCaptureDrives(std::string &out) {
+    std::string base;if(!DOS_CheckpointCaptureBaseDrives(base) || base.size()>UINT32_MAX)return false;
+    std::string bytes("DDV4",4);
+    auto word=[&](uint32_t value){for(unsigned i=0;i<4;i++)bytes.push_back(char(value>>(8*i)));};
+    word(static_cast<uint32_t>(base.size()));bytes+=base;
+    for(unsigned slot=0;slot<DOS_DRIVES;slot++)if(Drives[slot] && typeid(*Drives[slot])==typeid(localDrive)) {
+        std::string cache;
+        if(!static_cast<localDrive*>(Drives[slot])->CheckpointCacheBytes(cache) || cache.size()>UINT32_MAX)return false;
+        word(static_cast<uint32_t>(cache.size()));bytes+=cache;
+    }
+    DOS_CheckpointSearchState searches{};DOS_CheckpointDriveStage stage;
+    if(!DOS_CheckpointExportSearches(searches) || !DOS_CheckpointPrepareDrives(bytes,searches,stage))return false;
+    out.swap(bytes);return true;
+}
+
+bool DOS_CheckpointInstallDrives(const std::string &bytes,bool apply) {
+    DOS_CheckpointSearchState searches{};DOS_CheckpointDriveStage stage;
+    // Standalone callers can only install a snapshot consistent with current
+    // search state. The aggregate DOS caller supplies the saved decoded SRS1.
+    if(!DOS_CheckpointExportSearches(searches) || !DOS_CheckpointPrepareDrives(bytes,searches,stage))return false;
+    if(apply)DOS_CheckpointCommitDrives(stage);
+    return true;
+}

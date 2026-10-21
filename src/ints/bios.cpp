@@ -1,3 +1,5 @@
+#include <vector>
+#include <utility>
 /*
  *  Copyright (C) 2002-2021  The DOSBox Team
  *
@@ -13450,4 +13452,12 @@ void UpdateKeyWithLed(int nVirtKey, int flagAct, int flagLed)
     (void)flagLed;
 
 #endif
+}
+
+
+// Stable strict IO02 handler identities; no native pointers enter archive.
+void IO_CheckpointRegistry_src_ints_bios_cpp(std::vector<std::pair<IO_ReadHandler*,uint16_t>> &reads,
+        std::vector<std::pair<IO_WriteHandler*,uint16_t>> &writes) {
+    reads.push_back({isapnp_read_port,40});
+    writes.push_back({isapnp_write_port,39});
 }

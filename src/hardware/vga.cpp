@@ -1,3 +1,4 @@
+#include <memory>
 /*
  *  Copyright (C) 2002-2021  The DOSBox Team
  *
@@ -122,6 +123,17 @@
 
 #include "vga.h"
 #include "dosbox.h"
+#include "vga_seq_record.h"
+#include "vga_register_record.h"
+#include "vga_joined_install.h"
+#include "vga_capture_consistency.h"
+#include "paging.h"
+#include "vga_planar_composition.h"
+#include "vga_memory_geometry.h"
+#include "vga_addressing_record.h"
+#include "vga_bank_record.h"
+#include "vga_pending_config_record.h"
+#include "vga_aperture_latches_record.h"
 #include "logging.h"
 #include "setup.h"
 #include "video.h"
@@ -1508,6 +1520,7 @@ void VGA_Init() {
 	Bitu i,j;
 
 	enveten = false;
+    vga_aperture_fill_ram = false;
 	vga.mode=M_ERROR;           //For first init
 	vga.other.mcga_mode_control = 0;
 
@@ -2047,29 +2060,464 @@ void *VGA_SetupDrawing_PIC_Event = (void*)((uintptr_t)VGA_SetupDrawing);
 
 
 namespace {
+// Tandy aliases may be absent on a VGA machine. Keep null distinct from
+// video memory and guest RAM; never subtract unrelated native pointers.
+static bool VGA_EncodeTandyPointer(const uint8_t *pointer, uint32_t &index) {
+    if (!pointer) {index=0xfffffffeu;return true;}
+    if (vga.mem.linear && pointer==vga.mem.linear) {index=0xffffffffu;return true;}
+    if (!MemBase) return false;
+    const uintptr_t address=reinterpret_cast<uintptr_t>(pointer);
+    const uintptr_t base=reinterpret_cast<uintptr_t>(MemBase);
+    if (address<base) return false;
+    const uintptr_t offset=address-base;
+    if (offset>=MemSize || offset>=0xfffffffeu) return false;
+    index=static_cast<uint32_t>(offset);
+    return true;
+}
+
+static bool VGA_DecodeTandyPointer(uint32_t index, uint8_t *&pointer) {
+    if (index==0xfffffffeu) {pointer=nullptr;return true;}
+    if (index==0xffffffffu) {
+        if (!vga.mem.linear) return false;
+        pointer=vga.mem.linear;return true;
+    }
+    if (!MemBase || index>=MemSize) return false;
+    pointer=MemBase+index;
+    return true;
+}
+
+} // legacy Tandy pointer helpers
+
+// Reconstruct only register-derived planar ALU caches, never hardware state.
+// Handler selection, font pointers and raster/backend acquisition are separate.
+extern bool vga_ignore_extended_memory_bit;
+unsigned int VGA_ComplexityCheck_MAP_MASK(void);
+void VGA_RebuildRegisterMemoryCaches() {
+    const auto planes=[](uint8_t bits) {
+        uint32_t result=0;
+        for(unsigned p=0;p<4;++p)if(bits&(1u<<p))result|=0xffu<<(8*p);
+        return result;
+    };
+    vga.config.full_map_mask=planes(vga.seq.map_mask);
+    vga.config.full_not_map_mask=~vga.config.full_map_mask;
+    vga.config.full_set_reset=planes(vga.gfx.set_reset);
+    vga.config.full_enable_set_reset=planes(vga.gfx.enable_set_reset);
+    vga.config.full_not_enable_set_reset=~vga.config.full_enable_set_reset;
+    vga.config.full_enable_and_set_reset=vga.config.full_set_reset & vga.config.full_enable_set_reset;
+    vga.config.full_bit_mask=uint32_t(vga.gfx.bit_mask)*0x01010101u;
+    vga.config.color_compare=vga.gfx.color_compare&15;
+    vga.config.color_dont_care=vga.gfx.color_dont_care&15;
+    vga.config.data_rotate=vga.gfx.data_rotate&7;
+    vga.config.raster_op=(vga.gfx.data_rotate>>3)&3;
+    vga.config.read_map_select=vga.gfx.read_map_select&3;
+    vga.config.write_mode=vga.gfx.mode&3;
+    vga.config.read_mode=(vga.gfx.mode>>3)&1;
+    // Rebuild handler-selection optimization flags, never preserve destination
+    // or saved cache bits. Reuse the owning odd/even and map-mask predicates.
+    if(IS_VGA_ARCH)vga.config.chained=(vga.seq.memory_mode&8)!=0;
+    VGA_RebuildOddEvenPolicy();
+    vga.complexity.flags=0;
+    VGA_ComplexityCheck_MAP_MASK();
+    VGA_ComplexityCheck_ODDEVEN();
+    vga.complexity.setf(VGACMPLX_NON_EXTENDED,
+        (vga.seq.memory_mode&2)==0 && !vga_ignore_extended_memory_bit);
+    vga.complexity.setf(VGACMPLX_SETRESET,(vga.gfx.enable_set_reset&15)!=0);
+    vga.complexity.setf(VGACMPLX_ROPROT,vga.config.data_rotate!=0 || vga.config.raster_op!=0);
+    vga.complexity.setf(VGACMPLX_COLORDONTCARE,vga.gfx.color_dont_care!=0 && vga.config.read_mode==1);
+    vga.complexity.setf(VGACMPLX_WRITEMODE,vga.config.write_mode!=0);
+    vga.complexity.setf(VGACMPLX_READMODE,vga.config.read_mode!=0);
+    vga.complexity.setf(VGACMPLX_BITMASK,vga.config.full_bit_mask!=0xffffffffu);
+}
+
+// Register-bank composition: raw latches only. This does not rebuild derived
+// maps/handlers or claim complete Vga readiness. Preflight every child before
+// installing any child, without guest-visible register writes.
+bool VGA_RegisterLogicalBytes(std::string &bytes,bool install,bool encode) {
+    constexpr size_t size=4+1+4+10+28+10;
+    if(encode) {
+        std::string sequencer,attribute;
+        if(!VGA_SeqLogicalBytes(sequencer,false,true) ||
+           !VGA_AttrLogicalBytes(attribute,false,true))return false;
+        if(sequencer.size()!=10 || attribute.size()!=28)return false;
+        std::string out="VR01";
+        out.push_back(char(vga.misc_output));
+        for(unsigned b=0;b<4;++b)out.push_back(char(vga.latch.d>>(8*b)));
+        out+=sequencer;out+=attribute;
+        for(auto value:{vga.gfx.index,vga.gfx.set_reset,vga.gfx.enable_set_reset,
+                       vga.gfx.color_compare,vga.gfx.data_rotate,vga.gfx.read_map_select,
+                       vga.gfx.mode,vga.gfx.miscellaneous,vga.gfx.color_dont_care,vga.gfx.bit_mask})
+            out.push_back(char(value));
+        bytes.swap(out);return true;
+    }
+    if(bytes.size()!=size || bytes.compare(0,4,"VR01"))return false;
+    std::string sequencer=bytes.substr(9,10),attribute=bytes.substr(19,28);
+    if(!VGA_SeqLogicalBytes(sequencer,false,false) ||
+       !VGA_AttrLogicalBytes(attribute,false,false))return false;
+    auto gfx=vga.gfx;
+    size_t at=47;
+    gfx.index=static_cast<unsigned char>(bytes[at++]);
+    gfx.set_reset=static_cast<unsigned char>(bytes[at++]);
+    gfx.enable_set_reset=static_cast<unsigned char>(bytes[at++]);
+    gfx.color_compare=static_cast<unsigned char>(bytes[at++]);
+    gfx.data_rotate=static_cast<unsigned char>(bytes[at++]);
+    gfx.read_map_select=static_cast<unsigned char>(bytes[at++]);
+    gfx.mode=static_cast<unsigned char>(bytes[at++]);
+    gfx.miscellaneous=static_cast<unsigned char>(bytes[at++]);
+    gfx.color_dont_care=static_cast<unsigned char>(bytes[at++]);
+    gfx.bit_mask=static_cast<unsigned char>(bytes[at++]);
+    uint32_t latch=0;
+    for(unsigned b=0;b<4;++b)latch|=uint32_t(static_cast<unsigned char>(bytes[5+b]))<<(8*b);
+    if(install) {
+        // Both children have validated and install only staged raw latches.
+        if(!VGA_SeqLogicalBytes(sequencer,true,false) ||
+           !VGA_AttrLogicalBytes(attribute,true,false))return false;
+        vga.misc_output=static_cast<unsigned char>(bytes[4]);
+        vga.latch.d=latch;vga.gfx=gfx;
+        VGA_RebuildRegisterMemoryCaches();
+    }
+    return true;
+}
+
+#include "vga_attr_record.h"
+// Logical planar backing plus register bank. Geometry/mode/timing remain the
+// aggregate owner's responsibility; this never publishes a runnable video owner.
+bool VGA_PlanarBackingLogicalBytes(std::string &bytes,bool install,bool encode) {
+    if(!IS_EGAVGA_ARCH || !vga.mem.linear || vga.mem.memsize<65536)return false;
+    constexpr size_t prefix=4+4+4+1+57+VGA_BankRecordSize+VGA_PendingConfigRecordSize+VGA_ApertureLatchesRecordSize;
+    // Applied memory-decoder mask can be changed by Tseng register37 without
+    // changing allocation size. It is not the independent draw wrap latch.
+    const auto valid_mask=[](uint32_t mask,uint32_t size) {
+        return uint64_t(mask)<size && (uint64_t(mask)&(uint64_t(mask)+1))==0;
+    };
+    if(encode) {
+        if(!valid_mask(vga.mem.memmask,vga.mem.memsize))return false;
+        const uint8_t mode=VGA_AddressModeId(vga.mode);
+        if(!mode)return false;
+        std::string bank,banks,pending,aperture;
+        if(!VGA_BankRecord(banks,false,true,vga.svga,vga.dosboxig,svgaCard==SVGA_DOSBoxIG))return false;
+        if(!VGA_RegisterLogicalBytes(bank,false,true) || bank.size()!=57)return false;
+        if(!VGA_PendingConfigRecord(pending,false,true,vga.config))return false;
+        if(!VGA_ApertureLatchesRecord(aperture,false,true,vga.s3,vga.dosboxig,enveten,vga_aperture_fill_ram))return false;
+        std::string out="VP07";
+        for(unsigned b=0;b<4;++b)out.push_back(char(vga.mem.memsize>>(8*b)));
+        for(unsigned b=0;b<4;++b)out.push_back(char(vga.mem.memmask>>(8*b)));
+        out.push_back(char(mode));
+        out+=bank;out+=banks;out+=pending;out+=aperture;
+        out.append(reinterpret_cast<const char*>(vga.mem.linear),vga.mem.memsize);
+        bytes.swap(out);return true;
+    }
+    if(bytes.size()<prefix || bytes.compare(0,4,"VP07"))return false;
+    uint32_t size=0;
+    for(unsigned b=0;b<4;++b)size|=uint32_t(static_cast<unsigned char>(bytes[4+b]))<<(8*b);
+    if(size!=vga.mem.memsize || bytes.size()-prefix!=size)return false;
+    uint32_t mask=0;
+    for(unsigned b=0;b<4;++b)mask|=uint32_t(static_cast<unsigned char>(bytes[8+b]))<<(8*b);
+    if(!valid_mask(mask,size))return false;
+    VGAModes mode;
+    if(!VGA_AddressModeDecode(static_cast<uint8_t>(bytes[12]),mode))return false;
+    std::string bank=bytes.substr(13,57);
+    if(!VGA_RegisterLogicalBytes(bank,false,false))return false;
+    std::string banks=bytes.substr(70,VGA_BankRecordSize);
+    if(!VGA_BankRecord(banks,false,false,vga.svga,vga.dosboxig,svgaCard==SVGA_DOSBoxIG))return false;
+    std::string pending=bytes.substr(70+VGA_BankRecordSize,VGA_PendingConfigRecordSize);
+    if(!VGA_PendingConfigRecord(pending,false,false,vga.config))return false;
+    std::string aperture=bytes.substr(70+VGA_BankRecordSize+VGA_PendingConfigRecordSize,VGA_ApertureLatchesRecordSize);
+    if(!VGA_ApertureLatchesRecord(aperture,false,false,vga.s3,vga.dosboxig,enveten,vga_aperture_fill_ram))return false;
+    if(!install)return true;
+    // Fixed backing owned by destination; complete byte/child validation above.
+    // Child register import performs its own preflight before any assignment.
+    if(!VGA_RegisterLogicalBytes(bank,true,false))return false;
+    if(!VGA_BankRecord(banks,true,false,vga.svga,vga.dosboxig,svgaCard==SVGA_DOSBoxIG))return false;
+    vga.mode=mode;
+    if(!VGA_PendingConfigRecord(pending,true,false,vga.config))return false;
+    if(!VGA_ApertureLatchesRecord(aperture,true,false,vga.s3,vga.dosboxig,enveten,vga_aperture_fill_ram))return false;
+    // Register import rebuilt caches against the destination mode. Odd/even
+    // engagement and complexity depend on current mode as well as registers;
+    // rebuild once all logical inputs belong to the saved owner.
+    VGA_RebuildRegisterMemoryCaches();
+    vga.mem.memmask=mask;
+    memcpy(vga.mem.linear,bytes.data()+prefix,size);
+    return true;
+}
+// Decode all VP07 children before the transaction's first mutation. Retain
+// native field values and owned VRAM, never a snapshot of unrelated devices.
+static bool VGA_PrepareBackingLogicalBytes(const std::string &bytes,std::function<bool()> &prepared) {
+    auto copy=bytes;
+    if(!VGA_PlanarBackingLogicalBytes(copy,false,false))return false;
+    auto next=vga;auto eten=enveten,fill=vga_aperture_fill_ram;
+    const auto u8=[&](size_t at){return uint8_t(bytes[at]);};
+    uint32_t mask=0,latch=0;for(unsigned b=0;b<4;++b){mask|=uint32_t(u8(8+b))<<(8*b);latch|=uint32_t(u8(18+b))<<(8*b);}
+    VGAModes mode;if(!VGA_AddressModeDecode(u8(12),mode))return false;
+    // VR01 begins at 13; VS01 at 22, VA01 at 32, gfx at 60.
+    next.seq.index=u8(26);next.seq.reset=u8(27);next.seq.clocking_mode=u8(28);
+    next.seq.map_mask=u8(29);next.seq.character_map_select=u8(30);next.seq.memory_mode=u8(31);
+    auto attr=bytes.substr(32,28);
+    if(!VGA_AttrRecord(attr,true,false,next.attr,next.internal.attrindex))return false;
+    size_t at=60;
+    for(auto *field:{&next.gfx.index,&next.gfx.set_reset,&next.gfx.enable_set_reset,&next.gfx.color_compare,
+        &next.gfx.data_rotate,&next.gfx.read_map_select,&next.gfx.mode,&next.gfx.miscellaneous,
+        &next.gfx.color_dont_care,&next.gfx.bit_mask})*field=u8(at++);
+    auto bank=bytes.substr(70,VGA_BankRecordSize);
+    auto pending=bytes.substr(70+VGA_BankRecordSize,VGA_PendingConfigRecordSize);
+    auto aperture=bytes.substr(70+VGA_BankRecordSize+VGA_PendingConfigRecordSize,VGA_ApertureLatchesRecordSize);
+    if(!VGA_BankRecord(bank,true,false,next.svga,next.dosboxig,svgaCard==SVGA_DOSBoxIG) ||
+       !VGA_PendingConfigRecord(pending,true,false,next.config) ||
+       !VGA_ApertureLatchesRecord(aperture,true,false,next.s3,next.dosboxig,eten,fill))return false;
+    const size_t prefix=70+VGA_BankRecordSize+VGA_PendingConfigRecordSize+VGA_ApertureLatchesRecordSize;
+    const auto ram=std::make_shared<std::string>(bytes.substr(prefix));
+    const auto seq=next.seq;const auto attribute=next.attr;const auto attrindex=next.internal.attrindex;
+    const auto gfx=next.gfx;const auto banks=next.svga;const auto config=next.config;
+    const auto ext=next.s3.ext_mem_ctrl;const auto device=next.dosboxig;
+    const auto misc=u8(17);auto *binding=vga.mem.linear;const auto size=vga.mem.memsize;
+    prepared=[=](){
+        if(vga.mem.linear!=binding || vga.mem.memsize!=size)return false;
+        vga.seq=seq;vga.attr=attribute;vga.internal.attrindex=attrindex;
+        vga.misc_output=misc;vga.latch.d=latch;vga.gfx=gfx;
+        VGA_RebuildRegisterMemoryCaches();
+        vga.svga=banks;vga.mode=mode;
+        // Commit only PC01's logical fields, not the whole detached native
+        // config: CRTC has already reconstructed addr_shift and other owners
+        // may likewise have updated caches since preparation. No replay/ticks.
+        vga.config.display_start=config.display_start;
+        vga.config.real_start=config.real_start;
+        vga.config.scan_len=config.scan_len;
+        vga.config.cursor_start=config.cursor_start;
+        vga.config.line_compare=config.line_compare;
+        vga.config.compatible_chain4=config.compatible_chain4;
+        vga.config.pel_panning=config.pel_panning;
+        vga.config.hlines_skip=config.hlines_skip;
+        vga.config.bytes_skip=config.bytes_skip;
+        vga.dosboxig.rbank_offset=device.rbank_offset;vga.dosboxig.wbank_offset=device.wbank_offset;
+        vga.s3.ext_mem_ctrl=ext;vga.dosboxig.svga=device.svga;vga.dosboxig.force_A0000=device.force_A0000;
+        enveten=eten;vga_aperture_fill_ram=fill;VGA_RebuildRegisterMemoryCaches();
+        vga.mem.memmask=mask;memcpy(vga.mem.linear,ram->data(),size);return true;
+    };return true;
+}
+
+
+
+bool VGA_DrawBundleWithFonts(std::string &,bool,bool,const VGA_PlanarFontInputs &);
+bool VGA_CrtcLogicalBytes(std::string &,bool,bool);
+bool RENDER_PaletteLogicalBytes(std::string &,bool,bool);
+bool RENDER_FrameLogicalBytes(std::string &,bool,bool);
+bool RENDER_PhaseLogicalBytes(std::string &,bool,bool);
+bool RENDER_ScalerIdentityLogicalBytes(std::string &,bool,bool);
+bool RENDER_PaletteModePreflightBytes(std::string &,std::string &);
+bool RENDER_DispatchLogicalBytes(std::string &,bool,bool);
+bool RENDER_DispatchModePreflightBytes(std::string &,std::string &);
+bool RENDER_RasterLogicalBytes(std::string &,bool,bool,std::string &,std::string &);
+bool VGA_PrepareCrtcLogicalBytes(const std::string &,std::function<bool()> &);
+bool VGA_PrepareDacLogicalBytes(const std::string &,std::function<bool()> &);
+bool RENDER_PrepareFrameLogicalBytes(const std::string &,std::function<bool()> &);
+bool RENDER_PrepareDispatchLogicalBytes(const std::string &,std::function<bool()> &);
+bool RENDER_PreparePaletteLogicalBytes(const std::string &,std::function<bool()> &);
+bool RENDER_PrepareScalerIdentityLogicalBytes(const std::string &,std::function<bool()> &);
+bool RENDER_PrepareRasterLogicalBytes(const std::string &,const std::string &,const std::string &,std::function<bool()> &);
+bool VGA_PrepareDrawBundleWithFonts(const std::string &,const VGA_PlanarFontInputs &,std::function<bool()> &);
+bool RENDER_PreparePhaseLogicalBytes(const std::string &,std::function<bool()> &);
+static bool VGA_StageJoinedLogicalBytes(std::string &bytes,bool install,bool encode,std::function<bool()> *prepared) {
+    if(!IS_EGAVGA_ARCH)return false;
+    const uint32_t linear_mask=VGA_DrawLinearMask(vga.mem.memmask,vga.dosboxig.svga,
+        IS_VGA_ARCH,IS_EGA_ARCH,vga.config.compatible_chain4,svgaCard==SVGA_None);
+    if(!VGA_PlanarComposition(bytes,false,encode,linear_mask>>2,IS_VGA_ARCH,
+        VGA_PlanarBackingLogicalBytes,VGA_DrawBundleWithFonts,VGA_CrtcLogicalBytes,VGA_DacStateLogicalBytes,RENDER_PaletteLogicalBytes,RENDER_FrameLogicalBytes,RENDER_PhaseLogicalBytes,RENDER_ScalerIdentityLogicalBytes,RENDER_PaletteModePreflightBytes,RENDER_DispatchLogicalBytes,RENDER_DispatchModePreflightBytes,RENDER_RasterLogicalBytes,prepared,VGA_PrepareCrtcLogicalBytes,VGA_PrepareDacLogicalBytes,RENDER_PrepareFrameLogicalBytes,RENDER_PrepareDispatchLogicalBytes,RENDER_PreparePaletteLogicalBytes,RENDER_PrepareScalerIdentityLogicalBytes,VGA_PrepareBackingLogicalBytes,RENDER_PrepareRasterLogicalBytes,VGA_PrepareDrawBundleWithFonts,RENDER_PreparePhaseLogicalBytes))return false;
+    if(install && !encode) {
+        // Reconstruction after complete child preflight. Remaining fallible
+        // installation is owned by the caller's fatal-disposal contract.
+        // VB19/VD08 owns the applied wrap latches, including independent
+        // planar history. Do not normalize them to destination setup geometry.
+        // The profile mask above is only a legacy font-input bound; VB19 uses
+        // the captured applied logical bank identities against destination VRAM.
+        return VGA_PlanarComposition(bytes,true,false,linear_mask>>2,IS_VGA_ARCH,
+            VGA_PlanarBackingLogicalBytes,VGA_DrawBundleWithFonts,VGA_CrtcLogicalBytes,VGA_DacStateLogicalBytes,RENDER_PaletteLogicalBytes,RENDER_FrameLogicalBytes,RENDER_PhaseLogicalBytes,RENDER_ScalerIdentityLogicalBytes,RENDER_PaletteModePreflightBytes,RENDER_DispatchLogicalBytes,RENDER_DispatchModePreflightBytes,RENDER_RasterLogicalBytes);
+    }
+    return true;
+}
+
+bool VGA_PlanarJoinedLogicalBytes(std::string &bytes,bool install,bool encode) {
+    return VGA_StageJoinedLogicalBytes(bytes,install,encode,nullptr);
+}
+
+bool VGA_RebuildCurrentMemoryMapping(const VGA_ApertureContext &,bool);
+void VGA_RebuildMiscPortBindings();
+bool VGA_InstallJoinedLogicalVideo(std::string &bytes,const VGA_ApertureContext &source) {
+    return VGA_InstallJoinedVideoMemory(bytes,source,VGA_PlanarJoinedLogicalBytes,
+        [](const VGA_ApertureContext &context,bool install){
+            auto applied=context;
+            // Logical child installation restored the source's last effective
+            // fill policy. Current DOS/TTF context need not match its history.
+            applied.fill_ram=vga_aperture_fill_ram;
+            return VGA_RebuildCurrentMemoryMapping(applied,install);
+        },[](){VGA_RebuildMiscPortBindings();PAGING_ClearTLB();});
+}
+
+// BIOS owner must already be installed and resolved configuration admitted.
+bool VGA_InstallFileLogicalVideo(std::string &bytes) {
+    const VGA_ApertureContext source{bool(CurMode && CurMode->mode>=0x14),
+        vbe_window_size,vbe_window_size_literal,false};
+    return VGA_InstallJoinedLogicalVideo(bytes,source);
+}
+
+namespace {
 class SerializeVga : public SerializeGlobalPOD {
 public:
 	SerializeVga() : SerializeGlobalPOD("Vga")
 	{}
 
+    // Strict hooks are separate from legacy POD. Qualification stays denied
+    // until whole enabled video/device/profile continuation is validated.
+    // Semantic prefix for the shared EGA/VGA owner. This is not a complete
+    // extension-device catalogue; readiness remains denied below.
+    bool describeFileMachine(SaveState::FileMachineDescription &description) const override {
+        if(machine!=MCH_EGA && machine!=MCH_VGA)return false;
+        const char *extension=nullptr;
+        switch(svgaCard){
+        case SVGA_None:extension="none";break;
+        case SVGA_S3Trio:extension="s3-trio";break;
+        case SVGA_TsengET4K:extension="tseng-et4000";break;
+        case SVGA_TsengET3K:extension="tseng-et3000";break;
+        case SVGA_ParadisePVGA1A:extension="paradise-pvga1a";break;
+        case SVGA_ATI:extension="ati";break;
+        case SVGA_DOSBoxIG:extension="dosbox-integrated";break;
+        default:return false;
+        }
+        SaveState::FileMachineOwner owner;
+        owner.instance="vga0";owner.model="dosbox-x.ega-vga-core";
+        owner.model_schema=1;owner.hardware=true;
+        auto text=[&](const char *name,const char *value){
+            SaveState::FileMachineValue v;v.name=name;
+            v.type=SaveState::FileMachineValue::Type::text;v.text=value;
+            owner.configuration.push_back(std::move(v));
+        };
+        auto number=[&](const char *name,uint64_t value){
+            SaveState::FileMachineValue v;v.name=name;
+            v.type=SaveState::FileMachineValue::Type::unsigned_integer;v.number=value;
+            owner.configuration.push_back(std::move(v));
+        };
+        auto policy=[&](const char *name,bool value){
+            SaveState::FileMachineValue v;v.name=name;
+            v.type=SaveState::FileMachineValue::Type::boolean;v.number=value;
+            owner.configuration.push_back(std::move(v));
+        };
+        text("architecture",machine==MCH_VGA?"vga":"ega");
+        text("extension",extension);
+        number("vram_bytes",vga.mem.memsize);
+        number("vbe_window_bytes",vbe_window_size);
+        number("vbe_granularity_bytes",vbe_window_granularity);
+        policy("vbe_window_literal",vbe_window_size_literal);
+        policy("inactive_ram_fill",vga_fill_inactive_ram);
+        policy("memory_io_optimization",memio_complexity_optimization);
+        // Both affect guest timing: native VRAM accesses debit CPU cycles,
+        // and LFB policy selects delayed rather than direct page handlers.
+        // Nonpositive native delays are identically disabled (no debit).
+        number("memory_io_delay_ns",vga_memio_delay_ns>0?uint64_t(vga_memio_delay_ns):0);
+        policy("linear_framebuffer_delay",vga_memio_lfb_delay);
+        policy("ignore_oddeven",non_cga_ignore_oddeven);
+        policy("ignore_extended_memory_bit",vga_ignore_extended_memory_bit);
+        policy("horizontal_retrace_effects",vga_enable_hretrace_effects);
+        policy("supermegazeux_256color_text",enable_supermegazeux_256colortext);
+        policy("horizontal_panning_effects",vga_enable_hpel_effects);
+        policy("sierra_ramdac",vga_enable_3C6_ramdac);
+        policy("ega_per_scanline_panning",egavga_per_scanline_hpel);
+        policy("resize_delay",enable_vga_resize_delay);
+        policy("ignore_smaller_hdisplay",vga_ignore_hdispend_change_if_smaller);
+        policy("ignore_vblank_wraparound",ignore_vblank_wraparound);
+        policy("double_buffered_line_compare",vga_double_buffered_line_compare);
+        description.owners.push_back(std::move(owner));
+        description.links.push_back({"vga0","memory","memory0"});
+        description.links.push_back({"vga0","bios","int10_0"});
+        description.bindings.push_back({"vga0","Vga","","vga0",2});
+        // VJ14 is a composition, not a second renderer device. Paths below
+        // name its schema-defined children; every install goes through Vga.
+        SaveState::FileMachineOwner renderer;
+        renderer.instance="renderer0";renderer.model="dosbox-x.logical-renderer";
+        renderer.model_schema=1;renderer.hardware=false;
+        description.owners.push_back(std::move(renderer));
+        description.links.push_back({"renderer0","video","vga0"});
+        for(const char *path:{"crtc","dac","backing","draw",
+            "draw.frame","draw.feedback","draw.producer","draw.bundle"})
+            description.bindings.push_back({"vga0","Vga",path,"vga0",2});
+        for(const char *path:{"renderer.palette","renderer.frame",
+            "renderer.phase","renderer.mode","renderer.dispatch","renderer.raster",
+            "renderer.raster.source","renderer.raster.lines","renderer.raster.progress"})
+            description.bindings.push_back({"renderer0","Vga",path,"vga0",2});
+        // RB01 is a binding to VJ14, not a disjoint state/second installer.
+        description.bindings.push_back({"renderer0","Render","","vga0",1});
+        return true;
+    }
+    uint32_t fileSchema() const override {return 2;}
+    const char *fileCaptureRetentionRejection() const override {
+        return (!IS_VGA_ARCH)?"video_runtime_profile_mismatch":"";
+    }
+    const char *fileStateRejection() const override {
+        if(!IS_VGA_ARCH)return "video_runtime_profile_mismatch";
+        std::string bytes;
+        // Includes the actual software-surface backend, bounded logical frame
+        // history and all joined renderer/VRAM/dispatch preflights. No redraw.
+        if(!VGA_PlanarJoinedLogicalBytes(bytes,false,true) ||
+           !VGA_PlanarJoinedLogicalBytes(bytes,false,false))
+            return "video_joined_runtime_state_rejected";
+        return "";
+    }
+    void getFileBytes(std::ostream &out) override {
+        std::string bytes;
+        if(!VGA_PlanarJoinedLogicalBytes(bytes,false,true)){
+            out.setstate(std::ios::failbit);return;
+        }
+        out.write(bytes.data(),std::streamsize(bytes.size()));
+    }
+    bool validateCapturedFiles(const std::map<std::string,std::string> &parts) const override {
+        const auto video=parts.find("Vga"),render=parts.find("Render");
+        return video!=parts.end() && render!=parts.end() &&
+            VGA_CapturedVideoConsistent(video->second,render->second);
+    }
+    bool validateFileBytes(const std::string &bytes) const override {
+        auto staged=bytes;
+        return VGA_PlanarJoinedLogicalBytes(staged,false,false);
+    }
+    bool installFileBytes(const std::string &bytes) override {
+        auto staged=bytes;
+        return VGA_InstallFileLogicalVideo(staged);
+    }
+    std::unique_ptr<SaveState::FileInstallStage> prepareFileInstall(const std::string &bytes) override {
+        struct Stage final : SaveState::FileInstallStage {
+            std::function<bool()> logical;bool used=false;
+            uint8_t *memory=nullptr;uint32_t mask=0;int machine_id=0,svga_id=0;
+            bool commit() noexcept override {
+                if(used)return false;used=true;
+                try {
+                    if(vga.mem.linear!=memory || vga.mem.memmask!=mask ||
+                       int(machine)!=machine_id || int(svgaCard)!=svga_id)return false;
+                    if(!logical())return false;
+                    const VGA_ApertureContext source{bool(CurMode && CurMode->mode>=0x14),
+                        vbe_window_size,vbe_window_size_literal,vga_aperture_fill_ram};
+                    if(!VGA_RebuildCurrentMemoryMapping(source,false) ||
+                       !VGA_RebuildCurrentMemoryMapping(source,true))return false;
+                    VGA_RebuildMiscPortBindings();PAGING_ClearTLB();return true;
+                }catch(...){return false;}
+            }
+        };
+        auto stage=std::unique_ptr<Stage>(new Stage);auto copy=bytes;
+        if(!VGA_StageJoinedLogicalBytes(copy,false,false,&stage->logical))return {};
+        stage->memory=vga.mem.linear;stage->mask=vga.mem.memmask;
+        stage->machine_id=int(machine);stage->svga_id=int(svgaCard);return stage;
+    }
+
 private:
 	void getBytes(std::ostream& stream) override
 	{
-		uint32_t tandy_drawbase_idx, tandy_membase_idx;
-
-
-
-
-		if( vga.tandy.draw_base == vga.mem.linear ) tandy_drawbase_idx=0xffffffff;
-		else tandy_drawbase_idx = vga.tandy.draw_base - MemBase;
-
-		if( vga.tandy.mem_base == vga.mem.linear ) tandy_membase_idx=0xffffffff;
-		else tandy_membase_idx = vga.tandy.mem_base - MemBase;
+        uint32_t tandy_drawbase_idx=0, tandy_membase_idx=0;
+        if (!VGA_EncodeTandyPointer(vga.tandy.draw_base,tandy_drawbase_idx) ||
+            !VGA_EncodeTandyPointer(vga.tandy.mem_base,tandy_membase_idx)) {
+            stream.setstate(std::ios::failbit);
+            return;
+        }
 
 		//********************************
 		//********************************
 
 		SerializeGlobalPOD::getBytes(stream);
+        if (!stream) return;
 
 
 		// - pure data
@@ -2079,6 +2527,7 @@ private:
 		
 		// VGA_Draw.cpp
 		POD_Save_VGA_Draw(stream);
+        if (!stream) return;
 
 
 		// - pure struct data
@@ -2088,10 +2537,15 @@ private:
 
 		// VGA_Seq.cpp / VGA_Attr.cpp / (..)
 		POD_Save_VGA_Seq(stream);
+        if (!stream) return;
 		POD_Save_VGA_Attr(stream);
+        if (!stream) return;
 		POD_Save_VGA_Crtc(stream);
+        if (!stream) return;
 		POD_Save_VGA_Gfx(stream);
+        if (!stream) return;
 		POD_Save_VGA_Dac(stream);
+        if (!stream) return;
 
 
 		// - pure data
@@ -2100,6 +2554,7 @@ private:
 
 		// VGA_S3.cpp
 		POD_Save_VGA_S3(stream);
+        if (!stream) return;
 
 
 		// - pure struct data
@@ -2108,7 +2563,10 @@ private:
 
 
 		// - near-pure struct data
-		WRITE_POD( &vga.tandy, vga.tandy );
+        auto captured_tandy=vga.tandy;
+        captured_tandy.draw_base=nullptr;
+        captured_tandy.mem_base=nullptr;
+        WRITE_POD(&captured_tandy, captured_tandy);
 
 		// - reloc data
 		WRITE_POD( &tandy_drawbase_idx, tandy_drawbase_idx );
@@ -2117,7 +2575,9 @@ private:
 
 		// vga_other.cpp / vga_memory.cpp
 		POD_Save_VGA_Other(stream);
+        if (!stream) return;
 		POD_Save_VGA_Memory(stream);
+        if (!stream) return;
 
 
 		// - pure data
@@ -2167,13 +2627,17 @@ private:
 
 		// VGA_paradise.cpp / VGA_tseng.cpp / VGA_xga.cpp
 		POD_Save_VGA_Paradise(stream);
+        if (!stream) return;
 		POD_Save_VGA_Tseng(stream);
+        if (!stream) return;
 		POD_Save_VGA_XGA(stream);
+        if (!stream) return;
 	}
 
 	void setBytes(std::istream& stream) override
 	{
-		uint32_t tandy_drawbase_idx, tandy_membase_idx;
+		uint32_t tandy_drawbase_idx=0, tandy_membase_idx=0;
+        uint8_t *tandy_drawbase=nullptr, *tandy_membase=nullptr;
 
 
 
@@ -2181,6 +2645,7 @@ private:
 		//********************************
 
 		SerializeGlobalPOD::setBytes(stream);
+        if (!stream) return;
 
 
 		// - pure data
@@ -2190,6 +2655,7 @@ private:
 		
 		// VGA_Draw.cpp
 		POD_Load_VGA_Draw(stream);
+        if (!stream) return;
 
 
 		// - pure struct data
@@ -2199,10 +2665,15 @@ private:
 
 		// VGA_Seq.cpp / VGA_Attr.cpp / (..)
 		POD_Load_VGA_Seq(stream);
+        if (!stream) return;
 		POD_Load_VGA_Attr(stream);
+        if (!stream) return;
 		POD_Load_VGA_Crtc(stream);
+        if (!stream) return;
 		POD_Load_VGA_Gfx(stream);
+        if (!stream) return;
 		POD_Load_VGA_Dac(stream);
+        if (!stream) return;
 
 
 		// - pure data
@@ -2211,6 +2682,7 @@ private:
 
 		// VGA_S3.cpp
 		POD_Load_VGA_S3(stream);
+        if (!stream) return;
 
 
 		// - pure struct data
@@ -2219,16 +2691,27 @@ private:
 
 
 		// - near-pure struct data
-		READ_POD( &vga.tandy, vga.tandy );
+        auto staged_tandy=vga.tandy;
+        READ_POD(&staged_tandy, staged_tandy);
 
 		// - reloc data
 		READ_POD( &tandy_drawbase_idx, tandy_drawbase_idx );
 		READ_POD( &tandy_membase_idx, tandy_membase_idx );
+        if (!stream || !VGA_DecodeTandyPointer(tandy_drawbase_idx,tandy_drawbase) ||
+            !VGA_DecodeTandyPointer(tandy_membase_idx,tandy_membase)) {
+            stream.setstate(std::ios::failbit);
+            return;
+        }
+        staged_tandy.draw_base=tandy_drawbase;
+        staged_tandy.mem_base=tandy_membase;
+
 
 
 		// vga_other.cpp / vga_memory.cpp
 		POD_Load_VGA_Other(stream);
+        if (!stream) return;
 		POD_Load_VGA_Memory(stream);
+        if (!stream) return;
 
 
 		// - pure data
@@ -2244,7 +2727,14 @@ private:
 
 
 		// - pure data (variable on S3 card)
-		READ_POD( &vga.mem.memsize, vga.mem.memsize );
+        // Nested video bytes were read using the destination allocation size.
+        // A serialized capacity cannot authorize changing that allocation.
+        auto saved_memsize=vga.mem.memsize;
+        READ_POD(&saved_memsize, saved_memsize);
+        if (!stream || saved_memsize!=vga.mem.memsize) {
+            stream.setstate(std::ios::failbit);
+            return;
+        }
 
 
 #ifdef VGA_KEEP_CHANGES
@@ -2278,17 +2768,22 @@ private:
 
 		// VGA_paradise.cpp / VGA_tseng.cpp / VGA_xga.cpp
 		POD_Load_VGA_Paradise(stream);
+        if (!stream) return;
 		POD_Load_VGA_Tseng(stream);
+        if (!stream) return;
 		POD_Load_VGA_XGA(stream);
+        if (!stream) return;
 
 		//********************************
 		//********************************
 
-		if( tandy_drawbase_idx == 0xffffffff ) vga.tandy.draw_base = vga.mem.linear;
-		else vga.tandy.draw_base = MemBase + tandy_drawbase_idx;
+        if (!stream) return;
+        vga.tandy=staged_tandy;
 
-		if( tandy_membase_idx == 0xffffffff ) vga.tandy.mem_base = vga.mem.linear;
-		else vga.tandy.mem_base = MemBase + tandy_membase_idx;
+        // The destination can enter from text mode. Restoring register bytes
+        // does not replace its existing page handlers; reconstruct routing and
+        // invalidate cached translations before rebuilding the draw path.
+        VGA_SetupHandlers();
 
 		// fix: re-derive VGA_DrawLine, line_length, address_add, width, height, etc. from the
 		// freshly-loaded VGA registers. The serialised drawline_idx enum covers only 14 of ~46

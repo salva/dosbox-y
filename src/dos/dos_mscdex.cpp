@@ -1759,7 +1759,7 @@ void MSCDEX_Startup(Section* sec) {
 		DOS_AddDevice(newdev);
 		curReqheaderPtr = 0;
 		/* Add Multiplexer */
-		DOS_AddMultiplexHandler(MSCDEX_Handler);
+		DOS_AddMultiplexHandler(MSCDEX_Handler,"mscdex");
 		/* Create MSCDEX */
 		LOG(LOG_MISC,LOG_DEBUG)("MSCDEX.EXE device name is '%s'",newdev->name);
 		mscdex = new CMscdex(newdev->name);
@@ -1881,4 +1881,76 @@ void POD_Load_DOS_Mscdex( std::istream& stream )
 
 		mscdex->LoadState(stream);
 	}
+}
+
+// No-media logical MSCDEX owner. CD interfaces/audio/drive histories require a
+// different qualified profile, never silently omit them from this payload.
+bool DOS_CheckpointInstallMscdex(const std::string &bytes,bool apply) {
+#if defined(OSFREE)
+    (void)bytes;(void)apply;return false;
+#else
+    if(dos_kernel_disabled || bytes.size()!=9 || bytes.compare(0,4,"DMS1") ||
+       numDrives || static_cast<unsigned char>(bytes[4])>1 ||
+       bool(mscdex)!=bool(bytes[4]))return false;
+    for(unsigned i=0;i<MSCDEX_MAX_DRIVES;i++)if(cdrom[i])return false;
+    const uint16_t buffer=static_cast<unsigned char>(bytes[5]) |
+        (uint16_t(static_cast<unsigned char>(bytes[6]))<<8);
+    const uint16_t header=static_cast<unsigned char>(bytes[7]) |
+        (uint16_t(static_cast<unsigned char>(bytes[8]))<<8);
+    if(!mscdex)return !buffer && !header;
+    // Guest allocations are covered by RAM; reject out-of-region pointers before
+    // writes. Whole DOS preflight must additionally validate allocator ownership.
+    const auto valid=[&](uint16_t segment,unsigned paragraphs) {
+        return !segment || (DOS_PRIVATE_SEGMENT && DOS_PRIVATE_SEGMENT<DOS_PRIVATE_SEGMENT_END &&
+            segment>=DOS_PRIVATE_SEGMENT && uint32_t(segment)+paragraphs<=DOS_PRIVATE_SEGMENT_END);
+    };
+    // A retained media header embeds native callback IDs. Until those owners
+    // are qualified, reject that history rather than install guest stubs.
+    if(header || !valid(buffer,(2352u*2u+15u)/16u))return false;
+    if(!apply)return true;
+    mscdex->defaultBufSeg=buffer;mscdex->rootDriverHeaderSeg=header;return true;
+#endif
+}
+
+bool DOS_CheckpointCaptureMscdex(std::string &out) {
+#if defined(OSFREE)
+    (void)out;return false;
+#else
+    std::string bytes("DMS1",4);bytes.push_back(mscdex?1:0);
+    const auto word=[&](uint16_t value){bytes.push_back(char(value&255));bytes.push_back(char(value>>8));};
+    word(mscdex?mscdex->defaultBufSeg:0);word(mscdex?mscdex->rootDriverHeaderSeg:0);
+    if(!DOS_CheckpointInstallMscdex(bytes,false))return false;
+    out.swap(bytes);return true;
+#endif
+}
+
+// Registry identity belongs to the MSCDEX wrapper owner, not its advertised
+// DOS name. Admit only the existing no-media logical policy; its shared state
+// is captured/installed by DMS1, never recreated through device I/O.
+bool MSCDEX_CheckpointDeviceIdentity(const DOS_Device *device) {
+#if defined(OSFREE)
+    (void)device;return false;
+#else
+    if(!device || typeid(*device)!=typeid(device_MSCDEX) ||
+       !device->name || !MSCDEX_ValidDevName(device->name))return false;
+    std::string state;
+    return DOS_CheckpointCaptureMscdex(state);
+#endif
+}
+
+// Resolved registry topology/configuration, not an advertised-name shortcut.
+// Multiple exact wrappers would be ambiguous under DMS1's singleton model.
+bool MSCDEX_CheckpointDeviceName(std::string &out) {
+#if defined(OSFREE)
+    (void)out;return false;
+#else
+    const DOS_Device *found=nullptr;
+    for(unsigned i=0;i<DOS_DEVICES;++i)if(Devices[i] &&
+       typeid(*Devices[i])==typeid(device_MSCDEX)) {
+        if(found || !MSCDEX_CheckpointDeviceIdentity(Devices[i]))return false;
+        found=Devices[i];
+    }
+    if(!found)return false;
+    std::string name(found->name);out.swap(name);return true;
+#endif
 }

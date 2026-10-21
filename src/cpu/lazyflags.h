@@ -28,10 +28,14 @@ uint32_t get_OF(void);
 uint32_t get_PF(void);
 
 Bitu FillFlags(void);
+uint32_t CPU_InspectFlags();
 void FillFlagsNoCFOF(void);
 void DestroyConditionFlags(void);
 
+#include <functional>
 #include "regs.h"
+
+bool CPU_FlagsLogicalBytes(std::string &bytes, bool install, bool encode, std::function<bool()> *prepared=nullptr);
 
 struct LazyFlags {
     GenReg32 var1,var2,res;

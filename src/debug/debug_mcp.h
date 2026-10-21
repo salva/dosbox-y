@@ -48,6 +48,10 @@ void ControlServer_SendEvent(
 //
 void ControlServer_Poll();
 
+// Emulator-thread departure retirement, also consumed before native activation.
+// Active execution retains cleanup ownership until its callback has unwound.
+void ControlServer_RetireDeparture();
+
 // Execute one existing debugger command through ParseCommand().
 bool DEBUG_ExecuteCommand(const char* command);
 

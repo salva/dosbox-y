@@ -752,9 +752,16 @@ void Mono_CGA_Palette(void);
 void VGA_SetMode(VGAModes mode);
 void VGA_DetermineMode(void);
 void VGA_SetupHandlers(void);
+bool VGA_CrtcLogicalBytes(std::string &bytes,bool install,bool encode);
+bool VGA_AttrLogicalBytes(std::string &bytes,bool install,bool encode);
+bool VGA_DacLogicalBytes(std::string &bytes,bool install,bool encode);
+bool VGA_LFBLogicalBytes(std::string &bytes,bool install,bool encode);
+bool VGA_PageLogicalBytes(std::string &bytes,bool install,bool encode);
 void VGA_StartResize(Bitu delay=50);
 void VGA_SetupDrawing(Bitu val);
 void VGA_CheckScanLength(void);
+void VGA_SetIntegratedScanStride(Bitu stride);
+void VGA_SetTextScanColumns(Bitu columns);
 void VGA_ChangedBank(void);
 
 /* Some DAC/Attribute functions */
@@ -1014,3 +1021,31 @@ void VGA_UnsetupGFX(void);
 void VGA_UnsetupSEQ(void);
 
 #endif
+
+// Partial native vertical scheduling epoch; does not qualify the VGA file payload.
+#include <string>
+bool VGA_EpochLogicalBytes(std::string &bytes, bool install, bool encode);
+
+// Partial native draw progress; destination configuration must match.
+bool VGA_DrawProgressLogicalBytes(std::string &bytes, bool install, bool encode);
+
+// Joint staged vertical event state; not a complete VGA device file payload.
+bool VGA_EventStateLogicalBytes(std::string &bytes, bool install, bool encode);
+
+// Font-bank relocation subrecord, not font contents or full VGA payload.
+bool VGA_FontBindingsLogicalBytes(std::string &bytes, bool install, bool encode);
+
+// Font backing stores and bindings, not a complete VGA device payload.
+bool VGA_FontStorageLogicalBytes(std::string &bytes, bool install, bool encode);
+
+// Native draw-handler relocation only; not renderer state or full VGA payload.
+bool VGA_DrawHandlerLogicalBytes(std::string &bytes, bool install, bool encode);
+
+// Staged demonstrated draw dependencies; not full VGA/host renderer state.
+bool VGA_DrawBundleLogicalBytes(std::string &bytes, bool install, bool encode);
+
+// Native scanline scratch/filter subrecord, not complete renderer ownership.
+bool VGA_ScanlineLogicalBytes(std::string &bytes, bool install, bool encode);
+
+// Joint demonstrated draw/scanline subowner; not full VGA qualification.
+bool VGA_DrawScanlineLogicalBytes(std::string &bytes, bool install, bool encode);

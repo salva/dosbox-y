@@ -1535,6 +1535,19 @@ void Handler::Init( Bitu rate ) {
 }
 
 // save state support
+// Only offsets emitted by WriteE0 are meaningful wave bases. Null is a
+// legitimate inactive-operator state, encoded independently of host ASLR.
+static const Bitu null_wavebase = ~Bitu(0);
+static bool ValidWaveBase(Bitu offset)
+{
+    if (offset == null_wavebase) return true;
+    for (auto base : WaveBaseTable)
+        if (offset == Bitu(base) * sizeof(WaveTable[0])) return true;
+    return false;
+}
+
+#include "dbopl_operator_logical.inc"
+
 void Handler::SaveState( std::ostream& stream )
 {
 	const char pod_name[32] = "DBOPL";
@@ -1564,7 +1577,14 @@ void Handler::SaveState( std::ostream& stream )
 				}
 			}
 
-			wavebase_idx[lcv1][lcv2] = (Bitu) chip.chan[lcv1].op[lcv2].waveBase - (Bitu) &WaveTable;
+			wavebase_idx[lcv1][lcv2] = chip.chan[lcv1].op[lcv2].waveBase
+                ? (Bitu) chip.chan[lcv1].op[lcv2].waveBase - (Bitu) &WaveTable
+                : null_wavebase;
+            if (volhandler_idx[lcv1][lcv2] >= 5 ||
+                !ValidWaveBase(wavebase_idx[lcv1][lcv2])) {
+                stream.setstate(std::ios::failbit);
+                return;
+            }
 		}
 
 
@@ -1580,6 +1600,10 @@ void Handler::SaveState( std::ostream& stream )
 		else if( chip.chan[lcv1].synthHandler == &Channel::BlockTemplate< sm2FM > ) synthhandler_idx[lcv1] = 0x07;
 		else if( chip.chan[lcv1].synthHandler == &Channel::BlockTemplate< sm3Percussion > ) synthhandler_idx[lcv1] = 0x08;
 		else if( chip.chan[lcv1].synthHandler == &Channel::BlockTemplate< sm2Percussion > ) synthhandler_idx[lcv1] = 0x09;
+        if (synthhandler_idx[lcv1] > 9) {
+            stream.setstate(std::ios::failbit);
+            return;
+        }
 	}
 
 	//***************************************************
@@ -1619,7 +1643,7 @@ void Handler::LoadState( std::istream& stream )
 
 	// error checking
 	READ_POD( &pod_name, pod_name );
-	if( strcmp( pod_name, "DBOPL" ) ) {
+	if( !stream || memcmp( pod_name, "DBOPL", sizeof("DBOPL") ) ) {
 		stream.clear( std::istream::failbit | std::istream::badbit );
 		return;
 	}
@@ -1659,6 +1683,24 @@ void Handler::LoadState( std::istream& stream )
 	READ_POD( &wavebase_idx, wavebase_idx );
 	READ_POD( &synthhandler_idx, synthhandler_idx );
 
+    // Reject incomplete or invalid relocation tables before using any imported
+    // index/address. A failed component load is not rollback; the strict caller
+    // must poison/dispose the destination after mutation.
+    if (!stream) return;
+    for (int channel = 0; channel < 18; ++channel) {
+        if (synthhandler_idx[channel] > 9) {
+            stream.setstate(std::ios::failbit);
+            return;
+        }
+        for (int op = 0; op < 2; ++op) {
+            if (volhandler_idx[channel][op] >= 5 ||
+                !ValidWaveBase(wavebase_idx[channel][op])) {
+                stream.setstate(std::ios::failbit);
+                return;
+            }
+        }
+    }
+
 	//***************************************************
 	//***************************************************
 	//***************************************************
@@ -1667,7 +1709,9 @@ void Handler::LoadState( std::istream& stream )
 		for( int lcv2=0; lcv2<2; lcv2++ ) {
 			chip.chan[lcv1].op[lcv2].volHandler = VolumeHandlerTable[ volhandler_idx[lcv1][lcv2] ];
 
-			chip.chan[lcv1].op[lcv2].waveBase = (int16_t *) ((Bitu) wavebase_idx[lcv1][lcv2] + (Bitu) &WaveTable);
+			chip.chan[lcv1].op[lcv2].waveBase = wavebase_idx[lcv1][lcv2] == null_wavebase
+                ? nullptr
+                : (int16_t *) ((Bitu) wavebase_idx[lcv1][lcv2] + (Bitu) &WaveTable);
 		}
 
 

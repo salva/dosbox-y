@@ -2714,12 +2714,79 @@ void CPU_FXRSTOR(PhysPt eaa) {
 
 #endif
 
+#include "fpu_record.h"
+
 //save state support
 namespace
 {
 class SerializeFpu : public SerializeGlobalPOD
 {
 public:
+    uint32_t fileSchema() const override {
+#if C_FPU_X86
+        return 3; // FP03, upstream regvalid and effective-address denormal state
+#else
+        return 0;
+#endif
+    }
+    bool describeFileMachine(SaveState::FileMachineDescription &machine) const override {
+#if C_FPU_X86
+        if(FPU_ArchitectureType!=FPU_ARCHTYPE_8087 && FPU_ArchitectureType!=FPU_ARCHTYPE_287 &&
+           FPU_ArchitectureType!=FPU_ARCHTYPE_387 && FPU_ArchitectureType!=FPU_ARCHTYPE_BEST)return false;
+        SaveState::FileMachineOwner owner;
+        owner.instance="fpu0";owner.model="dosbox-x.x87";owner.model_schema=1;owner.hardware=true;
+        SaveState::FileMachineValue architecture;
+        architecture.name="architecture";architecture.type=SaveState::FileMachineValue::Type::unsigned_integer;
+        architecture.number=FPU_ArchitectureType;owner.configuration.push_back(architecture);
+        machine.owners.push_back(std::move(owner));
+        machine.links.push_back({"fpu0","processor","cpu0"});
+        machine.bindings.push_back({"fpu0","FPU","","fpu0",3});
+        return true;
+#else
+        (void)machine;return false;
+#endif
+    }
+
+    void getFileBytes(std::ostream &out) override {
+        std::string bytes;
+        if(!FPU_X86LogicalRecord(bytes,false,true,fpu,FPU_ArchitectureType)){out.setstate(std::ios::failbit);return;}
+        out.write(bytes.data(),bytes.size());
+    }
+    bool validateFileBytes(const std::string &bytes) const override {
+        auto copy=bytes;return FPU_X86LogicalRecord(copy,false,false,fpu,FPU_ArchitectureType);
+    }
+    bool installFileBytes(const std::string &bytes) override {
+        auto copy=bytes;return FPU_X86LogicalRecord(copy,true,false,fpu,FPU_ArchitectureType);
+    }
+    std::unique_ptr<SaveState::FileInstallStage> prepareFileInstall(const std::string &bytes) override {
+        struct Stage final : SaveState::FileInstallStage {
+            FPU next;unsigned char architecture=0;bool used=false;
+            bool commit() noexcept override {
+                if(used)return false;used=true;
+                if(FPU_ArchitectureType!=architecture)return false;
+                fpu=next;return true;
+            }
+        };
+        auto stage=std::unique_ptr<Stage>(new Stage);
+        stage->architecture=FPU_ArchitectureType;stage->next=fpu;auto copy=bytes;
+        if(!FPU_X86LogicalRecord(copy,true,false,stage->next,stage->architecture))return {};
+        return stage;
+    }
+
+    const char *fileStateRejection() const override {
+#if C_FPU_X86
+        if(FPU_ArchitectureType!=FPU_ARCHTYPE_8087 && FPU_ArchitectureType!=FPU_ARCHTYPE_287 &&
+           FPU_ArchitectureType!=FPU_ARCHTYPE_387 && FPU_ArchitectureType!=FPU_ARCHTYPE_BEST)
+            return "fpu_runtime_profile_mismatch";
+        std::string bytes;
+        if(!FPU_X86LogicalRecord(bytes,false,true,fpu,FPU_ArchitectureType) ||
+           !FPU_X86LogicalRecord(bytes,false,false,fpu,FPU_ArchitectureType))
+            return "fpu_logical_state_rejected";
+        return "";
+#else
+        return "fpu_backend_runtime_unqualified";
+#endif
+    }
     SerializeFpu() : SerializeGlobalPOD("FPU")
     {
         registerPOD(fpu);

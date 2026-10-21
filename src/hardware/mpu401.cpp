@@ -1,3 +1,5 @@
+#include <vector>
+#include <utility>
 /*
  *  Copyright (C) 2002-2021  The DOSBox Team
  *
@@ -18,6 +20,10 @@
 
 #include <assert.h>
 #include <string.h>
+#include <string>
+#include "mpu_state.h"
+#include <limits>
+#include <type_traits>
 #include "dosbox.h"
 #include "inout.h"
 #include "logging.h"
@@ -63,6 +69,8 @@ static void MPU401_WriteData(Bitu port,Bitu val,Bitu iolen);
 #define MSG_MPU_ACK                     0xfe
 
 static struct {
+	// In-flight WriteData parser phase is part of MPU continuation ownership.
+	Bitu parser_length, parser_count, parser_position;
 	bool intelligent;
 	MpuMode mode;
 	Bitu irq;
@@ -95,6 +103,8 @@ static struct {
 		bool clock_to_host;
 	} clock;
 } mpu;
+
+#include "mpu_logical.h"
 
 int MPU401_GetIRQ() {
 	return (int)mpu.irq;
@@ -370,7 +380,7 @@ static void MPU401_WriteData(Bitu port,Bitu val,Bitu iolen) {
 			mpu.state.command_byte=0;
 			return;
 	}
-	static Bitu length,cnt,posd;
+	Bitu &length=mpu.parser_length, &cnt=mpu.parser_count, &posd=mpu.parser_position;
 	if (mpu.state.wsd) {	/* Directly send MIDI message */
 		if (mpu.state.wsd_start) {
 			mpu.state.wsd_start=0;
@@ -661,14 +671,19 @@ private:
 	IO_ReadHandleObject ReadHandler[2];
 	IO_WriteHandleObject WriteHandler[2];
 	bool installed; /*as it can fail to install by 2 ways (config and no midi)*/
+    bool explicitly_disabled=false;
+    Bitu installed_base=0;
 public:
+    bool FileDisabled() const {return explicitly_disabled;}
+    bool FileInstalled() const {return installed;}
+    Bitu FileBase() const {return installed_base;}
 	MPU401(Section* configuration):Module_base(configuration){
 		installed = false;
 		Section_prop * section=static_cast<Section_prop *>(configuration);
 		const char* s_mpu = section->Get_string("mpu401");
-		if(strcasecmp(s_mpu,"none") == 0) return;
-		if(strcasecmp(s_mpu,"off") == 0) return;
-		if(strcasecmp(s_mpu,"false") == 0) return;
+		if(strcasecmp(s_mpu,"none") == 0) {explicitly_disabled=true;return;}
+		if(strcasecmp(s_mpu,"off") == 0) {explicitly_disabled=true;return;}
+		if(strcasecmp(s_mpu,"false") == 0) {explicitly_disabled=true;return;}
 		if (!MIDI_Available()) return;
 		/*Enabled and there is a Midi */
 		installed = true;
@@ -697,6 +712,8 @@ public:
             if (baseio < 0x300 || baseio > 0x360)
                 baseio = 0x330;
         }
+
+        installed_base=baseio;
 
         if (baseio >= 0x80D2 && baseio <= 0x80DE) {
             LOG_MSG("MPU-401 Registering I/O ports as if SB16 MPU-401 at base %xh",(unsigned int)baseio);
@@ -818,6 +835,73 @@ public:
 
 static MPU401* test = NULL;
 
+bool MPU401_FileRecord(std::string &bytes,bool install,bool encode) {
+    if(machine!=MCH_VGA || !test)return false;
+    const bool active=test->FileInstalled();
+    if(!active && !test->FileDisabled())return false; // unavailable backend != explicit none
+    const auto base=test->FileBase();
+    if(active && (base<0x300 || base>0x360))return false;
+    // Lifecycle/base receipts do not prove another device has not replaced
+    // byte-wide handlers. Sample the actual public I/O dispatch table, without
+    // invoking ports (which could acknowledge IRQs or consume queued data).
+    if(active && (io_readhandlers[0][base]!=MPU401_ReadData ||
+                  io_readhandlers[0][base+1]!=MPU401_ReadStatus ||
+                  io_writehandlers[0][base]!=MPU401_WriteData ||
+                  io_writehandlers[0][base+1]!=MPU401_WriteCommand))return false;
+
+    if(encode){
+        std::string payload;
+        if(active && !MPU401_LogicalBytes(payload,false,true))return false;
+        bytes="MF01";bytes.push_back(active?1:0);
+        bytes.push_back(char(base));bytes.push_back(char(base>>8));
+        bytes+=payload;return true;
+    }
+    if(bytes.size()<7 || bytes.compare(0,4,"MF01") ||
+       static_cast<unsigned char>(bytes[4])!=(active?1:0) ||
+       (uint16_t(static_cast<unsigned char>(bytes[5])) |
+        uint16_t(static_cast<unsigned char>(bytes[6]))<<8)!=base)return false;
+    if(!active)return bytes.size()==7;
+    auto payload=bytes.substr(7);
+    return MPU401_LogicalBytes(payload,install,false);
+}
+
+
+bool MPU401_DescribeFileMachine(SaveState::FileMachineDescription &description) {
+    if(machine!=MCH_VGA || !test || !test->FileInstalled() ||
+       test->FileBase()!=0x330 || !mpu.intelligent || mpu.irq!=9)return false;
+    std::string probe;
+    if(!MPU401_FileRecord(probe,false,true))return false;
+    SaveState::FileMachineOwner owner;
+    owner.instance="mpu0";owner.model="dosbox-x.intelligent-mpu401";
+    owner.model_schema=1;owner.hardware=true;
+    description.owners.push_back(std::move(owner));
+    description.resources.push_back({"mpu0","port",0x330,2});
+    description.resources.push_back({"mpu0","irq",9,1});
+    description.links.push_back({"mpu0","sink","midi0"});
+    description.links.push_back({"mpu0","interrupt","pic0"});
+    description.bindings.push_back({"mpu0","Mixer","mpu401","mixer0",1});
+    return true;
+}
+
+bool MPU401_PrepareFileRecord(const std::string &bytes,std::function<bool()> &prepared) {
+    auto copy=bytes;if(!MPU401_FileRecord(copy,false,false))return false;
+    auto *binding=test;const bool active=test->FileInstalled();const auto base=test->FileBase();
+    std::function<bool()> logical=[](){return true;};
+    if(active){auto payload=bytes.substr(7);
+        if(!MPU401_PrepareLogicalBytes(payload,false,false,&logical))return false;}
+    prepared=[binding,active,base,logical](){
+        if(machine!=MCH_VGA || test!=binding || !test ||
+           test->FileInstalled()!=active || test->FileBase()!=base ||
+           (!active && !test->FileDisabled()))return false;
+        if(active && (io_readhandlers[0][base]!=MPU401_ReadData ||
+           io_readhandlers[0][base+1]!=MPU401_ReadStatus ||
+           io_writehandlers[0][base]!=MPU401_WriteData ||
+           io_writehandlers[0][base+1]!=MPU401_WriteCommand))return false;
+        return logical();
+    };
+    return true;
+}
+
 void MPU401_Destroy(Section* sec){
     (void)sec;//UNUSED
 	if (test != NULL) {
@@ -899,4 +983,14 @@ void POD_Load_MPU401( std::istream& stream )
 
 	// - pure data
 	READ_POD( &mpu, mpu );
+}
+
+// Stable strict IO02 handler identities; no native pointers enter archive.
+void IO_CheckpointRegistry_src_hardware_mpu401_cpp(std::vector<std::pair<IO_ReadHandler*,uint16_t>> &reads,
+        std::vector<std::pair<IO_WriteHandler*,uint16_t>> &writes) {
+    reads.push_back({MPU401_ReadStatus,14});
+    reads.push_back({MPU401_ReadData,15});
+    writes.push_back({MPU401_WriteCommand,15});
+    writes.push_back({MPU401_WriteData,16});
+    writes.push_back({IMF_Write,17});
 }

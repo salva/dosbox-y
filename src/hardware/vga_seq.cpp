@@ -1,3 +1,5 @@
+#include <vector>
+#include <utility>
 /*
  *  Copyright (C) 2002-2021  The DOSBox Team
  *
@@ -22,9 +24,26 @@
 #include "inout.h"
 #include "logging.h"
 #include "vga.h"
+#include "vga_seq_record.h"
+#include "vga_font_reconstruction.h"
+
+// Rebind native font pointers from logical selectors and destination geometry.
+// Caller establishes VRAM/planar mask first; never render or replay port writes.
+void VGA_RebuildSequencerFontBindings() {
+    // Existing register-write path has established backing and geometry.
+    VGA_ReconstructPlanarFonts(vga.draw.font_tables,vga.mem.linear,vga.mem.memsize,
+        vga.draw.planar_mask,vga.seq.character_map_select,IS_VGA_ARCH);
+}
 
 extern bool ignore_sequencer_blanking;
 extern bool non_cga_ignore_oddeven_engage;
+extern bool non_cga_ignore_oddeven;
+
+void VGA_RebuildOddEvenPolicy() {
+    non_cga_ignore_oddeven_engage=(vga.seq.memory_mode&8)!=0 ||
+        (non_cga_ignore_oddeven && vga.mode!=M_TEXT && vga.mode!=M_CGA2 && vga.mode!=M_CGA4);
+}
+
 extern bool vga_ignore_extended_memory_bit;
 
 extern bool vga_render_on_demand;
@@ -190,12 +209,7 @@ void write_p3c5(Bitu /*port*/,Bitu val,Bitu iolen) {
 		{
 			if (vga_render_on_demand) VGA_RenderOnDemandUpTo();
 			seq(character_map_select)=(uint8_t)val;
-			uint8_t font1=(val & 0x3) << 1;
-			if (IS_VGA_ARCH) font1|=(val & 0x10) >> 4;
-			vga.draw.font_tables[0]=vga.mem.linear + (((font1*8*1024) & vga.draw.planar_mask) * 4u/*planar byte to byte offset*/) + 2/*plane*/;
-			uint8_t font2=((val & 0xc) >> 1);
-			if (IS_VGA_ARCH) font2|=(val & 0x20) >> 5;
-			vga.draw.font_tables[1]=vga.mem.linear + (((font2*8*1024) & vga.draw.planar_mask) * 4u/*planar byte to byte offset*/) + 2/*plane*/;
+            VGA_RebuildSequencerFontBindings();
 		}
 		/*
 			0,1,4  Selects VGA Character Map (0..7) if bit 3 of the character
@@ -285,6 +299,30 @@ void VGA_UnsetupSEQ(void) {
     IO_FreeReadHandler(0x3c5,IO_MB);
 }
 
+// Explicit logical sequencer latches. Derived font/memory/draw mappings belong
+// to aggregate reconstruction, not port-write replay in this decoder.
+bool VGA_SeqLogicalBytes(std::string &bytes,bool install,bool encode) {
+    if(encode) {
+        std::string out="VS01";
+        for(auto value:{vga.seq.index,vga.seq.reset,vga.seq.clocking_mode,
+                       vga.seq.map_mask,vga.seq.character_map_select,vga.seq.memory_mode})
+            out.push_back(static_cast<char>(value));
+        bytes.swap(out);return true;
+    }
+    if(bytes.size()!=10 || bytes.compare(0,4,"VS01"))return false;
+    if(install) {
+        auto staged=vga.seq;
+        staged.index=static_cast<unsigned char>(bytes[4]);
+        staged.reset=static_cast<unsigned char>(bytes[5]);
+        staged.clocking_mode=static_cast<unsigned char>(bytes[6]);
+        staged.map_mask=static_cast<unsigned char>(bytes[7]);
+        staged.character_map_select=static_cast<unsigned char>(bytes[8]);
+        staged.memory_mode=static_cast<unsigned char>(bytes[9]);
+        vga.seq=staged;
+    }
+    return true;
+}
+
 // save state support
 void POD_Save_VGA_Seq( std::ostream& stream )
 {
@@ -298,9 +336,21 @@ void POD_Save_VGA_Seq( std::ostream& stream )
 
 void POD_Load_VGA_Seq( std::istream& stream )
 {
+    auto staged_seq=vga.seq;
 	// - pure struct data
-	READ_POD( &vga.seq, vga.seq );
+	READ_POD( &staged_seq, staged_seq );
 
 
 	// no static globals found
+    if (!stream) return;
+    vga.seq=staged_seq;
+}
+
+// Stable strict IO02 handler identities; no native pointers enter archive.
+void IO_CheckpointRegistry_src_hardware_vga_seq_cpp(std::vector<std::pair<IO_ReadHandler*,uint16_t>> &reads,
+        std::vector<std::pair<IO_WriteHandler*,uint16_t>> &writes) {
+    reads.push_back({read_p3c4,37});
+    reads.push_back({read_p3c5,38});
+    writes.push_back({write_p3c4,36});
+    writes.push_back({write_p3c5,37});
 }

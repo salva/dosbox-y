@@ -1,3 +1,5 @@
+#include <vector>
+#include <utility>
 /*
  *  Copyright (C) 2002-2021  The DOSBox Team
  *
@@ -101,17 +103,11 @@ Bitu vga_read_p3da(Bitu port,Bitu iolen) {
 	return retval;
 }
 
-static void write_p3c2(Bitu port,Bitu val,Bitu iolen) {
-    (void)port;//UNUSED
-    (void)iolen;//UNUSED
-
-	if (vga.dosboxig.vga_reg_lockout)
-		return;
-
-	if((machine==MCH_EGA) && ((vga.misc_output^val)&0xc)) VGA_StartResize();
-	vga.misc_output=(uint8_t)val;
-	Bitu base=(val & 0x1) ? 0x3d0 : 0x3b0;
-	Bitu free=(val & 0x1) ? 0x3b0 : 0x3d0;
+// Reconstruct native I/O bindings from installed logical misc-output latch.
+// Do not replay write_p3c2: it observes lockout and may schedule an EGA resize.
+void VGA_RebuildMiscPortBindings() {
+	Bitu base=(vga.misc_output & 0x1) ? 0x3d0 : 0x3b0;
+	Bitu free=(vga.misc_output & 0x1) ? 0x3b0 : 0x3d0;
 	Bitu first=2, last=2;
 	if (machine==MCH_EGA) {first=0; last=3;}
 
@@ -143,6 +139,19 @@ static void write_p3c2(Bitu port,Bitu val,Bitu iolen) {
         IO_RegisterReadHandler(base+0xa,vga_read_p3da,IO_MB);
         IO_FreeReadHandler(free+0xa,IO_MB);
     }
+
+}
+
+static void write_p3c2(Bitu port,Bitu val,Bitu iolen) {
+    (void)port;//UNUSED
+    (void)iolen;//UNUSED
+
+	if (vga.dosboxig.vga_reg_lockout)
+		return;
+
+	if((machine==MCH_EGA) && ((vga.misc_output^val)&0xc)) VGA_StartResize();
+	vga.misc_output=(uint8_t)val;
+    VGA_RebuildMiscPortBindings();
 
 	/*
 		0	If set Color Emulation. Base Address=3Dxh else Mono Emulation. Base Address=3Bxh.
@@ -275,4 +284,14 @@ void pc98_clear_graphics(void) {
 		*((uint16_t*)(vga.mem.linear + i + PC98_VRAM_GRAPHICS_OFFSET + 0x70000)) = 0;
 		*((uint16_t*)(vga.mem.linear + i + PC98_VRAM_GRAPHICS_OFFSET + 0x78000)) = 0;
 	}
+}
+
+// Stable strict IO02 handler identities; no native pointers enter archive.
+void IO_CheckpointRegistry_src_hardware_vga_misc_cpp(std::vector<std::pair<IO_ReadHandler*,uint16_t>> &reads,
+        std::vector<std::pair<IO_WriteHandler*,uint16_t>> &writes) {
+    reads.push_back({read_p3cc,33});
+    reads.push_back({read_p3ca,34});
+    reads.push_back({read_p3c2,35});
+    reads.push_back({vga_read_p3da,36});
+    writes.push_back({write_p3c2,35});
 }

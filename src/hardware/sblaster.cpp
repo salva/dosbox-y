@@ -1,3 +1,7 @@
+#include <functional>
+#include <memory>
+#include <vector>
+#include <utility>
 /*
  *  Copyright (C) 2002-2021  The DOSBox Team
  *
@@ -69,6 +73,7 @@
 //#define M_PI       3.14159265358979323846   /* pi */
 #endif
 
+#include <limits>
 #include <assert.h>
 #include <iomanip>
 #include <sstream>
@@ -79,6 +84,7 @@
 #include "inout.h"
 #include "logging.h"
 #include "mixer.h"
+#include "mixer_logical.h"
 #include "dma.h"
 #include "pic.h"
 #include "bios.h"
@@ -662,6 +668,15 @@ static Section_prop* sbGetSection(const size_t ci) {
 	assert(ci < MAX_CARDS);
 	return static_cast<Section_prop *>(control->GetSection(sb_section_names[ci]));
 }
+
+#include "sb_dsp_logical.h"
+#include "sb_dma_logical.h"
+#include "sb_sample_logical.h"
+#include "sb_aux_logical.h"
+#include "sb_control_logical.h"
+#include "pic_logical_clock.h"
+#include "sb_clock_logical.h"
+#include "sb_logical.h"
 
 unsigned char &SB_INFO::ESSreg(uint8_t reg) {
 	assert(reg >= 0xA0 && reg <= 0xBF);
@@ -3335,6 +3350,40 @@ static void adlib_gusforward(Bitu /*port*/,Bitu val,Bitu /*iolen*/) {
 	adlib_commandreg=(uint8_t)(val&0xff);
 }
 
+// Resolved native resources, not requested configuration. Other sound/profile
+// dependencies and strict payload qualification remain separate owners.
+bool SB_CheckpointProfileReady() {
+    return sb[0].type==SBT_16 && sb[1].type==SBT_NONE &&
+        sb[0].hw.base==544 && sb[0].hw.irq==7 &&
+        sb[0].hw.dma8==1 && sb[0].hw.dma16==5;
+}
+
+bool SB_FileRecord(std::string &,bool,bool);
+bool SB_DescribeFileMachine(SaveState::FileMachineDescription &description) {
+    if(!SB_CheckpointProfileReady())return false;
+    std::string probe;if(!SB_FileRecord(probe,false,true))return false;
+    SaveState::FileMachineOwner owner;
+    owner.instance="sb0";owner.model="dosbox-x.sb16";
+    owner.model_schema=1;owner.hardware=true;
+    auto number=[&](const char *name,uint64_t n) {
+        SaveState::FileMachineValue v;v.name=name;
+        v.type=SaveState::FileMachineValue::Type::unsigned_integer;v.number=n;
+        owner.configuration.push_back(v);
+    };
+    number("subtype",sb[0].subtype);number("ess_type",sb[0].ess_type);
+    number("reveal_sc_type",sb[0].reveal_sc_type);number("io_alias",sb[0].hw.sb_io_alias);
+    description.owners.push_back(std::move(owner));
+    description.resources.push_back({"sb0","port",0x220,16});
+    description.resources.push_back({"sb0","irq",7,1});
+    description.resources.push_back({"sb0","dma",1,1});
+    description.resources.push_back({"sb0","dma",5,1});
+    description.links.push_back({"sb0","output","mixer0"});
+    description.links.push_back({"sb0","dma","dma0"});
+    description.links.push_back({"sb0","interrupt","pic0"});
+    description.bindings.push_back({"sb0","Mixer","sblaster","mixer0",1});
+    return true;
+}
+
 bool SB_Get_Address(Bitu& sbaddr, Bitu& sbirq, Bitu& sbdma) {
 	const size_t ci = 0;
 	sbaddr=0;
@@ -4806,13 +4855,71 @@ void *SB_DSP_ADC_CallBack_Func = (void*)((uintptr_t)DSP_ADC_CallBack);
 void *SB_DSP_E2_DMA_CallBack_Func = (void*)((uintptr_t)DSP_E2_DMA_CallBack);
 
 
+// First installed card and its guest-time mixer channel; no POD transport.
+static bool SB_StageFileRecord(std::string &bytes,bool install,bool encode,std::function<bool()> *prepared) {
+    if(!test[0] || !sb[0].chan || sb[0].chan->handler!=SBLASTER_CallBacks[0])return false;
+    for(size_t i=1;i<MAX_CARDS;++i)
+        if(sb[i].type!=SBT_NONE || sb[i].chan || sb[i].dma.chan)return false;
+    if(encode){
+        std::string state,channel;
+        if(!SB_LogicalBytes(sb[0],state,false,true) ||
+           !MIXER_ChannelLogicalBytes(*sb[0].chan,channel,false,true) || state.size()>UINT32_MAX)return false;
+        std::string output="SF01";uint32_t size=uint32_t(state.size());
+        for(unsigned j=0;j<4;++j)output.push_back(char(size>>(8*j)));
+        output+=state;output+=channel;bytes.swap(output);return true;
+    }
+    if(bytes.size()<8 || bytes.compare(0,4,"SF01"))return false;
+    uint32_t size=0;
+    for(unsigned j=0;j<4;++j)size|=uint32_t(static_cast<unsigned char>(bytes[4+j]))<<(8*j);
+    if(size>bytes.size()-8)return false;
+    auto state=bytes.substr(8,size),channel=bytes.substr(8+size);
+    auto staged=sb[0];auto staged_channel=*sb[0].chan;
+    if(!SB_LogicalBytes(staged,state,true,false) ||
+       !MIXER_ChannelLogicalBytes(staged_channel,channel,true,false))return false;
+    // These fields select already-installed I/O/IRQ/DMA/device bindings.
+    // A record installs guest state, not a runtime device reconfiguration.
+    const auto &live=sb[0];
+    if(staged.type!=live.type || staged.subtype!=live.subtype ||
+       staged.ess_type!=live.ess_type || staged.reveal_sc_type!=live.reveal_sc_type ||
+       staged.hw.base!=live.hw.base || staged.hw.irq!=live.hw.irq ||
+       staged.hw.dma8!=live.hw.dma8 || staged.hw.dma16!=live.hw.dma16 ||
+       staged.hw.sb_io_alias!=live.hw.sb_io_alias)return false;
+    if(install || prepared){
+        auto card=std::make_shared<SB_INFO>(staged);
+        auto channel_state=std::make_shared<MixerChannel>(staged_channel);
+        auto *owner=test[0];auto *binding=live.chan;auto *dma=live.dma.chan;
+        const auto handler=binding->handler;const auto link=binding->next;const auto name=binding->name;
+        auto commit=[=](){
+            const auto &current=sb[0];
+            if(test[0]!=owner || current.chan!=binding || current.dma.chan!=dma ||
+               binding->handler!=handler || binding->next!=link || binding->name!=name ||
+               current.type!=card->type || current.subtype!=card->subtype ||
+               current.ess_type!=card->ess_type || current.reveal_sc_type!=card->reveal_sc_type ||
+               current.hw.base!=card->hw.base || current.hw.irq!=card->hw.irq ||
+               current.hw.dma8!=card->hw.dma8 || current.hw.dma16!=card->hw.dma16 ||
+               current.hw.sb_io_alias!=card->hw.sb_io_alias)return false;
+            for(size_t i=1;i<MAX_CARDS;++i)if(sb[i].type!=SBT_NONE || sb[i].chan || sb[i].dma.chan)return false;
+            sb[0]=*card;*binding=*channel_state;return true;
+        };
+        if(prepared)*prepared=std::move(commit);else return commit();
+    }
+    return true;
+}
+
+bool SB_FileRecord(std::string &bytes,bool install,bool encode) {
+    return SB_StageFileRecord(bytes,install,encode,nullptr);
+}
+bool SB_PrepareFileRecord(const std::string &bytes,std::function<bool()> &prepared) {
+    auto copy=bytes;return SB_StageFileRecord(copy,false,false,&prepared);
+}
+
 void POD_Save_Sblaster( std::ostream& stream )
 {
 	const size_t ci=0;
 	const char pod_name[32] = "SBlaster";
 
 	if( stream.fail() ) return;
-	if( !test ) return;
+	if( !test[ci] ) return;
 	if( !sb[ci].chan ) return;
 
 
@@ -4827,9 +4934,26 @@ void POD_Save_Sblaster( std::ostream& stream )
 
 
 	dma_idx = 0xff;
-	for( int lcv=0; lcv<8; lcv++ ) {
-		if( sb[ci].dma.chan == GetDMAChannel(lcv) ) { dma_idx = lcv; break; }
-	}
+    if (sb[ci].dma.chan) {
+        for (int channel = 0; channel < 8; ++channel) {
+            if (sb[ci].dma.chan == GetDMAChannel(channel)) {
+                dma_idx = channel;
+                break;
+            }
+        }
+        if (dma_idx == 0xff) {
+            stream.setstate(std::ios::failbit);
+            return;
+        }
+    }
+    // This format serializes only the first active card's channel. Never
+    // silently write a second active card whose pointers cannot be relocated.
+    for (size_t card = 1; card < MAX_CARDS; ++card) {
+        if (test[card] || sb[card].chan || sb[card].dma.chan) {
+            stream.setstate(std::ios::failbit);
+            return;
+        }
+    }
 
 	// *******************************************
 	// *******************************************
@@ -4855,13 +4979,13 @@ void POD_Load_Sblaster( std::istream& stream )
 	char pod_name[32] = {0};
 
 	if( stream.fail() ) return;
-	if( !test ) return;
+	if( !test[ci] ) return;
 	if( !sb[ci].chan ) return;
 
 
 	// error checking
 	READ_POD( &pod_name, pod_name );
-	if( strcmp( pod_name, "SBlaster" ) ) {
+	if( !stream || memcmp( pod_name, "SBlaster", sizeof("SBlaster") ) ) {
 		stream.clear( std::istream::failbit | std::istream::badbit );
 		return;
 	}
@@ -4870,12 +4994,17 @@ void POD_Load_Sblaster( std::istream& stream )
 	//************************************************
 	//************************************************
 
-	uint8_t dma_idx;
-	MixerChannel *mixer_old;
-
-
-	// save static ptr
-	mixer_old = sb[ci].chan;
+	uint8_t dma_idx = 0xff;
+    MixerChannel *mixer_old[MAX_CARDS];
+    DmaChannel *dma_old[MAX_CARDS];
+    for (size_t card = 0; card < MAX_CARDS; ++card) {
+        if (card && (test[card] || sb[card].chan || sb[card].dma.chan)) {
+            stream.setstate(std::ios::failbit);
+            return;
+        }
+        mixer_old[card] = sb[card].chan;
+        dma_old[card] = sb[card].dma.chan;
+    }
 
 	//*******************************************
 	//*******************************************
@@ -4891,16 +5020,35 @@ void POD_Load_Sblaster( std::istream& stream )
 	//*******************************************
 	//*******************************************
 
-	sb[ci].dma.chan = NULL;
-	if( dma_idx != 0xff ) sb[ci].dma.chan = GetDMAChannel(dma_idx);
+    // Even a short read must not leave any imported host pointers installed.
+    for (size_t card = 0; card < MAX_CARDS; ++card) {
+        sb[card].chan = mixer_old[card];
+        sb[card].dma.chan = dma_old[card];
+    }
+    if (!stream || (dma_idx != 0xff && dma_idx >= 8)) {
+        stream.setstate(std::ios::failbit);
+        return;
+    }
+    sb[ci].dma.chan = dma_idx == 0xff ? nullptr : GetDMAChannel(dma_idx);
+    if (dma_idx != 0xff && !sb[ci].dma.chan) {
+        stream.setstate(std::ios::failbit);
+        return;
+    }
 
 	//*******************************************
 	//*******************************************
 	//*******************************************
 
 	// restore static ptr
-	sb[ci].chan = mixer_old;
+	sb[ci].chan = mixer_old[ci];
 
 
 	sb[ci].chan->LoadState(stream);
+}
+
+// Stable strict IO02 handler identities; no native pointers enter archive.
+void IO_CheckpointRegistry_src_hardware_sblaster_cpp(std::vector<std::pair<IO_ReadHandler*,uint16_t>> &reads,
+        std::vector<std::pair<IO_WriteHandler*,uint16_t>> &writes) {
+    reads.push_back({read_sb<0>,20});
+    writes.push_back({write_sb<0>,22});
 }

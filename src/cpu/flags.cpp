@@ -1210,6 +1210,41 @@ void DestroyConditionFlags(void) {
 #endif
 
 // save state support
+// Preserve deferred arithmetic without materializing flags during capture.
+// Safe-boundary observation uses this owner's exact materialization semantics
+// (including undefined flag preservation), then restores its native lazy state.
+// No callbacks, allocations, guest execution or publication occur inside.
+uint32_t CPU_InspectFlags() {
+    const auto saved_lazy=lflags;const auto saved_flags=reg_flags;
+    const auto value=FillFlags();
+    lflags=saved_lazy;reg_flags=saved_flags;
+    return uint32_t(value);
+}
+
+bool CPU_FlagsLogicalBytes(std::string &bytes,bool install,bool encode,std::function<bool()> *prepared) {
+    auto staged=lflags;std::string out="LF01";size_t at=4;bool ok=true;
+    if(!encode&&(bytes.size()<4||bytes.compare(0,4,"LF01")))return false;
+    auto field=[&](auto &value,unsigned width,uint32_t maximum){
+        if(encode&&uint64_t(value)>maximum)ok=false;
+        uint32_t n=encode?uint32_t(value):0;
+        if(encode){for(unsigned j=0;j<width;++j)out.push_back(char(n>>(8*j)));}
+        else {if(at>bytes.size()||width>bytes.size()-at){ok=false;return;}
+            for(unsigned j=0;j<width;++j)n|=uint32_t(static_cast<unsigned char>(bytes[at++]))<<(8*j);}
+        if(n>maximum)ok=false;
+        if(!encode)value=static_cast<typename std::remove_reference<decltype(value)>::type>(n);
+    };
+    field(staged.var1.dword[DW_INDEX],4,UINT32_MAX);
+    field(staged.var2.dword[DW_INDEX],4,UINT32_MAX);
+    field(staged.res.dword[DW_INDEX],4,UINT32_MAX);
+    field(staged.type,1,t_LASTFLAG-1);field(staged.prev_type,1,t_LASTFLAG-1);
+    field(staged.oldcf,1,255);
+    if(!ok||(!encode&&at!=bytes.size()))return false;
+    if(encode)bytes.swap(out);
+    else if(prepared)*prepared=[staged](){lflags=staged;return true;};
+    else if(install)lflags=staged;
+    return true;
+}
+
 void POD_Save_CPU_Flags( std::ostream& stream )
 {
 	// - pure data

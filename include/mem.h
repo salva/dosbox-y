@@ -20,6 +20,7 @@
 #define DOSBOX_MEM_H
 
 #include "dosbox.h"
+#include <vector>
 
 #include "byteorder.h"
 
@@ -364,5 +365,140 @@ uint32_t MEM_get_address_bits();
 uint32_t MEM_get_address_bits4GB();
 
 void MEM_ResetPageHandler_Unmapped(Bitu phys_page, Bitu pages);
+// Internal logical RAM frame only, not complete strict Memory qualification.
+bool MEM_CheckpointCaptureRam(std::string &out);
+// Bounded observational physical RAM read: no handler calls, MMIO or aliasing.
+bool MEM_InspectPhysicalRam(uint32_t address,uint32_t length,uint8_t *out);
+// Internal stopped-lease A20 state; configuration matched, TLB cleared on apply.
+bool MEM_CheckpointCaptureA20(std::string &out);
+// Native allocator graph only; stopped lease, validation can allocate scratch.
+bool MEM_CheckpointCaptureAllocator(std::string &out);
+// Immutable completed Memory record vs composed owner allocator child.
+bool MEM_CheckpointMatchAllocatorBytes(const std::string &,const std::string &);
+// LFB/MMIO range compatibility only; does not restore BARs or callout state.
+bool MEM_CheckpointCaptureLfb(std::string &out);
+bool MEM_CheckpointMatchLfb(const std::string &bytes);
+class PageHandler;
+class MEM_CalloutObject;
+class MEM_CheckpointHandlerStage {
+    friend bool MEM_CheckpointPrepareHandlers(const std::string &,MEM_CheckpointHandlerStage &);
+    friend bool MEM_CheckpointCommitHandlers(MEM_CheckpointHandlerStage &);
+    friend bool MEM_CheckpointHandlersCurrent(const MEM_CheckpointHandlerStage &);
+    std::vector<PageHandler*> handlers,registry;
+    std::vector<Bitu> flags;
+    std::string lfb,callouts;
+    std::vector<PageHandler*(*)(MEM_CalloutObject&,Bitu)> callbacks;
+    PageHandler **owner=nullptr;
+public:
+    MEM_CheckpointHandlerStage()=default;
+    MEM_CheckpointHandlerStage(const MEM_CheckpointHandlerStage &)=delete;
+    MEM_CheckpointHandlerStage &operator=(const MEM_CheckpointHandlerStage &)=delete;
+};
+bool MEM_CheckpointCaptureHandlers(std::string &out);
+bool MEM_CheckpointPrepareHandlers(const std::string &bytes,MEM_CheckpointHandlerStage &stage);
+bool MEM_CheckpointCommitHandlers(MEM_CheckpointHandlerStage &stage);
+// One-use validated allocator stage, no allocations or graph reparse at commit.
+class MEM_CheckpointAllocatorStage {
+    friend bool MEM_CheckpointPrepareAllocator(const std::string &,MEM_CheckpointAllocatorStage &);
+    friend bool MEM_CheckpointCommitAllocator(MEM_CheckpointAllocatorStage &);
+    friend bool MEM_CheckpointAllocatorCurrent(const MEM_CheckpointAllocatorStage &);
+    std::vector<MemHandle> links;
+    MemHandle *owner=nullptr;
+    size_t reported=0;
+    bool hole=false;
+public:
+    // Read-only query of the saved, validated graph, never destination live links.
+    bool MatchesContiguousAllocation(int32_t head,uint64_t kilobytes) const;
+    // Exact nonempty saved allocation, including noncontiguous EMS chains.
+    // Rejects interior heads and premature/extra links; performs no allocation.
+    bool MatchesAllocationPages(int32_t head,uint64_t pages) const;
+
+    MEM_CheckpointAllocatorStage()=default;
+    MEM_CheckpointAllocatorStage(const MEM_CheckpointAllocatorStage &)=delete;
+    MEM_CheckpointAllocatorStage &operator=(const MEM_CheckpointAllocatorStage &)=delete;
+};
+bool MEM_CheckpointPrepareAllocator(const std::string &bytes,MEM_CheckpointAllocatorStage &stage);
+bool MEM_CheckpointCommitAllocator(MEM_CheckpointAllocatorStage &stage);
+bool MEM_CheckpointInstallAllocator(const std::string &bytes,bool apply);
+// Joined native Memory preparation, not a qualified whole-profile archive.
+class MEM_CheckpointStage {
+    friend bool MEM_CheckpointPrepare(const std::string &,const std::string &,const std::string &,const std::string &,const std::string &,MEM_CheckpointStage &);
+    friend bool MEM_CheckpointCommit(MEM_CheckpointStage &);
+    friend bool MEM_CheckpointPrepareBorrowed(const uint8_t *,size_t,const std::string &,const std::string &,const std::string &,const std::string &,MEM_CheckpointStage &);
+    MEM_CheckpointAllocatorStage allocator;
+    MEM_CheckpointHandlerStage handlers;
+    std::string ram,a20,lfb;
+    uint8_t *backing=nullptr;
+    const uint8_t *borrowed_ram=nullptr;size_t borrowed_size=0;
+public:
+    MEM_CheckpointStage()=default;
+    void Discard() noexcept {backing=nullptr;}
+    MEM_CheckpointStage(const MEM_CheckpointStage &)=delete;
+    MEM_CheckpointStage &operator=(const MEM_CheckpointStage &)=delete;
+};
+bool MEM_CheckpointPrepare(const std::string &ram,const std::string &a20,
+        const std::string &allocator,const std::string &handlers,
+        const std::string &lfb,MEM_CheckpointStage &stage);
+// Caller retains immutable RAM span until commit/discard; stopped lease required.
+bool MEM_CheckpointPrepareBorrowed(const uint8_t *ram,size_t size,
+        const std::string &a20,const std::string &allocator,const std::string &handlers,
+        const std::string &lfb,MEM_CheckpointStage &stage);
+bool MEM_CheckpointCommit(MEM_CheckpointStage &stage);
+// DOS-owner admission joins its saved coordinates to the exact Memory RAM frame.
+// Does not commit DOS or certify complete archive/profile readiness.
+bool DOS_CheckpointPrepareMemory(const std::string &nested,uint16_t info_segment,
+        const std::string &ram,const std::string &a20,const std::string &allocator,
+        const std::string &handlers,const std::string &lfb,MEM_CheckpointStage &stage);
+
+
+bool MEM_CheckpointInstallA20(const std::string &bytes,bool apply);
+// Stopped lease; apply only after complete cross-component preflight.
+// Restores backing bytes only, preserving allocation/native owner identity.
+bool MEM_CheckpointInstallRam(const std::string &frame,bool apply);
+bool MEM_CheckpointDecodeRam(const std::string &frame,const uint8_t *&ram,size_t &size);
+
+
+// Synchronous joined native restore; stopped lease required, not full profile.
+bool DOS_CheckpointRestoreMemory(const std::string &nested,uint16_t info_segment,
+        const std::string &ram,const std::string &a20,const std::string &allocator,
+        const std::string &handlers,const std::string &lfb);
+
+// Completed logical DOS/Memory payload only; no whole-profile qualification.
+bool DOS_CheckpointCaptureMemory(uint16_t info_segment,std::string &out);
+bool DOS_CheckpointRestoreMemoryBytes(const std::string &bytes);
+// Strict adapter: Memory must already match; never installs RAM/mappings.
+bool DOS_CheckpointRestoreOwnersBytes(const std::string &bytes);
+std::unique_ptr<SaveState::FileInstallStage> DOS_CheckpointPrepareOwnersBytes(const std::string &bytes);
+bool DOS_CheckpointValidateMemoryBytes(const std::string &bytes);
+
+// Logical callback routing compatibility only; unknown callback owners deny.
+bool MEM_CheckpointCaptureRouting(std::string &out);
+bool MEM_CheckpointMatchRouting(const std::string &bytes);
+
+// Pure immutable cross-component equality; does not qualify native owners.
+bool MEM_CheckpointMatchRamBytes(const std::string &bytes,const uint8_t *ram,size_t size,
+        const std::string &a20,const std::string &allocator,const std::string &handlers,
+        const std::string &lfb,const std::string &routing);
+bool MEM_CheckpointMatchBytes(const std::string &bytes,const std::string &ram,
+        const std::string &a20,const std::string &allocator,const std::string &handlers,
+        const std::string &lfb,const std::string &routing);
+bool DOS_CheckpointMatchMemoryBytes(const std::string &dos_bytes,const std::string &memory_bytes);
+// Internal standalone logical Memory frame; not profile qualification.
+// Borrowed backing span: caller retains immutable aggregate through this call.
+// Installed-owner equality only, allocation-free after complete payload/native
+// preparation. Caller must preflight graph validity; this is not a decoder or
+// standalone readiness validator. Does not install or normalize any state.
+bool MEM_CheckpointMatchesInstalledRam(const uint8_t *ram,size_t size,
+        const std::string &a20,const std::string &allocator,const std::string &handlers,
+        const std::string &lfb,const std::string &routing);
+bool MEM_CheckpointMatchesInstalled(const std::string &ram,const std::string &a20,
+        const std::string &allocator,const std::string &handlers,
+        const std::string &lfb,const std::string &routing);
+bool MEM_CheckpointCaptureBytes(std::string &out);
+bool MEM_CheckpointValidateBytes(const std::string &bytes);
+// Retains decoded allocator/handler preparation and owns saved RAM until commit.
+// Effect-free preparation; one-use MEM_CheckpointCommit consumes the stage.
+bool MEM_CheckpointPrepareBytes(const std::string &bytes,MEM_CheckpointStage &stage);
+bool MEM_CheckpointRestoreBytes(const std::string &bytes);
 
 #endif

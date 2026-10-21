@@ -1,3 +1,5 @@
+#include <vector>
+#include <utility>
 /*
  *  Copyright (C) 2002-2021  The DOSBox Team
  *
@@ -20,7 +22,8 @@
 #include <cassert>
 #include <cmath>
 #include <cstdint>
-
+#include <limits>
+#include <type_traits>
 #include "dosbox.h"
 #include "inout.h"
 #include "logging.h"
@@ -976,6 +979,10 @@ static void write_p43(Bitu /*port*/,Bitu val,Bitu /*iolen*/) {
 //                                         |
 //        inverse of bit 3 of port 37h ----+
 //          (bit 3 is inhibit)
+bool TIMER_CheckpointGate2Matches(bool gate) {
+    return machine==MCH_VGA && !speaker_clock_lock_on && pit[2].gate==gate;
+}
+
 void TIMER_SetGate2(bool in) {
     unsigned int speaker_pit = IS_PC98_ARCH ? 1 : 2;
     pit[speaker_pit].track_time(PIC_FullIndex());
@@ -1281,5 +1288,145 @@ public:
         registerPOD(pit);
         //registerPOD(gate2);
     }
+    uint32_t fileSchema() const override {return 1;}
+    bool describeFileMachine(SaveState::FileMachineDescription &description) const override {
+        if(!profile())return false;
+        SaveState::FileMachineOwner owner;
+        owner.instance="pit0";owner.model="dosbox-x.ibm-8254";owner.model_schema=1;owner.hardware=true;
+        SaveState::FileMachineValue clock;
+        clock.name="clock_hz";clock.type=SaveState::FileMachineValue::Type::unsigned_integer;
+        clock.number=PIT_TICK_RATE;owner.configuration.push_back(clock);
+        SaveState::FileMachineValue lock;
+        lock.name="speaker_clock_lock";lock.type=SaveState::FileMachineValue::Type::boolean;
+        lock.number=speaker_clock_lock_on;owner.configuration.push_back(lock);
+        description.owners.push_back(std::move(owner));
+        description.resources.push_back({"pit0","port",0x40,4});
+        description.links.push_back({"pit0","irq0","pic0"});
+        description.bindings.push_back({"pit0","IntTimer10","","pit0",1});
+        return true;
+    }
+
+    const char *fileStateRejection() const override {
+        if(!profile())return "pit_runtime_profile_mismatch";
+        std::string bytes;
+        if(!TIMER_LogicalBytes(bytes,false,true) || !TIMER_LogicalBytes(bytes,false,false))
+            return "pit_logical_state_rejected";
+        return "";
+    }
+    static bool profile() {
+        return machine==MCH_VGA && PIT_TICK_RATE==PIT_TICK_RATE_IBM && !speaker_clock_lock_on;
+    }
+    // Fixed little-endian integers and exact binary significand/exponent, not native struct padding,
+    // size_t, pointers or time rebasing. Clock owner must restore the same epoch.
+    static bool record(std::string &bytes,PIT_Block (&blocks)[3],bool &any,bool encode) {
+        size_t at=0;bool ok=true;
+        auto integer=[&](uint64_t &value,unsigned width) {
+            if(encode){for(unsigned j=0;j<width;++j)bytes.push_back(char(value>>(j*8)));}
+            else {if(at+width>bytes.size()){ok=false;return;}value=0;
+                for(unsigned j=0;j<width;++j)value|=uint64_t(static_cast<unsigned char>(bytes[at+j]))<<(j*8);at+=width;}
+        };
+        auto field=[&](auto &value,unsigned width,uint64_t maximum) {
+            uint64_t v=encode?uint64_t(value):0;integer(v,width);
+            if(v>maximum)ok=false;if(!encode)value=static_cast<typename std::remove_reference<decltype(value)>::type>(v);
+        };
+        auto real=[&](pic_tickindex_t &value) {
+            // Exact radix-two significand/exponent, including extended clocks.
+            constexpr int digits=std::numeric_limits<pic_tickindex_t>::digits;
+            static_assert(std::numeric_limits<pic_tickindex_t>::radix==2 && digits<=64,"PIT binary clock");
+            uint64_t significand=0,exponent=0;
+            if(encode) {
+                if(!std::isfinite(value) || value<0){ok=false;return;}
+                if(value!=0){int e=0;auto fraction=std::frexp(value,&e);
+                    if(e<=-32768 || e>32767){ok=false;return;}
+                    significand=uint64_t(std::ldexp(fraction,digits));exponent=uint64_t(e+32768);}
+            }
+            integer(significand,8);integer(exponent,2);
+            if(!encode) {
+                if(!significand){if(exponent)ok=false;value=0;}
+                else {if(!(significand & (uint64_t(1)<<(digits-1))) || !exponent)ok=false;
+                    value=std::ldexp(pic_tickindex_t(significand),int(exponent)-32768-digits);
+                    if(value==0 || !std::isfinite(value))ok=false;
+                    else {
+                        int canonical_exponent=0;
+                        const auto fraction=std::frexp(value,&canonical_exponent);
+                        if(uint64_t(std::ldexp(fraction,digits))!=significand ||
+                           canonical_exponent!=int(exponent)-32768)ok=false;
+                    }
+                }
+            }
+            if(!std::isfinite(value) || value<0)ok=false;
+        };
+        if(encode)bytes="PT01";
+        else {if(bytes.size()<4 || bytes.compare(0,4,"PT01"))return false;at=4;}
+        field(any,1,1);
+        for(auto &p:blocks) {
+            field(p.latched_timerstatus,1,255);field(p.latched_timerstatus_locked,1,1);
+            field(p.cntr,4,65536);field(p.cntr_cur,4,65536);
+            real(p.delay);real(p.start);real(p.now);
+            field(p.read_latch,2,65535);field(p.write_latch,2,65535);
+            field(p.mode,1,5);field(p.read_state,1,3);field(p.write_state,1,3);field(p.cycle_base,1,1);
+            field(p.bcd,1,1);field(p.go_read_latch,1,1);field(p.new_mode,1,1);
+            field(p.counterstatus_set,1,1);field(p.counting,1,1);field(p.update_count,1,1);
+            field(p.gate,1,1);field(p.output,1,1);
+            field(p.last_counter.counter,2,65535);field(p.last_counter.cycle,2,1);
+            if(!p.cntr_cur || (p.mode==2 && p.cntr_cur==1) || p.now<p.start)ok=false;
+        }
+        return ok && (encode || at==bytes.size());
+    }
+    bool validateFileBytes(const std::string &bytes) const override {
+        std::string copy=bytes;return TIMER_LogicalBytes(copy,false,false);
+    }
+    void getFileBytes(std::ostream &out) override {
+        std::string bytes;
+        if(!TIMER_LogicalBytes(bytes,false,true)){out.setstate(std::ios::failbit);return;}
+        out.write(bytes.data(),bytes.size());
+    }
+    bool installFileBytes(const std::string &bytes) override {
+        std::string copy=bytes;return TIMER_LogicalBytes(copy,true,false);
+    }
+    std::unique_ptr<SaveState::FileInstallStage> prepareFileInstall(const std::string &bytes) override {
+        struct Stage final : SaveState::FileInstallStage {
+            PIT_Block blocks[3];bool any=false,used=false;
+            bool commit() noexcept override {
+                if(used)return false;used=true;
+                if(!profile())return false;
+                for(unsigned i=0;i<3;++i)pit[i]=blocks[i];
+                pit_status_latch_read_anywhere=any;
+                return true;
+            }
+        };
+        auto stage=std::unique_ptr<Stage>(new Stage);
+        if(!profile())return {};
+        for(unsigned i=0;i<3;++i)stage->blocks[i]=pit[i];
+        stage->any=pit_status_latch_read_anywhere;
+        std::string copy=bytes;
+        if(!record(copy,stage->blocks,stage->any,false))return {};
+        return std::unique_ptr<SaveState::FileInstallStage>(stage.release());
+    }
+
 } dummy;
+}
+
+// Single owning codec for both component persistence and native owner composition.
+bool TIMER_LogicalBytes(std::string &bytes,bool install,bool encode) {
+    if(!SerializeTimer::profile())return false;
+    PIT_Block staged[3];
+    for(unsigned i=0;i<3;++i)staged[i]=pit[i];
+    bool any=pit_status_latch_read_anywhere;
+    std::string copy=encode?std::string():bytes;
+    if(!SerializeTimer::record(copy,staged,any,encode))return false;
+    if(encode)bytes.swap(copy);
+    else if(install){
+        for(unsigned i=0;i<3;++i)pit[i]=staged[i];
+        pit_status_latch_read_anywhere=any;
+    }
+    return true;
+}
+
+// Stable strict IO02 handler identities; no native pointers enter archive.
+void IO_CheckpointRegistry_src_hardware_timer_cpp(std::vector<std::pair<IO_ReadHandler*,uint16_t>> &reads,
+        std::vector<std::pair<IO_WriteHandler*,uint16_t>> &writes) {
+    reads.push_back({read_latch,22});
+    writes.push_back({write_p43,24});
+    writes.push_back({write_latch,25});
 }

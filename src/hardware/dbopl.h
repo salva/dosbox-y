@@ -17,6 +17,7 @@
  */
 
 #include "adlib.h"
+#include "mixer_logical.h"
 #include "dosbox.h"
 
 //Use 8 handlers based on a small logarithmic wavetable and an exponential table for volume
@@ -152,6 +153,7 @@ public:
 	Bits GetSample( Bits modulation );
 	Bits GetWave( Bitu index, Bitu vol );
 public:
+    bool LogicalBytes(std::string &bytes,bool install,bool encode);
 	Operator();
 };
 
@@ -188,6 +190,7 @@ struct Channel {
 	//Generate blocks of data in specific modes
 	template<SynthMode mode>
 	Channel* BlockTemplate( Chip* chip, uint32_t samples, int32_t* output );
+    bool LogicalBytes(std::string &bytes,bool install,bool encode);
 	Channel();
 };
 
@@ -245,11 +248,15 @@ struct Chip {
 	void Generate( uint32_t samples );
 	void Setup( uint32_t rate );
 
+    bool LogicalBytes(std::string &bytes,bool install,bool encode);
 	Chip( bool opl3Mode );
 };
 
 struct Handler : public Adlib::Handler {
 	DBOPL::Chip chip;
+    bool ChannelLogicalBytes(MixerChannel &channel,std::string &bytes,bool install,bool encode) override;
+    bool PrepareChannelLogicalBytes(MixerChannel &,const std::string &,std::function<bool()> &) override;
+    bool StageChannelLogicalBytes(MixerChannel &,std::string &,bool,bool,std::function<bool()> *);
 	uint32_t WriteAddr( uint32_t port, uint8_t val ) override;
 	void WriteReg( uint32_t addr, uint8_t val ) override;
 	void Generate( MixerChannel* chan, Bitu samples ) override;

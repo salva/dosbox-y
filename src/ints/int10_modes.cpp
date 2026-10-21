@@ -2747,6 +2747,38 @@ VideoModeBlock ModeList_DOSV_SXGA_24_S3[]={
 { 0x70  ,M_LIN4   ,1280,1024,106 ,42 ,12,24 ,1 ,0xA0000 ,0x10000,212 ,1066,160,1024,0, 0},
 };
 
+#include "int10_mode_tables_record.h"
+
+bool INT10_ModeTablesLogicalBytes(std::string &bytes,bool install,bool encode,std::function<bool()> *prepared=nullptr) {
+    // Explicit schema order, independent of native addresses and linker layout.
+    // Include sentinel entries: edits and future lookup behavior are logical state.
+    const INT10_ModeTable tables[]={
+        {ModeList_VGA,sizeof(ModeList_VGA)/sizeof(ModeList_VGA[0]),true},
+        {ModeList_VGA_Text_200lines,sizeof(ModeList_VGA_Text_200lines)/sizeof(ModeList_VGA_Text_200lines[0])},
+        {ModeList_VGA_Text_350lines,sizeof(ModeList_VGA_Text_350lines)/sizeof(ModeList_VGA_Text_350lines[0])},
+        {ModeList_VGA_Tseng,sizeof(ModeList_VGA_Tseng)/sizeof(ModeList_VGA_Tseng[0]),true},
+        {ModeList_VGA_Paradise,sizeof(ModeList_VGA_Paradise)/sizeof(ModeList_VGA_Paradise[0]),true},
+        {ModeList_EGA_200,sizeof(ModeList_EGA_200)/sizeof(ModeList_EGA_200[0]),true},
+        {ModeList_EGA,sizeof(ModeList_EGA)/sizeof(ModeList_EGA[0]),true},
+        {ModeList_JEGA,sizeof(ModeList_JEGA)/sizeof(ModeList_JEGA[0])},
+        {ModeList_OTHER,sizeof(ModeList_OTHER)/sizeof(ModeList_OTHER[0]),true},
+        {ModeList_MCGA,sizeof(ModeList_MCGA)/sizeof(ModeList_MCGA[0]),true},
+        {ModeList_DOSV,sizeof(ModeList_DOSV)/sizeof(ModeList_DOSV[0])},
+        {ModeList_DOSV_SVGA,sizeof(ModeList_DOSV_SVGA)/sizeof(ModeList_DOSV_SVGA[0])},
+        {ModeList_DOSV_XGA,sizeof(ModeList_DOSV_XGA)/sizeof(ModeList_DOSV_XGA[0])},
+        {ModeList_DOSV_XGA_24,sizeof(ModeList_DOSV_XGA_24)/sizeof(ModeList_DOSV_XGA_24[0])},
+        {ModeList_DOSV_SXGA,sizeof(ModeList_DOSV_SXGA)/sizeof(ModeList_DOSV_SXGA[0])},
+        {ModeList_DOSV_SXGA_24,sizeof(ModeList_DOSV_SXGA_24)/sizeof(ModeList_DOSV_SXGA_24[0])},
+        {ModeList_DOSV_XGA_S3,sizeof(ModeList_DOSV_XGA_S3)/sizeof(ModeList_DOSV_XGA_S3[0])},
+        {ModeList_DOSV_XGA_24_S3,sizeof(ModeList_DOSV_XGA_24_S3)/sizeof(ModeList_DOSV_XGA_24_S3[0])},
+        {ModeList_DOSV_SXGA_S3,sizeof(ModeList_DOSV_SXGA_S3)/sizeof(ModeList_DOSV_SXGA_S3[0])},
+        {ModeList_DOSV_SXGA_24_S3,sizeof(ModeList_DOSV_SXGA_24_S3)/sizeof(ModeList_DOSV_SXGA_24_S3[0])},
+        {&Hercules_Mode,1},{&PC98_Mode,1}
+    };
+    return INT10_ModeTablesRecord(bytes,install,encode,tables,
+        sizeof(tables)/sizeof(tables[0]),CurMode,prepared);
+}
+
 static VideoModeBlock *ModeListVtext[] = {
 	ModeList_DOSV,
 	ModeList_DOSV,

@@ -5941,12 +5941,120 @@ extern void POD_Load_DOS_Memory( std::istream& stream );
 extern void POD_Load_DOS_Mscdex( std::istream& stream );
 extern void POD_Load_DOS_Tables( std::istream& stream );
 
+static bool DOS_CheckpointZeroAllocationPolicy();
+extern bool MSCDEX_CheckpointDeviceName(std::string &);
 namespace
 {
 	class SerializeDos : public SerializeGlobalPOD
 	{
 		public:
 			SerializeDos() : SerializeGlobalPOD("Dos") { }
+
+            uint32_t fileSchema() const override {return 8;} // DMJH + DRI7 device identity
+            bool describeFileMachine(SaveState::FileMachineDescription &description) const override {
+                if(dos_kernel_disabled)return false;
+                SaveState::FileMachineOwner owner;
+                owner.instance="dos0";owner.model="dosbox-x.builtin-dos";
+                owner.model_schema=4;owner.hardware=false;
+                auto number=[&](const char *name,uint64_t n) {
+                    SaveState::FileMachineValue value;value.name=name;
+                    value.type=SaveState::FileMachineValue::Type::unsigned_integer;value.number=n;
+                    owner.configuration.push_back(value);
+                };
+                auto policy=[&](const char *name,bool n) {
+                    SaveState::FileMachineValue value;value.name=name;
+                    value.type=SaveState::FileMachineValue::Type::boolean;value.number=n;
+                    owner.configuration.push_back(value);
+                };
+                number("version_major",dos.version.major);number("version_minor",dos.version.minor);
+                number("version_revision",dos.version.revision);
+                policy("lfn",uselfn);policy("host_clock_sync",sync_time);
+                policy("kernel_in_hma",dos_in_hma);policy("umb_allocation",dos_umb);
+                number("hma_initial_free",uint32_t(dos_initial_hma_free));
+                policy("jdosv",dos.set_jdosv_enabled);policy("kdosv",dos.set_kdosv_enabled);
+                policy("pdosv",dos.set_pdosv_enabled);policy("tdosv",dos.set_tdosv_enabled);
+                policy("j3100",dos.set_j3100_enabled);
+                policy("freed_mcb_resize",freed_mcb_allocate_on_resize);
+                policy("repair_psp_mcb",auto_repair_dos_psp_mcb_corruption);
+                policy("zero_allocation",DOS_CheckpointZeroAllocationPolicy());
+                policy("console_int16",dos_con_use_int16_to_detect_input);
+                std::string mscdex_name;
+                if(!MSCDEX_CheckpointDeviceName(mscdex_name))return false;
+                SaveState::FileMachineValue mscdex_value;
+                mscdex_value.name="mscdex_device_name";
+                mscdex_value.type=SaveState::FileMachineValue::Type::text;
+                mscdex_value.text=mscdex_name;
+                owner.configuration.push_back(std::move(mscdex_value));
+                std::sort(owner.configuration.begin(),owner.configuration.end(),
+                    [](const SaveState::FileMachineValue &a,const SaveState::FileMachineValue &b){return a.name<b.name;});
+                description.owners.push_back(std::move(owner));
+                description.links.push_back({"dos0","memory","memory0"});
+                description.bindings.push_back({"dos0","Dos","","dos0",8});
+                // Only authoritative OS slots of DMJH: its RAM/mapping
+                // witnesses are compared with Memory, not installed by DOS.
+                for(const char *path:{"nested","globals","virtual_inventory","device_registry","multiplex"})
+                    description.bindings.push_back({"dos0","Dos",path,"dos0",8});
+                // DN19 fixed/length-bounded logical children. SDA is a
+                // cross-validated table/callstate relationship, not a separate
+                // payload slot or an independent installer.
+                for(const char *path:{"nested.strategy","nested.tables","nested.mscdex",
+                    "nested.console","nested.searches","nested.files","nested.drives",
+                    "nested.patterns","nested.routing","nested.lfn_bindings",
+                    "nested.memory_geometry","nested.table_pointers","nested.country","nested.callstate"})
+                    description.bindings.push_back({"dos0","Dos",path,"dos0",8});
+                // DMJF retains overlapping RAM/mapping witnesses, but Memory
+                // remains sole installer. DOS installs only its own logical OS.
+                return true;
+            }
+
+            const char *fileCaptureRetentionRejection() const override {
+        return (dos_kernel_disabled || uselfn || sync_time)?"dos_runtime_profile_mismatch":"";
+    }
+    const char *fileStateRejection() const override {
+                // Selected builtin DOS. HMA/UMB placement flags are logical
+                // state, not evidence that XMS/EMS services are enabled.
+                if(dos_kernel_disabled || uselfn || sync_time)
+                    return "dos_runtime_profile_mismatch";
+                std::string bytes;
+                const auto info=uint16_t(dos_infoblock.GetPointer()>>16);
+                if(!DOS_CheckpointCaptureMemory(info,bytes) || !DOS_CheckpointValidateMemoryBytes(bytes))
+                    return "dos_logical_state_rejected";
+                return "";
+            }
+            void getFileBytes(std::ostream& stream) override {
+                // A failed destination cannot consume a new capture. In
+                // particular, do not allocate/copy guest RAM after output loss.
+                if(!stream)return;
+                // Complete and preflight the joined logical payload before any
+                // output. Readiness remains denied until whole-owner coverage
+                // is qualified; never fall back to the legacy POD serializer.
+                std::string bytes;
+                const auto info=uint16_t(dos_infoblock.GetPointer()>>16);
+                if(!DOS_CheckpointCaptureMemory(info,bytes)) {
+                    stream.setstate(std::ios::failbit);
+                    return;
+                }
+                stream.write(bytes.data(),std::streamsize(bytes.size()));
+            }
+            bool validateCapturedFiles(const std::map<std::string,std::string> &files) const override {
+                const auto dos=files.find("Dos"),memory=files.find("Memory");
+                return dos!=files.end() && memory!=files.end() &&
+                    DOS_CheckpointMatchMemoryBytes(dos->second,memory->second);
+            }
+            bool validateFileBytes(const std::string &bytes) const override {
+                return DOS_CheckpointValidateMemoryBytes(bytes);
+            }
+            std::unique_ptr<SaveState::FileInstallStage> prepareFileInstall(const std::string &bytes) override {
+                return DOS_CheckpointPrepareOwnersBytes(bytes);
+            }
+            bool installFileBytes(const std::string &bytes) override {
+                // The joined owner preflights both DOS and Memory before effects.
+                // Preserve post-effect exceptions: false must not disguise an
+                // invariant loss after Memory has already been installed.
+                return DOS_CheckpointRestoreOwnersBytes(bytes);
+            }
+
+
 
 		private:
 			void getBytes(std::ostream& stream) override
@@ -6035,4 +6143,155 @@ namespace
 				POD_Load_DOS_Tables(stream);
 			}
 	} dummy;
+}
+
+// Logical DOS call status and I/O policy, independent of guest RAM and native
+// struct layout. Configuration equality is necessary, not table qualification.
+// Kernel/allocator and codepage/country table contents remain dependencies.
+bool DOS_CheckpointInstallCallState(const std::string &bytes,bool apply) {
+    if(bytes.size()!=33 || bytes.compare(0,4,"DCS6") || dos_kernel_disabled || !dos.firstMCB)return false;
+    for(unsigned i=8;i<13;i++)if(static_cast<unsigned char>(bytes[i])>1)return false;
+    // Do not change configuration without restoring its dependent tables.
+    if(static_cast<unsigned char>(bytes[13])!=dos.version.major ||
+       static_cast<unsigned char>(bytes[14])!=dos.version.minor ||
+       static_cast<unsigned char>(bytes[15])!=dos.version.revision ||
+       (static_cast<unsigned char>(bytes[16]) |
+        (uint16_t(static_cast<unsigned char>(bytes[17]))<<8))!=dos.loaded_codepage ||
+       (static_cast<unsigned char>(bytes[18]) |
+        (uint16_t(static_cast<unsigned char>(bytes[19]))<<8))!=countryNo)return false;
+    // The chain itself belongs to captured guest RAM and still needs global
+    // preflight. Never silently install call state under another allocator root.
+    if((static_cast<unsigned char>(bytes[20]) |
+        (uint16_t(static_cast<unsigned char>(bytes[21]))<<8))!=dos.firstMCB)return false;
+    const unsigned selected=static_cast<unsigned char>(bytes[22]);
+    // Match DOS_SetDefaultDrive admission; A/B may be selected unmounted.
+    // SDA guest bytes are restored by the enclosing RAM owner, not this codec.
+    if(selected>=DOS_DRIVES || (selected>=2 && !Drives[selected]))return false;
+    const auto word=[&](size_t at) {
+        return static_cast<unsigned char>(bytes[at]) |
+            (uint16_t(static_cast<unsigned char>(bytes[at+1]))<<8);
+    };
+    // SDA is a guest-RAM owner, not a host object to relocate here. Match
+    // coordinates and require its whole configured span below the real-mode
+    // address boundary; contents/PSP/DTA consistency belong to RAM preflight.
+    if(!DOS_SDA_SEG || DOS_SDA_SEG_SIZE<0x1a ||
+       uint32_t(DOS_SDA_SEG)*16u+DOS_SDA_OFS+DOS_SDA_SEG_SIZE>0x100000u ||
+       word(23)!=DOS_SDA_SEG || word(25)!=DOS_SDA_OFS || word(27)!=DOS_SDA_SEG_SIZE)return false;
+    const unsigned year=word(29),month=static_cast<unsigned char>(bytes[31]),
+        day=static_cast<unsigned char>(bytes[32]);
+    // Match INT 21h AH=2Bh accepted calendar, including Gregorian centuries.
+    static const unsigned days[]={31,28,31,30,31,30,31,31,30,31,30,31};
+    if(year<1980 || year>9999 || month<1 || month>12)return false;
+    const unsigned limit=days[month-1]+(month==2 && year%4==0 && (year%100!=0 || year%400==0));
+    if(!day || day>limit)return false;
+    if(!apply)return true;
+    dos.date.year=static_cast<uint16_t>(year);dos.date.month=static_cast<uint8_t>(month);
+    dos.date.day=static_cast<uint8_t>(day);
+    dos.current_drive=static_cast<uint8_t>(selected);
+    dos.errorcode=static_cast<unsigned char>(bytes[4]) |
+        (uint16_t(static_cast<unsigned char>(bytes[5]))<<8);
+    dos.return_code=static_cast<unsigned char>(bytes[6]);
+    dos.return_mode=static_cast<unsigned char>(bytes[7]);
+    dos.verify=bytes[8]!=0;dos.breakcheck=bytes[9]!=0;dos.echo=bytes[10]!=0;
+    dos.direct_output=bytes[11]!=0;dos.internal_output=bytes[12]!=0;
+    return true;
+}
+
+bool DOS_CheckpointCaptureCallState(std::string &out) {
+    if(dos_kernel_disabled || !dos.firstMCB || dos.current_drive>=DOS_DRIVES ||
+       (dos.current_drive>=2 && !Drives[dos.current_drive]))return false;
+    std::string bytes("DCS6",4);
+    bytes.push_back(char(dos.errorcode&255));bytes.push_back(char(dos.errorcode>>8));
+    bytes.push_back(char(dos.return_code));bytes.push_back(char(dos.return_mode));
+    bytes.push_back(dos.verify?1:0);bytes.push_back(dos.breakcheck?1:0);
+    bytes.push_back(dos.echo?1:0);bytes.push_back(dos.direct_output?1:0);
+    bytes.push_back(dos.internal_output?1:0);
+    bytes.push_back(char(dos.version.major));bytes.push_back(char(dos.version.minor));
+    bytes.push_back(char(dos.version.revision));
+    bytes.push_back(char(dos.loaded_codepage&255));bytes.push_back(char(dos.loaded_codepage>>8));
+    bytes.push_back(char(countryNo&255));bytes.push_back(char(countryNo>>8));
+    bytes.push_back(char(dos.firstMCB&255));bytes.push_back(char(dos.firstMCB>>8));
+    bytes.push_back(char(dos.current_drive));
+    for(uint16_t value: {DOS_SDA_SEG,DOS_SDA_OFS,DOS_SDA_SEG_SIZE}) {
+        bytes.push_back(char(value&255));bytes.push_back(char(value>>8));
+    }
+    bytes.push_back(char(dos.date.year&255));bytes.push_back(char(dos.date.year>>8));
+    bytes.push_back(char(dos.date.month));bytes.push_back(char(dos.date.day));
+    if(!DOS_CheckpointInstallCallState(bytes,false))return false;
+    out.swap(bytes);return true;
+}
+
+// Logical global bytes used by the stopped DOS/Memory coordinator. This is
+// not whole-DOS qualification: configuration is matched, never switched.
+static bool DOS_CheckpointZeroAllocationPolicy() {
+#if !defined(OSFREE)
+    return dbg_zero_on_dos_allocmem;
+#else
+    // OSFREE has no conditional zeroing path in DOS_AllocateMemory.
+    return false;
+#endif
+}
+bool DOS_CheckpointInstallGlobals(const std::string &bytes,bool apply) {
+    if(bytes.size()!=37u+sizeof(dos_copybuf) || bytes.compare(0,4,"DGL9") ||
+       dos_kernel_disabled || bytes[4]!=char(uselfn?1:0) ||
+       static_cast<unsigned char>(bytes[5])>1 || bytes[6] || bytes[7])return false;
+    uint32_t saved_boot=0;for(unsigned i=0;i<4;i++)
+        saved_boot|=uint32_t(static_cast<unsigned char>(bytes[8+i]))<<(8*i);
+    if(saved_boot!=static_cast<uint32_t>(bootdrive))return false;
+    const bool modes[]={dos.set_jdosv_enabled,dos.set_kdosv_enabled,
+        dos.set_pdosv_enabled,dos.set_tdosv_enabled,dos.set_j3100_enabled};
+    for(unsigned i=0;i<5;i++)if(bytes[16+i]!=char(modes[i]?1:0))return false;
+    const uint16_t dcp=uint16_t(static_cast<unsigned char>(bytes[12])) |
+        (uint16_t(static_cast<unsigned char>(bytes[13]))<<8);
+    if(!dcp || dcp!=dos.dcp || bytes[14]!=char(DOS_Block::dcp_size_seg) || bytes[15] ||
+       uint32_t(dcp)*16u+DOS_Block::dcp_size_seg*16u>0x100000u)return false;
+    if(static_cast<unsigned char>(bytes[21])>1 ||
+       static_cast<unsigned char>(bytes[22])>1 ||
+       bytes[23]!=char(sync_time?1:0) || static_cast<unsigned char>(bytes[24])>1)return false;
+    // The same captured MCB graph must retain its next resize/repair rules.
+    // Match policy; do not repair RAM or switch configuration during preflight.
+    if(bytes[25]!=char(freed_mcb_allocate_on_resize?1:0) ||
+       bytes[26]!=char(auto_repair_dos_psp_mcb_corruption?1:0) ||
+       bytes[27]!=char(DOS_CheckpointZeroAllocationPolicy()?1:0) ||
+       bytes[28]!=char(dos_con_use_int16_to_detect_input?1:0))return false;
+    const auto word=[&](size_t at){uint32_t value=0;for(unsigned i=0;i<4;++i)
+        value|=uint32_t(static_cast<unsigned char>(bytes[at+i]))<<(8*i);return value;};
+    const uint32_t cursor=word(29);
+    const uint32_t initial_free=uint32_t(dos_initial_hma_free);
+    // The allocator advances monotonically from this resolved policy's start.
+    // A cursor inside physical HMA but before that start exposes reserved bytes.
+    if(initial_free>0x10000u || word(33)!=initial_free ||
+       (cursor && (cursor<0x10fff0u-initial_free || cursor>0x10fff0u)))return false;
+    // Zero is the uninitialized sentinel: never call the lazy allocator getter
+    // during capture/preflight, since that would itself advance logical state.
+    if(apply) {
+        dos_hma_allocator=cursor;
+        memcpy(dos_copybuf,bytes.data()+37,sizeof(dos_copybuf));
+        manualtime=bytes[24]!=0;
+        DOS_BreakFlag=bytes[21]!=0;DOS_BreakConioFlag=bytes[22]!=0;
+        dos.im_enable_flag=bytes[5]!=0;
+    }
+    return true;
+}
+bool DOS_CheckpointCaptureGlobals(std::string &out) {
+    if(dos_kernel_disabled)return false;
+    std::string bytes("DGL9",4);bytes.push_back(uselfn?1:0);
+    bytes.push_back(dos.im_enable_flag?1:0);bytes.append(2,'\0');
+    for(unsigned i=0;i<4;i++)bytes.push_back(char(static_cast<uint32_t>(bootdrive)>>(8*i)));
+    bytes.push_back(char(dos.dcp));bytes.push_back(char(dos.dcp>>8));
+    bytes.push_back(char(DOS_Block::dcp_size_seg));bytes.push_back(0);
+    for(bool mode: {dos.set_jdosv_enabled,dos.set_kdosv_enabled,
+        dos.set_pdosv_enabled,dos.set_tdosv_enabled,dos.set_j3100_enabled})
+        bytes.push_back(mode?1:0);
+    bytes.push_back(DOS_BreakFlag?1:0);bytes.push_back(DOS_BreakConioFlag?1:0);
+    bytes.push_back(sync_time?1:0);bytes.push_back(manualtime?1:0);
+    bytes.push_back(freed_mcb_allocate_on_resize?1:0);
+    bytes.push_back(auto_repair_dos_psp_mcb_corruption?1:0);
+    bytes.push_back(DOS_CheckpointZeroAllocationPolicy()?1:0);
+    bytes.push_back(dos_con_use_int16_to_detect_input?1:0);
+    for(uint32_t value:{dos_hma_allocator,uint32_t(dos_initial_hma_free)})
+        for(unsigned i=0;i<4;++i)bytes.push_back(char(value>>(8*i)));
+    bytes.append(reinterpret_cast<const char*>(dos_copybuf),sizeof(dos_copybuf));
+    if(!DOS_CheckpointInstallGlobals(bytes,false))return false;
+    out.swap(bytes);return true;
 }

@@ -3,6 +3,9 @@
 #ifndef DOSBOX_OUTPUT_SURFACE_H
 #define DOSBOX_OUTPUT_SURFACE_H
 
+#include <string>
+bool OUTPUT_SURFACE_LogicalBytes(std::string&,bool,bool,uint8_t*&,Bitu&,size_t=0,bool=true,Bitu * =nullptr);
+
 // output API
 void OUTPUT_SURFACE_Initialize();
 void OUTPUT_SURFACE_Select();

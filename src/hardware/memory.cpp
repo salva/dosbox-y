@@ -1,3 +1,5 @@
+#include <vector>
+#include <utility>
 /*
  *  Copyright (C) 2002-2021  The DOSBox Team
  *
@@ -50,6 +52,7 @@
 #include "glidedef.h"
 
 #include <string.h>
+#include <stdexcept>
 
 #if C_GAMELINK
 #include "../gamelink/gamelink.h"
@@ -760,6 +763,86 @@ void lfb_mem_cb_init() {
 
 /* TODO: At some point, this common code needs to be removed and the S3 emulation (or whatever else)
  *       needs to provide LFB and/or MMIO mapping. */
+// Fixed-width native route record. No S3 configuration-writer replay, pointers,
+// or callout allocation in import. Existing slots are a preflight prerequisite.
+bool MEM_LFBLogicalBytes(std::string &bytes,bool install,bool encode,
+                         PageHandler *linear,PageHandler *slow,PageHandler *mmio,size_t offset) {
+    PageHandler *const handlers[]={nullptr,linear,slow,mmio};
+    uint64_t starts[2]{},counts[2]{};uint8_t ids[2]{};
+    auto read=[&](unsigned i,Bitu start,Bitu count,PageHandler *handler){
+        if(!handler)return true;
+        for(uint8_t id=1;id<4;++id)if(handlers[id]==handler){
+            starts[i]=start;counts[i]=count;ids[i]=id;return true;
+        }
+        return false;
+    };
+    if(encode){
+        if((memory.lfb.handler && memory.lfb.end_page!=memory.lfb.start_page+memory.lfb.pages) ||
+           (memory.lfb_mmio.handler && memory.lfb_mmio.end_page!=memory.lfb_mmio.start_page+memory.lfb_mmio.pages))return false;
+        if(!read(0,memory.lfb.start_page,memory.lfb.pages,memory.lfb.handler) ||
+           !read(1,memory.lfb_mmio.start_page,memory.lfb_mmio.pages,memory.lfb_mmio.handler))return false;
+    }else{
+        if(offset>bytes.size() || bytes.size()-offset!=38 || bytes.compare(offset,4,"LF01"))return false;
+        for(unsigned r=0;r<2;++r){
+            const size_t off=offset+4+r*17;
+            for(unsigned b=0;b<8;++b){
+                starts[r]|=uint64_t(static_cast<unsigned char>(bytes[off+b]))<<(8*b);
+                counts[r]|=uint64_t(static_cast<unsigned char>(bytes[off+8+b]))<<(8*b);
+            }
+            ids[r]=static_cast<unsigned char>(bytes[off+16]);
+        }
+    }
+    Bitu masks[2]{};
+    for(unsigned r=0;r<2;++r){
+        if(!ids[r]){if(starts[r] || counts[r])return false;continue;}
+        if(ids[r]>3 || (r==0 ? ids[r]==3 : ids[r]!=3) ||
+           !handlers[ids[r]] || !starts[r] || !counts[r] ||
+           starts[r]>=0x100000ull || counts[r]>0x80000ull ||
+           starts[r]+counts[r]>0x100000ull)return false;
+        Bitu size=1;while(size<counts[r])size<<=1;
+        if(starts[r] & (size-1))return false;
+        masks[r]=MEMMASK_Combine(MEMMASK_FULL,MEMMASK_Range(size));
+    }
+    // The native callback gates MMIO behind an enabled linear route.
+    if(ids[1] && !ids[0])return false;
+    if(encode){
+        // Capture the consumed route, not merely the desired region fields.
+        // Missing/uninstalled/stale native callouts would make an LF01 golden
+        // claim a mapping that actual memory dispatch cannot reach.
+        MEM_CalloutObject *slots[]={MEM_GetCallout(lfb_mem_cb),MEM_GetCallout(lfb_mmio_cb)};
+        bool current=true;
+        for(unsigned r=0;r<2;++r){
+            const auto slot=slots[r];
+            if(ids[r])current=current && slot && slot->installed &&
+                slot->m_base==starts[r] && slot->mem_mask==masks[r] &&
+                slot->range_mask==(MEMMASK_FULL & ~masks[r]) &&
+                slot->alias_mask==MEMMASK_FULL && slot->m_handler==lfb_memio_cb;
+            else current=current && (!slot || !slot->installed);
+        }
+        for(auto slot:slots)MEM_PutCallout(slot);
+        if(!current)return false;
+        std::string out="LF01";
+        for(unsigned r=0;r<2;++r){
+            for(auto value:{starts[r],counts[r]})for(unsigned b=0;b<8;++b)out.push_back(char(value>>(8*b)));
+            out.push_back(char(ids[r]));
+        }
+        bytes.swap(out);return true;
+    }
+    MEM_CalloutObject *slots[]={MEM_GetCallout(lfb_mem_cb),MEM_GetCallout(lfb_mmio_cb)};
+    const bool ready=(!ids[0] || slots[0]) && (!ids[1] || slots[1]);
+    if(ready && install){
+        for(auto slot:slots)if(slot)slot->Uninstall();
+        memory.lfb.start_page=Bitu(starts[0]);memory.lfb.pages=Bitu(counts[0]);
+        memory.lfb.end_page=Bitu(starts[0]+counts[0]);memory.lfb.handler=handlers[ids[0]];
+        memory.lfb_mmio.start_page=Bitu(starts[1]);memory.lfb_mmio.pages=Bitu(counts[1]);
+        memory.lfb_mmio.end_page=Bitu(starts[1]+counts[1]);memory.lfb_mmio.handler=handlers[ids[1]];
+        for(unsigned r=0;r<2;++r)if(ids[r])slots[r]->Install(Bitu(starts[r]),masks[r],lfb_memio_cb);
+        PAGING_ClearTLB();
+    }
+    for(auto slot:slots)MEM_PutCallout(slot);
+    return ready;
+}
+
 void MEM_SetLFB(Bitu page, Bitu pages, PageHandler *handler, PageHandler *mmiohandler) {
     if (page == memory.lfb.start_page && memory.lfb.end_page == (page+pages) &&
         memory.lfb.pages == pages && memory.lfb.handler == handler &&
@@ -868,6 +951,18 @@ PageHandler * MEM_GetPageHandler(Bitu phys_page) {
 	}
 
 	return &illegal_page_handler;
+}
+
+bool MEM_InspectPhysicalRam(uint32_t address,uint32_t length,uint8_t *out) {
+    // Inspect the installed RAM mapping without resolving callouts, filling a
+    // TLB, applying A20 aliasing, or invoking arbitrary page read handlers.
+    if(!out || !MemBase || !length || length>4096 ||
+       uint64_t(address)+length>16u*1024u*1024u ||
+       uint64_t(address)+length>uint64_t(MEM_TotalPages())*MEM_PAGESIZE)return false;
+    const Bitu first=address/MEM_PAGESIZE,last=(address+length-1)/MEM_PAGESIZE;
+    for(Bitu page=first;page<=last;++page)
+        if(page>=memory.handler_pages || memory.phandlers[page]!=&ram_page_handler)return false;
+    memcpy(out,MemBase+address,length);return true;
 }
 
 void MEM_SetPageHandler(Bitu phys_page,Bitu pages,PageHandler * handler) {
@@ -2795,6 +2890,7 @@ void physdev_writed(const PhysPt64 addr,const uint32_t val) {
 
 //save state support
 extern void* VGA_PageHandler_Func[16];
+extern void* VGA_LogicalPageHandlers[1];
 
 void *Memory_PageHandler_table[] =
 {
@@ -2820,6 +2916,619 @@ void *Memory_PageHandler_table[] =
 	VGA_PageHandler_Func[15],
 };
 
+// Strict registry revision2 appends the actual top-of-address-space BIOS ROM
+// alias. Keep legacy POD registry/indices unchanged. Destination native owner
+// is resolved here; no handler object or pointer enters the archive.
+void *StrictMemory_PageHandler_table[] =
+{
+	NULL,
+	&ram_page_handler,
+	&rom_page_handler,
+
+	VGA_PageHandler_Func[0],
+	VGA_PageHandler_Func[1],
+	VGA_PageHandler_Func[2],
+	VGA_PageHandler_Func[3],
+	VGA_PageHandler_Func[4],
+	VGA_PageHandler_Func[5],
+	VGA_PageHandler_Func[6],
+	VGA_PageHandler_Func[7],
+	VGA_PageHandler_Func[8],
+	VGA_PageHandler_Func[9],
+	VGA_PageHandler_Func[10],
+	VGA_PageHandler_Func[11],
+	VGA_PageHandler_Func[12],
+	VGA_PageHandler_Func[13],
+	VGA_PageHandler_Func[14],
+	VGA_PageHandler_Func[15],
+    &rom_page_alias_handler,
+    // Chained VGA handler omitted by the legacy pointer registry. Preserve
+    // existing IDs; this handler is owned by the joined VGA aperture codec.
+    VGA_LogicalPageHandlers[0],
+};
+
+// Logical RAM frame for cross-component preflight. Not a complete Memory
+// component: page handlers, allocator and A20 state remain separate owners.
+// The stopped lease must cover capture; decode borrows immutable frame bytes.
+bool MEM_CheckpointDecodeRam(const std::string &frame,const uint8_t *&ram,size_t &size) {
+    if(frame.size()<12 || frame.compare(0,4,"RAM1"))return false;
+    uint64_t length=0;for(unsigned i=0;i<8;i++)
+        length|=uint64_t(static_cast<unsigned char>(frame[4+i]))<<(8*i);
+    if(!length || length%4096u || length!=frame.size()-12u)return false;
+    ram=reinterpret_cast<const uint8_t*>(frame.data()+12);
+    size=static_cast<size_t>(length);return true;
+}
+bool MEM_CheckpointCaptureRam(std::string &out) {
+    // RAM1 covers the low backing extent only. Extended backing above4GiB
+    // belongs to a separate native range and must not be silently omitted.
+    if(!MemBase || !memory.pages || memory.reported_pages_4gb || memory.pages>SIZE_MAX/4096u)return false;
+    const size_t size=size_t(memory.pages)*4096u;
+    if(MemSize<size)return false;
+    std::string frame("RAM1",4);
+    for(unsigned i=0;i<8;i++)frame.push_back(char(uint64_t(size)>>(8*i)));
+    frame.append(reinterpret_cast<const char*>(MemBase),size);
+    out.swap(frame);return true;
+}
+
+// Logical A20/native alias state. Configuration is matched, never restored.
+// Preserve active mask explicitly: fake/fast paths do not share one derivation.
+bool MEM_CheckpointInstallA20(const std::string &bytes,bool apply) {
+    if(bytes.size()!=23 || bytes.compare(0,4,"MA21"))return false;
+    auto word=[&](size_t at){uint32_t v=0;for(unsigned i=0;i<4;i++)
+        v|=uint32_t(static_cast<unsigned char>(bytes[at+i]))<<(8*i);return v;};
+    const auto byte=[&](size_t at){return static_cast<unsigned char>(bytes[at]);};
+    const uint32_t bits=word(4),mask=word(8),active=word(12);
+    const unsigned enabled=byte(16),port=byte(17);
+    if(bits!=memory.address_bits || mask!=memory.mem_alias_pagemask ||
+       byte(18)!=unsigned(a20_guest_changeable) || byte(19)!=unsigned(a20_fake_changeable) ||
+       byte(20)!=unsigned(a20_fast_changeable) || byte(21) || byte(22) ||
+       enabled>1 || (port&2u) || (active&~mask) || ((active^mask)&~0x100u) ||
+       (!a20_guest_changeable && !a20_fake_changeable && enabled!=unsigned(memory.a20.enabled)))return false;
+    if(apply) {
+        memory.a20.enabled=enabled!=0;memory.a20.controlport=uint8_t(port);
+        memory.mem_alias_pagemask_active=active;
+        PAGING_ClearTLB();
+    }
+    return true;
+}
+bool MEM_CheckpointCaptureA20(std::string &out) {
+    std::string bytes("MA21",4);
+    const auto word=[&](uint32_t v){for(unsigned i=0;i<4;i++)bytes.push_back(char(v>>(8*i)));};
+    word(memory.address_bits);word(memory.mem_alias_pagemask);word(memory.mem_alias_pagemask_active);
+    bytes.push_back(memory.a20.enabled?1:0);bytes.push_back(char(memory.a20.controlport));
+    bytes.push_back(a20_guest_changeable?1:0);bytes.push_back(a20_fake_changeable?1:0);
+    bytes.push_back(a20_fast_changeable?1:0);bytes.append(2,'\0');
+    if(!MEM_CheckpointInstallA20(bytes,false))return false;
+    out.swap(bytes);return true;
+}
+
+// Native EMS/XMS allocator graph, independent of guest RAM. No host pointers.
+// Dry-run may allocate validation scratch; mutation starts only after full graph
+// validation and retains the destination array. Caller owns the stopped lease.
+bool MEM_CheckpointPrepareAllocator(const std::string &bytes,MEM_CheckpointAllocatorStage &stage) {
+    stage.owner=nullptr;stage.links.clear();
+    if(bytes.size()<17 || bytes.compare(0,4,"MAL1") || !memory.mhandles ||
+       !memory.pages || memory.pages>UINT32_MAX || memory.reported_pages>memory.pages)return false;
+    const auto word=[&](size_t at){uint32_t v=0;for(unsigned i=0;i<4;i++)
+        v|=uint32_t(static_cast<unsigned char>(bytes[at+i]))<<(8*i);return v;};
+    const uint32_t pages=word(4),reported=word(8),start=word(12);
+    if(pages!=memory.pages || reported!=memory.reported_pages || start!=XMS_START ||
+       static_cast<unsigned char>(bytes[16])!=unsigned(isa_memory_hole_15mb) ||
+       pages>(SIZE_MAX-17u)/4u || bytes.size()!=17u+size_t(pages)*4u)return false;
+    const auto value=[&](size_t page){return word(17u+page*4u);};
+    std::vector<uint8_t> incoming(pages,0),color(pages,0);
+    for(size_t page=0;page<pages;page++) {
+        const uint32_t next=value(page);
+        const bool hole=isa_memory_hole_15mb && page>=0xf00u && page<=0xfffu;
+        if(hole) {if(next!=0x7fffffffu)return false;continue;}
+        if(page<start || page>=reported) {if(next)return false;continue;}
+        if(!next || next==UINT32_MAX)continue;
+        if(next<start || next>=reported || next==page ||
+           (isa_memory_hole_15mb && next>=0xf00u && next<=0xfffu) ||
+           !value(next) || incoming[next]++)return false;
+    }
+    // Out-degree <=1, in-degree <=1: coloring rejects cycles in linear time.
+    for(size_t page=start;page<reported;page++) {
+        size_t at=page;
+        while(at<reported && !color[at] && value(at) && value(at)!=0x7fffffffu) {
+            color[at]=1;const uint32_t next=value(at);
+            if(next==UINT32_MAX) {at=reported;break;}
+            at=next;
+        }
+        if(at<reported && color[at]==1)return false;
+        at=page;
+        while(at<reported && color[at]==1) {
+            color[at]=2;const uint32_t next=value(at);
+            if(next==UINT32_MAX)break;
+            at=next;
+        }
+    }
+    std::vector<MemHandle> links(pages);
+    for(size_t page=0;page<pages;page++) {
+        const uint32_t next=value(page);
+        links[page]=next==UINT32_MAX?MemHandle(-1):MemHandle(next);
+    }
+    stage.links.swap(links);stage.owner=memory.mhandles;
+    stage.reported=reported;stage.hole=isa_memory_hole_15mb;return true;
+}
+bool MEM_CheckpointAllocatorStage::MatchesAllocationPages(int32_t head,uint64_t pages) const {
+    if(!owner || links.empty() || reported>links.size() || !pages || pages>reported ||
+       head<int32_t(XMS_START) || uint64_t(head)>=reported)return false;
+    // A saved handle owns a whole chain, never a suffix of another allocation.
+    for(size_t page=0;page<links.size();++page)if(links[page]==head)return false;
+    int32_t at=head;
+    for(uint64_t i=0;i<pages;++i) {
+        if(at<int32_t(XMS_START) || uint64_t(at)>=reported ||
+           (hole && at>=0xf00 && at<=0xfff))return false;
+        const auto next=links[size_t(at)];
+        if(i+1==pages)return next==MemHandle(-1);
+        if(next<=0 || uint64_t(next)>=reported)return false;
+        at=int32_t(next);
+    }
+    return false;
+}
+
+bool MEM_CheckpointAllocatorStage::MatchesContiguousAllocation(int32_t head,uint64_t kilobytes) const {
+    if(!owner || links.empty() || reported>links.size())return false;
+    // Zero-size XMS allocations do not reserve a chain. They can remember a
+    // free page later used elsewhere, or zero/-1 after allocation/resize.
+    if(!kilobytes)return head==-1 || head==0 ||
+        (head>=int32_t(XMS_START) && uint64_t(head)<reported);
+    const uint64_t pages=kilobytes/4+(kilobytes%4!=0);
+    if(head<int32_t(XMS_START) || uint64_t(head)>=reported || pages>reported-uint64_t(head))return false;
+    for(uint64_t i=0;i<pages;++i) {
+        const auto at=size_t(head)+size_t(i);
+        if(hole && at>=0xf00u && at<=0xfffu)return false;
+        if(links[at]!=(i+1==pages?MemHandle(-1):MemHandle(at+1)))return false;
+    }
+    // A handle must refer to a chain head, not the tail of another allocation.
+    for(size_t page=0;page<links.size();++page)if(links[page]==head)return false;
+    return true;
+}
+
+bool MEM_CheckpointAllocatorCurrent(const MEM_CheckpointAllocatorStage &stage) {
+    return stage.owner && stage.owner==memory.mhandles && stage.links.size()==memory.pages &&
+           stage.reported==memory.reported_pages && stage.hole==isa_memory_hole_15mb;
+}
+bool MEM_CheckpointCommitAllocator(MEM_CheckpointAllocatorStage &stage) {
+    const bool current=MEM_CheckpointAllocatorCurrent(stage);
+    auto *owner=stage.owner;stage.owner=nullptr; // every commit attempt consumes
+    if(!current)return false;
+    for(size_t page=0;page<stage.links.size();page++)owner[page]=stage.links[page];
+    return true;
+}
+bool MEM_CheckpointInstallAllocator(const std::string &bytes,bool apply) {
+    MEM_CheckpointAllocatorStage stage;
+    return MEM_CheckpointPrepareAllocator(bytes,stage) && (!apply || MEM_CheckpointCommitAllocator(stage));
+}
+bool MEM_CheckpointCaptureAllocator(std::string &out) {
+    if(!memory.mhandles || !memory.pages || memory.pages>UINT32_MAX ||
+       memory.reported_pages>memory.pages || memory.pages>(SIZE_MAX-17u)/4u)return false;
+    std::string bytes("MAL1",4);
+    const auto word=[&](uint32_t v){for(unsigned i=0;i<4;i++)bytes.push_back(char(v>>(8*i)));};
+    word(uint32_t(memory.pages));word(uint32_t(memory.reported_pages));word(XMS_START);
+    bytes.push_back(isa_memory_hole_15mb?1:0);
+    for(size_t page=0;page<memory.pages;page++)word(uint32_t(memory.mhandles[page]));
+    if(!MEM_CheckpointInstallAllocator(bytes,false))return false;
+    out.swap(bytes);return true;
+}
+
+// LFB/MMIO callback routing is outside the physical-handler cache. Until a
+// coordinated device BAR/callout restore exists, require exact native routing
+// compatibility instead of leaving changed ranges behind after cache restore.
+bool MEM_CheckpointCaptureLfb(std::string &out) {
+    const size_t registry_size=sizeof(StrictMemory_PageHandler_table)/sizeof(StrictMemory_PageHandler_table[0]);
+    std::string bytes("MLF1",4);
+    const auto word=[&](uint32_t v){for(unsigned i=0;i<4;i++)bytes.push_back(char(v>>(8*i)));};
+    const auto range=[&](const decltype(memory.lfb) &r) {
+        if(r.start_page>UINT32_MAX || r.end_page>UINT32_MAX || r.pages>UINT32_MAX ||
+           (r.handler ? (!r.pages || r.start_page>r.end_page || r.pages!=r.end_page-r.start_page)
+                      : (r.start_page || r.end_page || r.pages)))return false;
+        size_t id=0;while(id<registry_size && StrictMemory_PageHandler_table[id]!=r.handler)++id;
+        if(id>=registry_size || id>255)return false;
+        word(uint32_t(r.start_page));word(uint32_t(r.end_page));word(uint32_t(r.pages));
+        bytes.push_back(char(id));return true;
+    };
+    if(!range(memory.lfb))return false;
+    // Anonymous range structs are distinct C++ types: copy logical coordinates,
+    // not raw object bytes or pointers into the serialized record.
+    decltype(memory.lfb) mmio{};
+    mmio.start_page=memory.lfb_mmio.start_page;mmio.end_page=memory.lfb_mmio.end_page;
+    mmio.pages=memory.lfb_mmio.pages;mmio.handler=memory.lfb_mmio.handler;
+    if(!range(mmio))return false;
+    out.swap(bytes);return true;
+}
+bool MEM_CheckpointMatchLfb(const std::string &bytes) {
+    if(bytes.size()!=30 || bytes.compare(0,4,"MLF1"))return false;
+    const auto word=[&](size_t at){uint32_t v=0;for(unsigned i=0;i<4;i++)
+        v|=uint32_t(static_cast<unsigned char>(bytes[at+i]))<<(8*i);return v;};
+    const size_t registry_size=sizeof(StrictMemory_PageHandler_table)/sizeof(StrictMemory_PageHandler_table[0]);
+    const auto match=[&](size_t at,const decltype(memory.lfb) &r) {
+        const unsigned id=static_cast<unsigned char>(bytes[at+12]);
+        if(id>=registry_size || StrictMemory_PageHandler_table[id]!=r.handler ||
+           (id && !r.handler) ||
+           (r.handler ? (!r.pages || r.start_page>r.end_page || r.pages!=r.end_page-r.start_page)
+                      : (r.start_page || r.end_page || r.pages)))return false;
+        for(size_t earlier=0;earlier<id;earlier++)if(StrictMemory_PageHandler_table[earlier]==r.handler)return false;
+        return word(at)==r.start_page && word(at+4)==r.end_page && word(at+8)==r.pages;
+    };
+    decltype(memory.lfb) mmio{};
+    mmio.start_page=memory.lfb_mmio.start_page;mmio.end_page=memory.lfb_mmio.end_page;
+    mmio.pages=memory.lfb_mmio.pages;mmio.handler=memory.lfb_mmio.handler;
+    return match(4,memory.lfb) && match(17,mmio);
+}
+
+// Native preparation-to-commit binding only, NOT archive bytes or portable
+// callback IDs. Retain exact vector order/allocator cursors and every routing
+// field. No GetCallout/PutCallout changes counters while observing this state.
+static bool MEM_CheckpointBindCallouts(std::string *out,
+        std::vector<MEM_CalloutHandler*> *callbacks,const std::string *expected,
+        const std::vector<MEM_CalloutHandler*> *expected_callbacks) {
+    size_t offset=0,callback_index=0;
+    const auto word=[&](uint64_t value) {
+        for(unsigned i=0;i<8;i++,offset++) {
+            const char byte=char(value>>(8*i));
+            if(out)out->push_back(byte);
+            else if(offset>=expected->size() || (*expected)[offset]!=byte)return false;
+        }
+        return true;
+    };
+    if(!word(pcibus_enable) || !word(lfb_mem_cb) || !word(lfb_mmio_cb) ||
+       !word(enable_port92) || !word(allow_port_92_reset) ||
+       !word(memory.hw_next_assign) || !word(MEM_callouts_max))return false;
+    for(size_t type=0;type<MEM_callouts_max;type++) {
+        const auto &vec=MEM_callouts[type];
+        // Outstanding borrowed pointers make a stopped checkpoint inadmissible.
+        if(vec.getcounter || !word(vec.size()) || !word(vec.alloc_from))return false;
+        for(const auto &obj:vec) {
+            if(obj.getcounter || (obj.installed && (!obj.alloc || !obj.m_handler)) ||
+               !word(obj.alloc) || !word(obj.installed) || !word(obj.mem_mask) ||
+               !word(obj.range_mask) || !word(obj.alias_mask) || !word(obj.m_base))return false;
+            if(callbacks)callbacks->push_back(obj.m_handler);
+            else if(callback_index>=expected_callbacks->size() ||
+                    (*expected_callbacks)[callback_index]!=obj.m_handler)return false;
+            ++callback_index;
+        }
+    }
+    return out || (offset==expected->size() && callback_index==expected_callbacks->size());
+}
+
+// Portable logical compatibility for the currently supported memory callbacks.
+// This does not relocate BARs or reinstall callbacks. Unknown callback owners
+// deny; native addresses never enter captured bytes.
+extern bool VOODOO_CheckpointRoute(MEM_Callout_t);
+extern PageHandler* voodoo_lfb_memio_cb(MEM_CalloutObject &,Bitu);
+static bool MEM_CheckpointRouting(std::string *out,const std::string *expected) {
+    size_t at=0;
+    const auto byte=[&](uint8_t value) {
+        if(out)out->push_back(char(value));
+        else if(at>=expected->size() || static_cast<unsigned char>((*expected)[at])!=value)return false;
+        ++at;return true;
+    };
+    const auto word=[&](uint64_t value) {
+        for(unsigned i=0;i<8;i++)if(!byte(uint8_t(value>>(8*i))))return false;
+        return true;
+    };
+    for(unsigned i=0;i<4;i++)if(!byte(uint8_t("MCR6"[i])))return false;
+    if(!word(pcibus_enable) || !word(lfb_mem_cb!=MEM_Callout_t_none) || !word(lfb_mmio_cb!=MEM_Callout_t_none) ||
+       !word(enable_port92) || !word(allow_port_92_reset) ||
+       !word(memory.hw_next_assign) || !word(MEM_callouts_max))return false;
+    const size_t registry_size=sizeof(StrictMemory_PageHandler_table)/sizeof(StrictMemory_PageHandler_table[0]);
+    if(!word(registry_size))return false;
+    for(size_t i=0;i<registry_size;i++) {
+        auto *handler=static_cast<PageHandler*>(StrictMemory_PageHandler_table[i]);
+        if(!word(handler?1:0) || (handler && !word(handler->getFlags())))return false;
+    }
+    for(size_t type=0;type<MEM_callouts_max;type++) {
+        const auto &vec=MEM_callouts[type];
+        if(vec.getcounter)return false;
+        size_t effective=0;
+        for(const auto &obj:vec) {
+            if(obj.getcounter || (obj.installed && !obj.alloc))return false;
+            if(obj.alloc)++effective;
+        }
+        if(!word(effective))return false;
+        // Native unused capacity/free-list cursor is not machine state. Retain
+        // relative live order because overlapping routes use ordered lookup.
+        size_t index=0;
+        for(const auto &obj:vec) {
+            const auto handle=MEM_Callout_t_comb(MEM_Type_t(type+MEM_TYPE_MIN),uint32_t(index++));
+            if(!obj.alloc)continue;
+            const unsigned owner=handle==lfb_mem_cb?1:handle==lfb_mmio_cb?2:VOODOO_CheckpointRoute(handle)?3:0;
+            // Only resolved LFB owners are portable; allocated unknown native
+            // reservations are not silently erased even when not installed.
+            if(!owner || !byte(uint8_t(owner)))return false;
+            const unsigned callback=obj.m_handler==nullptr?0:
+                obj.m_handler==lfb_memio_cb?1:obj.m_handler==voodoo_lfb_memio_cb?2:255;
+            if(callback==255 || (callback && callback!=(owner==3?2u:1u)) || obj.getcounter ||
+               (obj.installed && (!obj.alloc || !callback)) ||
+               !word(obj.alloc) || !word(obj.installed) || !word(obj.mem_mask) ||
+               !word(obj.range_mask) || !word(obj.alias_mask) || !word(obj.m_base) ||
+               !byte(uint8_t(callback)))return false;
+        }
+    }
+    return out || at==expected->size();
+}
+bool MEM_CheckpointCaptureRouting(std::string &out) {
+    std::string bytes;
+    if(!MEM_CheckpointRouting(&bytes,nullptr))return false;
+    out.swap(bytes);return true;
+}
+bool MEM_CheckpointMatchRouting(const std::string &bytes) {
+    return MEM_CheckpointRouting(nullptr,&bytes);
+}
+
+// All cached physical page handlers, not just backing-RAM pages. Logical
+// indices refer only to this build's fixed native registry; unknown owners deny.
+bool MEM_CheckpointPrepareHandlers(const std::string &bytes,MEM_CheckpointHandlerStage &stage) {
+    stage.owner=nullptr;stage.handlers.clear();stage.registry.clear();stage.lfb.clear();stage.callouts.clear();stage.callbacks.clear();
+    const size_t registry_size=sizeof(StrictMemory_PageHandler_table)/sizeof(StrictMemory_PageHandler_table[0]);
+    if(bytes.size()<12 || bytes.compare(0,4,"MPH2") || !memory.phandlers ||
+       !memory.handler_pages || memory.handler_pages>UINT32_MAX || registry_size>256)return false;
+    const auto word=[&](size_t at){uint32_t v=0;for(unsigned i=0;i<4;i++)
+        v|=uint32_t(static_cast<unsigned char>(bytes[at+i]))<<(8*i);return v;};
+    const uint32_t pages=word(4);
+    if(pages!=memory.handler_pages || word(8)!=registry_size || bytes.size()-12u!=pages ||
+       StrictMemory_PageHandler_table[0])return false;
+    std::vector<PageHandler*> handlers(pages),registry(registry_size);
+    for(size_t i=0;i<registry_size;i++)registry[i]=static_cast<PageHandler*>(StrictMemory_PageHandler_table[i]);
+    for(size_t page=0;page<pages;page++) {
+        const unsigned id=static_cast<unsigned char>(bytes[12+page]);
+        if(id>=registry_size || (id && !registry[id]))return false;
+        // Canonical identity: duplicate native registry aliases use first index.
+        for(size_t earlier=0;earlier<id;earlier++)if(registry[earlier]==registry[id])return false;
+        handlers[page]=registry[id];
+    }
+    // Cache installation cannot silently leave changed LFB callback routing.
+    // Bind exact native ranges at preparation; compare without allocation at commit.
+    std::string lfb;
+    if(!MEM_CheckpointCaptureLfb(lfb))return false;
+    std::string callouts;std::vector<MEM_CalloutHandler*> callbacks;
+    if(!MEM_CheckpointBindCallouts(&callouts,&callbacks,nullptr,nullptr))return false;
+    std::vector<Bitu> flags(registry_size);
+    for(size_t i=0;i<registry_size;i++)if(registry[i])flags[i]=registry[i]->getFlags();
+    stage.flags.swap(flags);
+    stage.callouts.swap(callouts);stage.callbacks.swap(callbacks);
+    stage.lfb.swap(lfb);
+    stage.handlers.swap(handlers);stage.registry.swap(registry);stage.owner=memory.phandlers;
+    return true;
+}
+bool MEM_CheckpointHandlersCurrent(const MEM_CheckpointHandlerStage &stage) {
+    const size_t registry_size=sizeof(StrictMemory_PageHandler_table)/sizeof(StrictMemory_PageHandler_table[0]);
+    if(!stage.owner || stage.owner!=memory.phandlers || stage.handlers.size()!=memory.handler_pages ||
+       stage.registry.size()!=registry_size || !MEM_CheckpointMatchLfb(stage.lfb) ||
+       !MEM_CheckpointBindCallouts(nullptr,nullptr,&stage.callouts,&stage.callbacks))return false;
+    if(stage.flags.size()!=registry_size)return false;
+    for(size_t i=0;i<registry_size;i++) {
+        if(stage.registry[i]!=StrictMemory_PageHandler_table[i])return false;
+        if(stage.registry[i] && stage.flags[i]!=stage.registry[i]->getFlags())return false;
+    }
+    return true;
+}
+bool MEM_CheckpointCommitHandlers(MEM_CheckpointHandlerStage &stage) {
+    const bool current=MEM_CheckpointHandlersCurrent(stage);
+    auto **owner=stage.owner;stage.owner=nullptr;
+    if(!current)return false;
+    for(size_t page=0;page<stage.handlers.size();page++)owner[page]=stage.handlers[page];
+    PAGING_ClearTLB();return true;
+}
+bool MEM_CheckpointCaptureHandlers(std::string &out) {
+    const size_t registry_size=sizeof(StrictMemory_PageHandler_table)/sizeof(StrictMemory_PageHandler_table[0]);
+    if(!memory.phandlers || !memory.handler_pages || memory.handler_pages>UINT32_MAX ||
+       registry_size>256 || StrictMemory_PageHandler_table[0])return false;
+    std::string bytes("MPH2",4);
+    const auto word=[&](uint32_t v){for(unsigned i=0;i<4;i++)bytes.push_back(char(v>>(8*i)));};
+    word(uint32_t(memory.handler_pages));word(uint32_t(registry_size));
+    for(size_t page=0;page<memory.handler_pages;page++) {
+        size_t id=0;while(id<registry_size && StrictMemory_PageHandler_table[id]!=memory.phandlers[page])++id;
+        if(id==registry_size)return false;
+        bytes.push_back(char(id));
+    }
+    MEM_CheckpointHandlerStage stage;
+    if(!MEM_CheckpointPrepareHandlers(bytes,stage))return false;
+    out.swap(bytes);return true;
+}
+
+// Byte restoration only. Caller owns a stopped lease and must finish all
+// cross-component preflight before apply; handler/allocator/A20 state is not
+// restored here. Preserve the destination backing allocation and native owners.
+bool MEM_CheckpointInstallRam(const std::string &frame,bool apply) {
+    const uint8_t *ram=nullptr;size_t size=0;
+    if(!MEM_CheckpointDecodeRam(frame,ram,size) || !MemBase || !memory.pages || memory.reported_pages_4gb ||
+       memory.pages>SIZE_MAX/4096u || size!=size_t(memory.pages)*4096u || MemSize<size)return false;
+    if(apply)memcpy(MemBase,ram,size);
+    return true;
+}
+
+// Joined transactions preflight native owners before effects. Owning callers
+// retain copied RAM; borrowed callers retain their immutable archive and stopped
+// lease until commit/discard. Neither route installs native pointers from disk.
+static bool MEM_CheckpointRamExtent(const uint8_t *ram,size_t size) {
+    return ram && MemBase && memory.pages && !memory.reported_pages_4gb &&
+        memory.pages<=SIZE_MAX/4096u && size==size_t(memory.pages)*4096u && MemSize>=size;
+}
+bool MEM_CheckpointPrepareBorrowed(const uint8_t *ram,size_t size,
+        const std::string &a20,const std::string &allocator,const std::string &handlers,
+        const std::string &lfb,MEM_CheckpointStage &stage) {
+    stage.Discard();
+    if(!MEM_CheckpointRamExtent(ram,size) || !MEM_CheckpointInstallA20(a20,false) ||
+       !MEM_CheckpointMatchLfb(lfb) ||
+       !MEM_CheckpointPrepareAllocator(allocator,stage.allocator) ||
+       !MEM_CheckpointPrepareHandlers(handlers,stage.handlers))return false;
+    std::string owned_a20=a20,owned_lfb=lfb;
+    stage.a20.swap(owned_a20);stage.lfb.swap(owned_lfb);
+    stage.borrowed_ram=ram;stage.borrowed_size=size;
+    stage.backing=MemBase;return true;
+}
+bool MEM_CheckpointPrepare(const std::string &ram,const std::string &a20,
+        const std::string &allocator,const std::string &handlers,
+        const std::string &lfb,MEM_CheckpointStage &stage) {
+    stage.Discard();
+    const uint8_t *saved=nullptr;size_t size=0;
+    if(!MEM_CheckpointDecodeRam(ram,saved,size))return false;
+    std::string owned_ram=ram;
+    if(!MEM_CheckpointPrepareBorrowed(saved,size,a20,allocator,handlers,lfb,stage))return false;
+    stage.ram.swap(owned_ram);
+    stage.borrowed_ram=reinterpret_cast<const uint8_t*>(stage.ram.data()+12);
+    return true;
+}
+bool MEM_CheckpointCommit(MEM_CheckpointStage &stage) {
+    auto *backing=stage.backing;stage.backing=nullptr;
+    if(!backing || backing!=MemBase || !MEM_CheckpointRamExtent(stage.borrowed_ram,stage.borrowed_size) ||
+       !MEM_CheckpointInstallA20(stage.a20,false) || !MEM_CheckpointMatchLfb(stage.lfb) ||
+       !MEM_CheckpointAllocatorCurrent(stage.allocator) ||
+       !MEM_CheckpointHandlersCurrent(stage.handlers))return false;
+    // No callbacks, guest execution, allocation or externally observable yield
+    // between validation and writes. A lost invariant after RAM is not effect:none.
+    memcpy(MemBase,stage.borrowed_ram,stage.borrowed_size);
+    if(!MEM_CheckpointCommitAllocator(stage.allocator) ||
+       !MEM_CheckpointCommitHandlers(stage.handlers) ||
+       !MEM_CheckpointInstallA20(stage.a20,true))
+        throw std::logic_error("Memory checkpoint invariant lost after commit began");
+    return true;
+}
+
+// Standalone logical Memory envelope. This internal framing is not whole
+// profile qualification; routing is matched, never reconstructed or switched.
+static bool MEM_CheckpointDecodeBytes(const std::string &bytes,std::string (&parts)[6],
+        const uint8_t **borrowed=nullptr,size_t *borrowed_size=nullptr) {
+    if(bytes.size()<28 || bytes.compare(0,4,"MMJ1"))return false;
+    size_t at=28;uint32_t lengths[6];
+    for(unsigned part=0;part<6;part++) {
+        uint32_t length=0;
+        for(unsigned i=0;i<4;i++)length|=uint32_t(static_cast<unsigned char>(bytes[4+4*part+i]))<<(8*i);
+        if(length>bytes.size()-at)return false;
+        lengths[part]=length;at+=length;
+    }
+    if(at!=bytes.size())return false;
+    const uint8_t *ram=nullptr;size_t size=0;
+    if(borrowed) {
+        if(!borrowed_size || lengths[0]<12 || bytes.compare(28,4,"RAM1"))return false;
+        uint64_t length=0;for(unsigned i=0;i<8;i++)
+            length|=uint64_t(static_cast<unsigned char>(bytes[32+i]))<<(8*i);
+        if(!length || length%4096u || length!=lengths[0]-12u)return false;
+        ram=reinterpret_cast<const uint8_t*>(bytes.data()+40);size=size_t(length);
+    }
+    std::string decoded[6];at=28;
+    for(unsigned part=0;part<6;part++) {
+        if(part || !borrowed)decoded[part]=bytes.substr(at,lengths[part]);
+        at+=lengths[part];
+    }
+    if(borrowed){*borrowed=ram;*borrowed_size=size;}
+    for(unsigned part=0;part<6;part++)parts[part].swap(decoded[part]);
+    return true;
+}
+bool MEM_CheckpointMatchAllocatorBytes(const std::string &bytes,const std::string &allocator) {
+    std::string parts[6];const uint8_t *ram=nullptr;size_t size=0;
+    return MEM_CheckpointDecodeBytes(bytes,parts,&ram,&size) && parts[2]==allocator;
+}
+// Compare immutable records only: no native preparation, RAM reads or effects.
+// DOS carries these same six records in its joined payload. A load coordinator
+// must reject disagreement before either component is allowed to mutate state.
+bool MEM_CheckpointMatchRamBytes(const std::string &bytes,const uint8_t *ram,size_t size,
+        const std::string &a20,const std::string &allocator,const std::string &handlers,
+        const std::string &lfb,const std::string &routing) {
+    std::string parts[6];const uint8_t *other=nullptr;size_t other_size=0;
+    return ram && MEM_CheckpointDecodeBytes(bytes,parts,&other,&other_size) &&
+        size==other_size && memcmp(ram,other,size)==0 && parts[1]==a20 &&
+        parts[2]==allocator && parts[3]==handlers && parts[4]==lfb && parts[5]==routing;
+}
+bool MEM_CheckpointMatchBytes(const std::string &bytes,
+        const std::string &ram,const std::string &a20,const std::string &allocator,
+        const std::string &handlers,const std::string &lfb,const std::string &routing) {
+    const uint8_t *saved=nullptr;size_t size=0;
+    return MEM_CheckpointDecodeRam(ram,saved,size) &&
+        MEM_CheckpointMatchRamBytes(bytes,saved,size,a20,allocator,handlers,lfb,routing);
+}
+// Compare installed owners directly against already-preflighted immutable bytes.
+// This runs after Memory commit for the DOS overlap consumer: no recapture,
+// allocation, native graph preparation, or second RAM installer is permitted.
+bool MEM_CheckpointMatchesInstalledRam(const uint8_t *saved,size_t size,
+        const std::string &a20,const std::string &allocator,const std::string &handlers,
+        const std::string &lfb,const std::string &routing) {
+    if(!saved || !MemBase || !memory.pages || memory.reported_pages_4gb ||
+       memory.pages>SIZE_MAX/4096u || size!=size_t(memory.pages)*4096u || MemSize<size ||
+       memcmp(MemBase,saved,size)!=0 || !MEM_CheckpointMatchRouting(routing))return false;
+    // Compare the canonical encodings without constructing temporary strings.
+    // Graph validity was established during preparation; equality to the live
+    // installed arrays is the question here, not re-validation by allocation.
+    const auto word=[](const std::string &bytes,size_t at,uint32_t value) {
+        if(at>bytes.size() || bytes.size()-at<4)return false;
+        for(unsigned i=0;i<4;++i)if(uint8_t(bytes[at+i])!=uint8_t(value>>(8*i)))return false;
+        return true;
+    };
+    if(a20.size()!=23 || a20.compare(0,4,"MA21") ||
+       !word(a20,4,memory.address_bits) || !word(a20,8,memory.mem_alias_pagemask) ||
+       !word(a20,12,memory.mem_alias_pagemask_active) ||
+       uint8_t(a20[16])!=unsigned(memory.a20.enabled) || uint8_t(a20[17])!=memory.a20.controlport ||
+       uint8_t(a20[18])!=unsigned(a20_guest_changeable) ||
+       uint8_t(a20[19])!=unsigned(a20_fake_changeable) ||
+       uint8_t(a20[20])!=unsigned(a20_fast_changeable) || a20[21] || a20[22])return false;
+    if(!memory.mhandles || memory.pages>UINT32_MAX || memory.reported_pages>memory.pages ||
+       memory.pages>(SIZE_MAX-17u)/4u || allocator.size()!=17u+4u*memory.pages ||
+       allocator.compare(0,4,"MAL1") || !word(allocator,4,uint32_t(memory.pages)) ||
+       !word(allocator,8,uint32_t(memory.reported_pages)) || !word(allocator,12,XMS_START) ||
+       uint8_t(allocator[16])!=unsigned(isa_memory_hole_15mb))return false;
+    for(size_t page=0;page<memory.pages;++page)
+        if(!word(allocator,17u+page*4u,uint32_t(memory.mhandles[page])))return false;
+    const size_t registry_size=sizeof(StrictMemory_PageHandler_table)/sizeof(StrictMemory_PageHandler_table[0]);
+    if(!memory.phandlers || !memory.handler_pages || memory.handler_pages>UINT32_MAX ||
+       registry_size>256 || StrictMemory_PageHandler_table[0] ||
+       handlers.size()!=12u+memory.handler_pages || handlers.compare(0,4,"MPH2") ||
+       !word(handlers,4,uint32_t(memory.handler_pages)) || !word(handlers,8,uint32_t(registry_size)))return false;
+    for(size_t page=0;page<memory.handler_pages;++page) {
+        size_t id=0;
+        while(id<registry_size && StrictMemory_PageHandler_table[id]!=memory.phandlers[page])++id;
+        if(id==registry_size || uint8_t(handlers[12u+page])!=id)return false;
+    }
+    return MEM_CheckpointMatchLfb(lfb);
+}
+bool MEM_CheckpointMatchesInstalled(const std::string &ram,
+        const std::string &a20,const std::string &allocator,const std::string &handlers,
+        const std::string &lfb,const std::string &routing) {
+    const uint8_t *saved=nullptr;size_t size=0;
+    return MEM_CheckpointDecodeRam(ram,saved,size) &&
+        MEM_CheckpointMatchesInstalledRam(saved,size,a20,allocator,handlers,lfb,routing);
+}
+bool MEM_CheckpointCaptureBytes(std::string &out) {
+    std::string parts[6];
+    if(!MEM_CheckpointCaptureRam(parts[0]) || !MEM_CheckpointCaptureA20(parts[1]) ||
+       !MEM_CheckpointCaptureAllocator(parts[2]) || !MEM_CheckpointCaptureHandlers(parts[3]) ||
+       !MEM_CheckpointCaptureLfb(parts[4]) || !MEM_CheckpointCaptureRouting(parts[5]))return false;
+    MEM_CheckpointStage stage;
+    if(!MEM_CheckpointMatchRouting(parts[5]) ||
+       !MEM_CheckpointPrepare(parts[0],parts[1],parts[2],parts[3],parts[4],stage))return false;
+    std::string bytes("MMJ1",4);
+    for(const auto &part:parts) {
+        if(part.size()>UINT32_MAX)return false;
+        const auto length=uint32_t(part.size());
+        for(unsigned i=0;i<4;i++)bytes.push_back(char(length>>(8*i)));
+    }
+    for(const auto &part:parts)bytes+=part;
+    out.swap(bytes);return true;
+}
+bool MEM_CheckpointValidateBytes(const std::string &bytes) {
+    std::string parts[6];MEM_CheckpointStage stage;
+    const uint8_t *ram=nullptr;size_t size=0;
+    return MEM_CheckpointDecodeBytes(bytes,parts,&ram,&size) && MEM_CheckpointMatchRouting(parts[5]) &&
+        MEM_CheckpointPrepareBorrowed(ram,size,parts[1],parts[2],parts[3],parts[4],stage);
+}
+bool MEM_CheckpointPrepareBytes(const std::string &bytes,MEM_CheckpointStage &stage) {
+    // Own RAM, rather than borrow the archive cursor lifetime. Other decoded
+    // resources are retained by the existing validated one-use Memory stage.
+    stage.Discard();std::string parts[6];
+    if(!MEM_CheckpointDecodeBytes(bytes,parts) || !MEM_CheckpointMatchRouting(parts[5]))return false;
+    return MEM_CheckpointPrepare(parts[0],parts[1],parts[2],parts[3],parts[4],stage);
+}
+bool MEM_CheckpointRestoreBytes(const std::string &bytes) {
+    std::string parts[6];MEM_CheckpointStage stage;
+    const uint8_t *ram=nullptr;size_t size=0;
+    if(!MEM_CheckpointDecodeBytes(bytes,parts,&ram,&size) || !MEM_CheckpointMatchRouting(parts[5]) ||
+       !MEM_CheckpointPrepareBorrowed(ram,size,parts[1],parts[2],parts[3],parts[4],stage))return false;
+    // One stopped lease, no callback/yield between routing check and commit.
+    return MEM_CheckpointCommit(stage);
+}
+
 extern bool dos_kernel_disabled;
 
 namespace
@@ -2829,6 +3538,80 @@ class SerializeMemory : public SerializeGlobalPOD
 public:
 	SerializeMemory() : SerializeGlobalPOD("Memory")
 	{}
+
+    uint32_t fileSchema() const override {return 1;} // MMJ1
+    bool describeFileMachine(SaveState::FileMachineDescription &description) const override {
+        // Describe only the bounded conventional selected RAM layout here;
+        // mapped VGA/EMS/XMS regions remain separately owned dependencies.
+        if(machine!=MCH_VGA || !memory.pages || memory.pages!=memory.reported_pages ||
+           memory.reported_pages_4gb || memory.address_bits<20 || memory.address_bits>40)return false;
+        SaveState::FileMachineOwner owner;
+        owner.instance="memory0";owner.model="dosbox-x.logical-ram";owner.model_schema=1;owner.hardware=true;
+        auto number=[&](const char *name,uint64_t n) {
+            SaveState::FileMachineValue value;value.name=name;
+            value.type=SaveState::FileMachineValue::Type::unsigned_integer;value.number=n;
+            owner.configuration.push_back(value);
+        };
+        auto policy=[&](const char *name,bool n) {
+            SaveState::FileMachineValue value;value.name=name;
+            value.type=SaveState::FileMachineValue::Type::boolean;value.number=n;
+            owner.configuration.push_back(value);
+        };
+        policy("a20_fake_changeable",a20_fake_changeable);
+        policy("a20_fast_changeable",a20_fast_changeable);
+        policy("a20_guest_changeable",a20_guest_changeable);
+        number("address_bits",memory.address_bits);
+        number("alias_page_mask",memory.mem_alias_pagemask);
+        number("backing_pages",memory.pages);
+        number("reported_pages",memory.reported_pages);
+        description.owners.push_back(std::move(owner));
+        // Backing extent is configuration, not a claim that every address is
+        // mapped to RAM: overlays/routes are composed by their native owners.
+        description.bindings.push_back({"memory0","Memory","","memory0",1});
+        // MMJ1's six bounded children are schema-defined by the containing
+        // record, not six new devices or independent RAM installers.
+        for(const char *path:{"ram","a20","allocator","handlers","lfb","routing"})
+            description.bindings.push_back({"memory0","Memory",path,"memory0",1});
+        return true;
+    }
+
+    const char *fileCaptureRetentionRejection() const override {
+        return (machine!=MCH_VGA || memory.pages!=4096 || memory.reported_pages!=4096 || memory.reported_pages_4gb || memory.address_bits!=36)?"memory_runtime_profile_mismatch":"";
+    }
+    const char *fileStateRejection() const override {
+        // Bounded selected RAM geometry; mapping/allocator/A20/LFB and callout
+        // policy are checked by the actual joined owner, never legacy POD.
+        if(machine!=MCH_VGA || memory.pages!=4096 || memory.reported_pages!=4096 ||
+           memory.reported_pages_4gb || memory.address_bits!=36)
+            return "memory_runtime_profile_mismatch";
+        std::string bytes;
+        if(!MEM_CheckpointCaptureBytes(bytes) || !MEM_CheckpointValidateBytes(bytes))
+            return "memory_logical_state_rejected";
+        return "";
+    }
+    void getFileBytes(std::ostream &stream) override {
+        if(!stream)return;
+        std::string bytes;
+        if(!MEM_CheckpointCaptureBytes(bytes)) {
+            stream.setstate(std::ios::failbit);return;
+        }
+        stream.write(bytes.data(),std::streamsize(bytes.size()));
+    }
+    bool validateFileBytes(const std::string &bytes) const override {
+        return MEM_CheckpointValidateBytes(bytes);
+    }
+    std::unique_ptr<SaveState::FileInstallStage> prepareFileInstall(const std::string &bytes) override {
+        struct Stage final : SaveState::FileInstallStage {
+            MEM_CheckpointStage memory;
+            bool commit() override {return MEM_CheckpointCommit(memory);}
+        };
+        std::unique_ptr<Stage> stage(new Stage);
+        if(!MEM_CheckpointPrepareBytes(bytes,stage->memory))return {};
+        return std::unique_ptr<SaveState::FileInstallStage>(stage.release());
+    }
+    bool installFileBytes(const std::string &bytes) override {
+        return MEM_CheckpointRestoreBytes(bytes);
+    }
 
 private:
 	void getBytes(std::ostream& stream) override
@@ -2931,4 +3714,11 @@ private:
 		}
 	}
 } dummy;
+}
+
+// Stable strict IO02 handler identities; no native pointers enter archive.
+void IO_CheckpointRegistry_src_hardware_memory_cpp(std::vector<std::pair<IO_ReadHandler*,uint16_t>> &reads,
+        std::vector<std::pair<IO_WriteHandler*,uint16_t>> &writes) {
+    reads.push_back({read_p92,13});
+    writes.push_back({write_p92,14});
 }

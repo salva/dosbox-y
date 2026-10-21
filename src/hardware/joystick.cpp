@@ -1,3 +1,5 @@
+#include <vector>
+#include <utility>
 /*
  *  Copyright (C) 2002-2021  The DOSBox Team
  *
@@ -198,6 +200,9 @@ float JOYSTICK_GetMove_Y(Bitu which) {
 	return 0.0f;
 }
 
+// Resolved native I/O route, not save payload. Unknown until installation.
+static int joystick_timed_route=-1;
+
 class JOYSTICK:public Module_base{
 private:
 	IO_ReadHandleObject ReadHandler;
@@ -214,6 +219,7 @@ public:
 			ReadHandler.Install(0x201,read_p201,IO_MB);
 			WriteHandler.Install(0x201,write_p201,IO_MB);
 		}
+        joystick_timed_route=timed?1:0;
 	}
 };
 
@@ -306,5 +312,83 @@ public:
         registerPOD(button_wrapping_enabled);
         registerPOD(autofire);
     }
+    const char *filePayloadRejection() const {
+        return machine==MCH_VGA && joytype==JOY_NONE && !stick[0].enabled && !stick[1].enabled ?
+            "" : "joystick_profile_mismatch";
+    }
+    uint32_t fileSchema() const override {return 1;}
+    bool describeFileMachine(SaveState::FileMachineDescription &description) const override {
+        if(machine!=MCH_VGA || joytype!=JOY_NONE || joystick_timed_route<0)return false;
+        SaveState::FileMachineOwner owner;
+        owner.instance="gameport0";owner.model="dosbox-x.disabled-joystick-gameport";
+        owner.model_schema=1;owner.hardware=true;
+        SaveState::FileMachineValue mode;
+        mode.name="joystick_type";mode.type=SaveState::FileMachineValue::Type::unsigned_integer;
+        mode.number=joytype;owner.configuration.push_back(mode);
+        SaveState::FileMachineValue route;
+        route.name="timed_route";route.type=SaveState::FileMachineValue::Type::boolean;
+        route.number=joystick_timed_route;owner.configuration.push_back(route);
+        description.owners.push_back(std::move(owner));
+        // Even joysticktype=none installs an actual gameport handler. It is
+        // not an absent device, and its timed/untimed route must be resolved.
+        description.resources.push_back({"gameport0","port",0x201,1});
+        description.bindings.push_back({"gameport0","Joystick","","gameport0",1});
+        return true;
+    }
+
+    const char *fileStateRejection() const override {
+        const char *reason=filePayloadRejection();
+        // None is an installed gameport, not an absent device. Both native
+        // timed/untimed routes use the disabled-stick path; host sticks refuse.
+        if(*reason)return reason;
+        return joystick_timed_route<0 ? "joystick_route_unresolved" : "";
+    }
+    bool validateFileBytes(const std::string &bytes) const override {
+        if(bytes.size()!=7 || bytes.compare(0,4,"JN01"))return false;
+        for(size_t i=4;i<7;++i)if(static_cast<unsigned char>(bytes[i])>1)return false;
+        return true;
+    }
+    void getFileBytes(std::ostream &out) override {
+        if(*filePayloadRejection()){out.setstate(std::ios::failbit);return;}
+        out.write("JN01",4);
+        out.put(char(swap34));out.put(char(button_wrapping_enabled));out.put(char(autofire));
+    }
+    bool installFileBytes(const std::string &bytes) override {
+        // None has no active axes/host continuation. Reject an active destination
+        // rather than disabling it or replaying process-local timer residues.
+        if(*filePayloadRejection() || !validateFileBytes(bytes))return false;
+        swap34=bool(bytes[4]);button_wrapping_enabled=bool(bytes[5]);autofire=bool(bytes[6]);
+        stick[0]=JoyStick{};stick[1]=JoyStick{};
+        last_write=0;write_active=false;
+        return true;
+    }
+
+    std::unique_ptr<SaveState::FileInstallStage> prepareFileInstall(const std::string &bytes) override {
+        struct Stage final : SaveState::FileInstallStage {
+            bool swap=false,wrap=false,fire=false,used=false;int route=-1;
+            bool commit() noexcept override {
+                if(used)return false;used=true;
+                if(machine!=MCH_VGA || joytype!=JOY_NONE || stick[0].enabled || stick[1].enabled ||
+                   joystick_timed_route!=route)return false;
+                swap34=swap;button_wrapping_enabled=wrap;autofire=fire;
+                stick[0]=JoyStick{};stick[1]=JoyStick{};
+                last_write=0;write_active=false;
+                return true;
+            }
+        };
+        if(*fileStateRejection() || !validateFileBytes(bytes))return {};
+        auto stage=std::unique_ptr<Stage>(new Stage);
+        stage->swap=bool(bytes[4]);stage->wrap=bool(bytes[5]);stage->fire=bool(bytes[6]);
+        stage->route=joystick_timed_route;
+        return std::unique_ptr<SaveState::FileInstallStage>(stage.release());
+    }
+
 } dummy;
+}
+
+// Stable strict IO02 handler identities; no native pointers enter archive.
+void IO_CheckpointRegistry_src_hardware_joystick_cpp(std::vector<std::pair<IO_ReadHandler*,uint16_t>> &reads,
+        std::vector<std::pair<IO_WriteHandler*,uint16_t>> &writes) {
+    reads.push_back({read_p201_timed,9});
+    writes.push_back({write_p201_timed,10});
 }

@@ -1,3 +1,6 @@
+#include <functional>
+#include <vector>
+#include <utility>
 /*
  *  Copyright (C) 2002-2021  The DOSBox Team
  *
@@ -21,6 +24,17 @@
 #include "logging.h"
 #include "render.h"
 #include "vga.h"
+#include "vga_applied_palette.h"
+
+static VGA_AppliedPalette applied_palette;
+
+// Stopped logical-owner reconstruction, not a whole DAC restore or palette install.
+// Caller establishes destination host format; hardware latches and deferred count
+// are unchanged. Invalid/unwritten history leaves destination entries untouched.
+void VGA_DAC_RebuildAppliedLookupTables() {
+    applied_palette.rebuild(vga.dac,GFX_Rshift,GFX_Gshift,GFX_Bshift,GFX_Amask);
+}
+
 
 extern bool vga_enable_3C6_ramdac;
 extern bool vga_8bit_dac;
@@ -113,6 +127,8 @@ static void VGA_DAC_SendColor( Bitu index, Bitu src ) {
     /* FIXME: CGA composite mode calls RENDER_SetPal itself, which conflicts with this code */
     if (vga.mode == M_CGA16)
         return;
+
+    applied_palette.apply(unsigned(index),red,green,blue,GFX_bpp<24);
 
     /* FIXME: Can someone behind the GCC project explain how (unsigned int) OR (unsigned int) somehow becomes (signed int)?? */
 
@@ -298,6 +314,34 @@ extern bool enable_vga_8bit_dac;
 extern bool vga_palette_update_on_full_load;
 
 static unsigned char tmp_dac[3] = {0,0,0};
+#include "vga_dac_record.h"
+#include "vga_dac_logical_record.h"
+bool VGA_DacLogicalBytes(std::string &bytes,bool install,bool encode) {
+    return VGA_DacRecord(bytes,install,encode,vga.dac,tmp_dac,VGA_DAC_DeferredUpdate);
+}
+
+// DP02 stopped-owner state. Lookup reconstruction has no renderer side effects;
+// renderer palette installation remains the aggregate renderer owner's job.
+bool VGA_DacStateLogicalBytes(std::string &bytes,bool install,bool encode) {
+    if(!VGA_DacLogicalRecord(bytes,install,encode,vga.dac,tmp_dac,
+        VGA_DAC_DeferredUpdate,applied_palette))return false;
+    if(install && !encode)VGA_DAC_RebuildAppliedLookupTables();
+    return true;
+}
+
+bool VGA_PrepareDacLogicalBytes(const std::string &bytes,std::function<bool()> &prepared){
+    auto copy=bytes;auto next=vga.dac;auto colors=applied_palette;
+    unsigned char pending[3]={tmp_dac[0],tmp_dac[1],tmp_dac[2]};unsigned deferred=VGA_DAC_DeferredUpdate;
+    if(!VGA_DacLogicalRecord(copy,true,false,next,pending,deferred,colors))return false;
+    const auto profile=machine;
+    prepared=[next,colors,pending,deferred,profile](){
+        if(machine!=profile)return false;
+        vga.dac=next;applied_palette=colors;VGA_DAC_DeferredUpdate=deferred;
+        for(unsigned i=0;i<3;++i)tmp_dac[i]=pending[i];
+        VGA_DAC_RebuildAppliedLookupTables();return true;
+    };return true;
+}
+
 
 void write_p3c9(Bitu port,Bitu val,Bitu iolen) {
     bool update = false;
@@ -490,13 +534,29 @@ void POD_Save_VGA_Dac( std::ostream& stream )
 
 void POD_Load_VGA_Dac( std::istream& stream )
 {
+    auto staged_dac=vga.dac;
 	// - pure struct data
-	READ_POD( &vga.dac, vga.dac );
+	READ_POD( &staged_dac, staged_dac );
 
 
 	// no static globals found
 
 	// fix: regenerate xlat32/xlat16 caches from rgb[] using the current host pixel format;
 	// loading them raw from the save desyncs colours when host format differs from save-time
-	VGA_DAC_UpdateColorPalette();
+    if (!stream) return;
+    vga.dac=staged_dac;
+    VGA_DAC_UpdateColorPalette();
+}
+
+// Stable strict IO02 handler identities; no native pointers enter archive.
+void IO_CheckpointRegistry_src_hardware_vga_dac_cpp(std::vector<std::pair<IO_ReadHandler*,uint16_t>> &reads,
+        std::vector<std::pair<IO_WriteHandler*,uint16_t>> &writes) {
+    reads.push_back({read_p3c6,27});
+    reads.push_back({read_p3c7,28});
+    reads.push_back({read_p3c8,29});
+    reads.push_back({read_p3c9,30});
+    writes.push_back({write_p3c7,29});
+    writes.push_back({write_p3c8,30});
+    writes.push_back({write_p3c9,31});
+    writes.push_back({write_p3c6,32});
 }

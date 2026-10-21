@@ -1,3 +1,4 @@
+#include <limits>
 /*
  *  Copyright (C) 2002-2021  The DOSBox Team
  *
@@ -36,6 +37,7 @@ unsigned int BeepDuration();
 
 #include "dev_con.h"
 #include <fstream>
+#include <stdexcept>
 
 #if (!defined(WIN32) && defined(C_SDL2)) || defined(MACOSX)
 typedef char host_cnv_char_t;
@@ -594,6 +596,20 @@ private:
 		return;
 	}
 public:
+    // Privacy contract CL02: no clipboard content/history is archive state.
+    // Discard pending guest writes without CommitData or touching host clipboard.
+    // No lazy host read occurs here; a later explicit Read/Seek is normal use.
+    bool checkpointLogical(std::string &out) const {out="CL02";return true;}
+    bool restoreLogical(const std::string &bytes,bool apply) {
+        if(bytes!="CL02")return false;
+        if(!apply)return true;
+        clearCheckpointCache();return true;
+    }
+    void clearCheckpointCache() noexcept {
+        free(clipAscii);clipAscii=nullptr;clipSize=0;
+        cPointer=0;fPointer=0;lastwrite=false;rawdata.clear();
+    }
+
 	device_CLIP() {
 		SetName(*dos_clipboard_device_name?dos_clipboard_device_name:"CLIP$");
 		strcpy(tmpAscii, "#clip$.asc");
@@ -710,6 +726,77 @@ public:
 		return DeviceInfoFlags::Device | DeviceInfoFlags::EofOnInput | DeviceInfoFlags::Binary;
 	}
 };
+
+// A clipboard cache is shared across DOS handles, so it has one installer,
+// independent of registry slot metadata. Never query the host during preflight.
+namespace {
+static device_CLIP *DOS_CheckpointClipboardOwner() {
+    device_CLIP *found=nullptr;
+    for(Bitu i=0;i<DOS_DEVICES;++i)if(auto *candidate=dynamic_cast<device_CLIP*>(Devices[i])){
+        if(found || typeid(*candidate)!=typeid(device_CLIP) ||
+           candidate->GetDeviceNumber()!=i || !candidate->GetName() ||
+           !*candidate->GetName())return nullptr;
+        found=candidate;
+    }
+    return found;
+}
+class SerializeClipboardDevice : public SerializeGlobalPOD {
+public:
+    SerializeClipboardDevice():SerializeGlobalPOD("ClipboardDevice"){}
+    uint32_t fileSchema() const override {return 2;}
+    const char *fileStateRejection() const override {
+        return DOS_CheckpointClipboardOwner()?"":
+            "clipboard_device_owner_unresolved";
+    }
+    bool describeFileMachine(SaveState::FileMachineDescription &description) const override {
+        auto *owner=DOS_CheckpointClipboardOwner();if(!owner)return false;
+        SaveState::FileMachineOwner model;
+        model.instance="clipboard0";model.model="dosbox-x.dos-clipboard-device";
+        model.model_schema=2;model.hardware=false;
+        SaveState::FileMachineValue name;
+        name.name="device_name";name.type=SaveState::FileMachineValue::Type::text;
+        name.text=owner->GetName();model.configuration.push_back(name);
+        SaveState::FileMachineValue access;
+        access.name="access";access.type=SaveState::FileMachineValue::Type::unsigned_integer;
+        access.number=dos_clipboard_device_access;
+        if(dos_clipboard_device_access<1 || dos_clipboard_device_access>4)return false;
+        model.configuration.push_back(access);
+        SaveState::FileMachineValue secure;
+        secure.name="secure_mode";secure.type=SaveState::FileMachineValue::Type::boolean;
+        secure.number=control->SecureMode();model.configuration.push_back(secure);
+        description.owners.push_back(model);
+        description.links.push_back({"clipboard0","dos-device-registry","dos0"});
+        description.bindings.push_back({"clipboard0","ClipboardDevice","","clipboard0",2});
+        return true;
+    }
+    bool validateFileBytes(const std::string &bytes) const override {
+        auto *owner=DOS_CheckpointClipboardOwner();return owner && owner->restoreLogical(bytes,false);
+    }
+    void getFileBytes(std::ostream &out) override {
+        auto *owner=DOS_CheckpointClipboardOwner();std::string bytes;
+        if(!owner || !owner->checkpointLogical(bytes)){out.setstate(std::ios::failbit);return;}
+        out.write(bytes.data(),bytes.size());
+    }
+    bool installFileBytes(const std::string &bytes) override {
+        auto *owner=DOS_CheckpointClipboardOwner();return owner && owner->restoreLogical(bytes,true);
+    }
+    std::unique_ptr<SaveState::FileInstallStage> prepareFileInstall(const std::string &bytes) override {
+        auto *owner=DOS_CheckpointClipboardOwner();
+        if(!owner || !owner->restoreLogical(bytes,false))return {};
+        struct Stage final : SaveState::FileInstallStage {
+            device_CLIP *owner=nullptr;bool used=false;
+            bool commit() noexcept override {
+                if(used)return false;used=true;
+                if(DOS_CheckpointClipboardOwner()!=owner)return false;
+                owner->clearCheckpointCache();return true;
+            }
+        };
+        auto stage=std::unique_ptr<Stage>(new Stage);stage->owner=owner;
+        return std::unique_ptr<SaveState::FileInstallStage>(stage.release());
+    }
+} clipboard_device_state;
+}
+
 #endif
 
 bool DOS_Device::Read(uint8_t * data,uint16_t * size) {
@@ -1128,21 +1215,750 @@ Bitu INT29_HANDLER(void) {
 	return CBRET_NONE;
 }
 
+// Only these actual callback owners have covered logical state here. Names
+// are not callback identity: an external driver can advertise CON or NUL.
+extern bool MSCDEX_CheckpointDeviceIdentity(const DOS_Device *);
+extern bool SERIAL_CheckpointDeviceIdentity(const DOS_Device *,unsigned &);
+extern bool PARALLEL_CheckpointDeviceIdentity(const DOS_Device *,unsigned &);
+extern bool PARALLEL_CheckpointPrinterTarget(int &);
+bool DOS_CheckpointDeviceOwnerKnown(Bitu slot) {
+    if(slot>=DOS_DEVICES || !Devices[slot] || !Devices[slot]->GetName() ||
+       Devices[slot]->GetDeviceNumber()!=slot)return false;
+    for(Bitu i=0;i<DOS_DEVICES;i++)
+        if(i!=slot && Devices[i]==Devices[slot])return false;
+    auto *owner=Devices[slot];
+#if !defined(OSFREE)
+    // PRN has no private logical state: Write selects the first installed
+    // parallel owner. Its state/resources remain that owner's responsibility.
+    if(typeid(*owner)==typeid(device_PRN) && !strcmp(owner->GetName(),"PRN")) {
+        int target=-1;return PARALLEL_CheckpointPrinterTarget(target);
+    }
+#endif
+#if !defined(OSFREE)
+    if(owner==DOS_CheckpointClipboardOwner())return true;
+    unsigned port=0;
+    if(EMS_CheckpointDeviceIdentity(owner) || MSCDEX_CheckpointDeviceIdentity(owner) ||
+       SERIAL_CheckpointDeviceIdentity(owner,port) ||
+       PARALLEL_CheckpointDeviceIdentity(owner,port))return true;
+#endif
+    return (owner==DOS_CON && typeid(*owner)==typeid(device_CON) &&
+            !strcmp(owner->GetName(),"CON")) ||
+           (typeid(*owner)==typeid(device_NUL) && !strcmp(owner->GetName(),"NUL"));
+}
+
+// Future device opens copy base metadata from these native owners. Exact
+// compatibility includes those fields, not just callback type/slot occupancy.
+// This does not reconstruct native registry objects or mutate their metadata.
+bool DOS_CheckpointDeviceRegistry(std::string &out,bool capture) {
+    size_t at=0;
+    std::string bytes;
+    const auto byte=[&](uint8_t value) {
+        if(capture)bytes.push_back(char(value));
+        else if(at>=out.size() || static_cast<unsigned char>(out[at])!=value)return false;
+        ++at;return true;
+    };
+    const auto word=[&](uint64_t value,unsigned count) {
+        for(unsigned i=0;i<count;i++)if(!byte(uint8_t(value>>(8*i))))return false;
+        return true;
+    };
+    for(unsigned i=0;i<4;i++)if(!byte(uint8_t("DRI7"[i])))return false;
+    for(Bitu slot=0;slot<DOS_DEVICES;slot++) {
+        unsigned tag=0;
+        auto *owner=Devices[slot];
+        if(owner) {
+            if(!DOS_CheckpointDeviceOwnerKnown(slot) || owner->refCtr<0)return false;
+            if(typeid(*owner)==typeid(device_CON))tag=1;
+            else if(typeid(*owner)==typeid(device_NUL))tag=2;
+#if !defined(OSFREE)
+            else if(typeid(*owner)==typeid(device_PRN))tag=3;
+            else if((tag=EMS_CheckpointDeviceIdentity(owner))!=0) {}
+            else if(MSCDEX_CheckpointDeviceIdentity(owner))tag=6;
+            else if(owner==DOS_CheckpointClipboardOwner())tag=16;
+            else {unsigned port=0;
+                if(SERIAL_CheckpointDeviceIdentity(owner,port) && port<9)tag=7+port;
+                else if(PARALLEL_CheckpointDeviceIdentity(owner,port) && port<9)tag=17+port;
+                else return false;
+            }
+#else
+            else return false;
+#endif
+        }
+        if(!byte(uint8_t(tag)))return false;
+        if(owner && (!word(owner->flags,4) || !word(owner->attr,2) ||
+           !word(owner->time,2) || !word(owner->date,2) ||
+           !word(uint64_t(owner->refCtr),8) || !byte(owner->GetDrive())))return false;
+    }
+    if(!capture)return at==out.size();
+    out.swap(bytes);return true;
+}
+
+// Restore logical base metadata on already-resolved native device owners. This
+// deliberately does not construct/reorder registry objects. Decode ALL records
+// before effects; differing native topology remains an explicit refusal.
+struct DOSCheckpointRegistryStage {
+    struct Record {DOS_Device *owner;uint32_t flags;uint16_t attr,time,date;
+        Bits refs;uint8_t drive;};
+    Record records[DOS_DEVICES]={};
+    DOS_Device *owners[DOS_DEVICES]={};
+    bool used=false;
+    bool commit() noexcept {
+        if(used)return false;used=true;
+        // Objects are destination-owned; never reopen devices or decode here.
+        for(unsigned i=0;i<DOS_DEVICES;++i)if(Devices[i]!=owners[i])return false;
+        for(const auto &r:records)if(r.owner) {
+            r.owner->flags=r.flags;r.owner->attr=r.attr;r.owner->time=r.time;
+            r.owner->date=r.date;r.owner->refCtr=r.refs;r.owner->SetDrive(r.drive);
+        }
+        return true;
+    }
+};
+static bool DOSCheckpointPrepareRegistry(const std::string &bytes,
+                                         DOSCheckpointRegistryStage &stage) {
+    DOSCheckpointRegistryStage prepared;
+    std::string current;
+    if(!DOS_CheckpointDeviceRegistry(current,true) || bytes.size()<4 ||
+       bytes.compare(0,4,"DRI7"))return false;
+    size_t at=4,live_at=4;
+    const auto number=[&](unsigned n){uint64_t v=0;
+        for(unsigned i=0;i<n;++i)v|=uint64_t(uint8_t(bytes[at++]))<<(8*i);return v;};
+    for(unsigned i=0;i<DOS_DEVICES;++i) {
+        if(at>=bytes.size() || live_at>=current.size())return false;
+        prepared.owners[i]=Devices[i];
+        const auto tag=uint8_t(bytes[at++]);
+        if(tag!=uint8_t(current[live_at++]))return false;
+        if(!tag)continue;
+        if(bytes.size()-at<19 || current.size()-live_at<19)return false;
+        auto &r=prepared.records[i];r.owner=Devices[i];
+        r.flags=uint32_t(number(4));r.attr=uint16_t(number(2));
+        r.time=uint16_t(number(2));r.date=uint16_t(number(2));
+        const auto refs=number(8);
+        if(refs>uint64_t(std::numeric_limits<Bits>::max()))return false;
+        r.refs=Bits(refs);r.drive=uint8_t(number(1));live_at+=19;
+    }
+    if(at!=bytes.size() || live_at!=current.size())return false;
+    stage=prepared;
+    return true;
+}
+bool DOS_CheckpointRestoreDeviceRegistry(const std::string &bytes,bool apply) {
+    DOSCheckpointRegistryStage stage;
+    return DOSCheckpointPrepareRegistry(bytes,stage) && (!apply || stage.commit());
+}
+
 extern bool dos_kernel_disabled;
+
+// Strict capture must bind the actual console owner, not a historical slot or
+// an unrelated device merely advertising the same name. Observation only.
+const char *DOS_CheckpointConsoleRejection() {
+    if(dos_kernel_disabled)return "dos_kernel_disabled";
+    if(!DOS_CON)return "dos_console_missing";
+    unsigned matches=0;
+    for(unsigned i=0;i<DOS_DEVICES;i++)if(Devices[i]) {
+        // A missing name is not proof of an unrelated device. Refuse before
+        // strcmp or serialization rather than crash during readiness query.
+        if(!Devices[i]->GetName())return "dos_console_owner_mismatch";
+        if(Devices[i]==DOS_CON) {
+            ++matches;
+            if(typeid(*Devices[i])!=typeid(device_CON) ||
+               strcmp(Devices[i]->GetName(),"CON"))return "dos_console_owner_mismatch";
+        } else if(!strcmp(Devices[i]->GetName(),"CON"))return "dos_console_owner_mismatch";
+    }
+    if(matches!=1)return "dos_console_registry_mismatch";
+    if(!DOS_CON->CheckpointSelectedRoute())return "dos_console_route_unqualified";
+    std::string bytes;
+    return DOS_CON->CheckpointBytes(bytes) ? "" : "dos_console_logical_state_invalid";
+}
 
 // save state support
 void POD_Save_DOS_Devices( std::ostream& stream )
 {
-	if (!dos_kernel_disabled) {
-		if( strcmp( Devices[2]->GetName(), "CON" ) == 0 )
-			Devices[2]->SaveState(stream);
-	}
+    if(dos_kernel_disabled)return; // legacy disabled-kernel format has no CON bytes
+    if(*DOS_CheckpointConsoleRejection()) {stream.setstate(std::ios::failbit);return;}
+    DOS_CON->SaveState(stream);
 }
 
 void POD_Load_DOS_Devices( std::istream& stream )
 {
-	if (!dos_kernel_disabled) {
-		if( strcmp( Devices[2]->GetName(), "CON" ) == 0 )
-			Devices[2]->LoadState(stream, false);
-	}
+    if(dos_kernel_disabled)return;
+    if(*DOS_CheckpointConsoleRejection()) {stream.setstate(std::ios::failbit);return;}
+    DOS_CON->LoadState(stream, false);
+}
+
+bool DOS_CheckpointCountry(std::string &bytes,bool capture,bool apply);
+bool DOS_CheckpointTablePointers(std::string &bytes,const std::string &tables,bool capture,bool apply);
+bool DOS_CheckpointMemoryGeometry(std::string &bytes,bool capture);
+bool DOS_CheckpointCurrentMcbChain();
+bool DOS_CheckpointMcbImageInfo(const uint8_t *bytes,size_t size,uint16_t info_segment,uint16_t expected_first);
+// DN19 nested DOS record: LE u32 console, search, file and drive lengths, followed by
+// LE u16 memory strategy, DTB2 and DMS1, then CON1, SRS1, DFH1 and DDV3 bytes. The enclosing DOS codec
+// then LE u32 length, LFP1 host-side DTA patterns and fixed8-byte DSR1 routing and fixed1028-byte LFB1 bindings. The enclosing codec
+// must cover all remaining owners.
+// Coordinates can match the destination yet contradict other saved owners.
+static bool DOS_CheckpointSdaOwners(const std::string &tables,
+                                    const std::string &mscdex,
+                                    const std::string &callstate) {
+    if(callstate.size()!=33 || mscdex.size()!=9)return false;
+    const auto word=[](const std::string &s,size_t at) {
+        return unsigned(static_cast<unsigned char>(s[at])) |
+            (unsigned(static_cast<unsigned char>(s[at+1]))<<8);
+    };
+    const unsigned segment=word(callstate,23),offset=word(callstate,25),size=word(callstate,27);
+    // Check exact far bytes against saved cursor and table owners; bytes
+    // before the offset do not belong to this SDA.
+    if(!segment || !size ||
+       !DOS_CheckpointTablesOwnBytes(tables,segment,offset,size))return false;
+    const unsigned buffer=word(mscdex,5);
+    if(buffer) {
+        const unsigned first=segment*16u+offset,last=first+size;
+        const unsigned other=buffer*16u;
+        if(first<other+((2352u*2u+15u)/16u)*16u && other<last)return false;
+    }
+    return true;
+}
+
+// Join the native table extents with other saved owners, not merely each
+// other. All records were decoded before this cross-owner check.
+static bool DOS_CheckpointTableOwners(const std::string &pointers,const std::string &tables,
+                                     const std::string &mscdex,const std::string &callstate) {
+    if(pointers.size()!=38 || mscdex.size()!=9 || callstate.size()!=33)return false;
+    const auto word=[](const std::string &s,size_t at,unsigned count) {
+        uint32_t v=0;for(unsigned i=0;i<count;i++)v|=uint32_t(static_cast<unsigned char>(s[at+i]))<<(8*i);return v;
+    };
+    const uint64_t sda=uint64_t(word(callstate,23,2))*16u+word(callstate,25,2);
+    const uint64_t sda_end=sda+word(callstate,27,2);
+    const uint64_t msc=uint64_t(word(mscdex,5,2))*16u;
+    const uint64_t msc_end=msc+((2352u*2u+15u)/16u)*16u;
+    const unsigned offsets[]={8,12,16,20,24,32};
+    const unsigned sizes[]={64,64,192,32,400,DOS_DRIVES*word(pointers,34,2)};
+    for(unsigned i=0;i<6;i++) {
+        const uint32_t ptr=word(pointers,offsets[i],i==5?2:4);
+        if(!ptr)continue;
+        const uint32_t segment=i==5?ptr:ptr>>16,offset=i==5?0:ptr&65535u;
+        if(!DOS_CheckpointTablesOwnBytes(tables,segment,offset,sizes[i]))return false;
+        const uint64_t first=uint64_t(segment)*16u+offset,last=first+sizes[i];
+        if((first<sda_end && sda<last) || (msc && first<msc_end && msc<last))return false;
+    }
+    return true;
+}
+
+static bool DOS_CheckpointTerminalBindings(const DOS_CheckpointSearchState &searches,
+                                            const std::string &bindings) {
+    if(bindings.size()!=1028 || bindings.compare(0,4,"LFB1"))return false;
+    for(unsigned i=0;i<searches.terminals;i++) {
+        const auto &terminal=searches.terminal[i];
+        bool virtual_owner=false;
+        for(unsigned j=0;j<searches.owners;j++)
+            if(searches.owner[j].drive==terminal.drive)virtual_owner=searches.owner[j].kind==2;
+        // Actual virtual FindNext clears the global binding on LFN exhaustion.
+        // Slot256 is ordinary DTA; selector255 is not an LFN runtime route.
+        if(!virtual_owner || terminal.slot>=LFN_FILEFIND_MAX)continue;
+        const size_t at=4+size_t(terminal.slot)*4;
+        for(unsigned byte=0;byte<4;byte++)if(bindings[at+byte])return false;
+    }
+    return true;
+}
+
+bool DOS_CheckpointCaptureNested(std::string &out) {
+    if(*DOS_CheckpointConsoleRejection() || !DOS_CheckpointCurrentMcbChain())return false;
+    DOS_CheckpointSearchState searches{};
+    if(!DOS_CheckpointExportSearches(searches))return false;
+    std::string country;
+    if(!DOS_CheckpointCountry(country,true,false))return false;
+    std::string callstate;
+    if(!DOS_CheckpointCaptureCallState(callstate))return false;
+    std::string bindings;
+    if(!DOS_CheckpointCaptureLfnBindings(bindings) ||
+       !DOS_CheckpointTerminalBindings(searches,bindings))return false;
+    std::string routing;
+    if(!DOS_CheckpointCaptureSearchRouting(routing))return false;
+    std::string patterns;
+    if(!DOS_CheckpointCapturePatterns(patterns) || patterns.size()>UINT32_MAX)return false;
+    std::string drives;
+    if(!DOS_CheckpointCaptureDrives(drives) || drives.size()>UINT32_MAX)return false;
+    std::string mscdex_bytes;
+    if(!DOS_CheckpointCaptureMscdex(mscdex_bytes))return false;
+    std::string files;
+    if(!DOS_CheckpointCaptureFiles(files) || files.size()>UINT32_MAX)return false;
+    std::string tables;
+    if(!DOS_CheckpointCaptureTables(tables))return false;
+    std::string memory_geometry;
+    if(!DOS_CheckpointMemoryGeometry(memory_geometry,true))return false;
+    std::string table_pointers;
+    if(!DOS_CheckpointTablePointers(table_pointers,tables,true,false))return false;
+    std::string console;
+    std::vector<uint8_t> search;
+    if(!DOS_CON->CheckpointBytes(console) || !searches.encode(search) ||
+       console.size()>UINT32_MAX || search.size()>UINT32_MAX)return false;
+    const uint16_t strategy=DOS_GetMemAllocStrategy();
+    if(!DOS_ValidateMemAllocStrategy(strategy))return false;
+    std::string bytes("DN19",4);
+    auto word=[&](uint32_t v){for(unsigned i=0;i<4;i++)bytes.push_back(char((v>>(8*i))&255));};
+    word(static_cast<uint32_t>(console.size()));word(static_cast<uint32_t>(search.size()));word(static_cast<uint32_t>(files.size()));word(static_cast<uint32_t>(drives.size()));
+    bytes.push_back(char(strategy&255));bytes.push_back(char(strategy>>8));
+    bytes.append(tables);bytes.append(mscdex_bytes);
+    bytes.append(console);bytes.append(reinterpret_cast<const char*>(search.data()),search.size());
+    bytes.append(files);bytes.append(drives);
+    word(static_cast<uint32_t>(patterns.size()));bytes.append(patterns);bytes.append(routing);bytes.append(bindings);bytes.append(memory_geometry);bytes.append(table_pointers);bytes.append(country);bytes.append(callstate);
+    if(!DOS_CheckpointTableOwners(table_pointers,tables,mscdex_bytes,callstate) ||
+       !DOS_CheckpointSdaOwners(tables,mscdex_bytes,callstate) ||
+       !DOS_CheckpointTablesOwnRange(tables,
+          static_cast<unsigned char>(mscdex_bytes[5]) |
+          (uint16_t(static_cast<unsigned char>(mscdex_bytes[6]))<<8),(2352u*2u+15u)/16u))return false;
+    out.swap(bytes);return true;
+}
+
+// Stopped-lease native DOS preparation; private to this owner, not public
+// readiness or a portable archive. All allocations finish before commit.
+struct DOS_CheckpointNestedStage {
+    device_CON *owner=nullptr;
+    device_CON::CheckpointStage console_stage;
+    DOS_CheckpointSearchState searches{};
+    DOS_CheckpointDriveStage drive_stage;
+    uint16_t strategy=0;
+    std::string tables;
+    std::string mscdex_bytes;
+    std::string console;
+    std::string files;
+    std::string drives;
+    std::string patterns;
+    std::string routing;
+    std::string bindings;
+    std::string memory_geometry;
+    std::string table_pointers;
+    std::string country;
+    std::string callstate;
+};
+bool DOS_CheckpointPrepareNested(const std::string &bytes,DOS_CheckpointNestedStage &stage) {
+    stage.owner=nullptr;
+    if(bytes.size()<1221 || bytes.compare(0,4,"DN19") ||
+       *DOS_CheckpointConsoleRejection())return false;
+    size_t at=4;
+    auto word=[&](){uint32_t v=0;for(unsigned i=0;i<4;i++)
+        v|=uint32_t(static_cast<unsigned char>(bytes[at++]))<<(8*i);return v;};
+    const uint32_t console_size=word(),search_size=word(),file_size=word(),drive_size=word();
+    // Subtraction avoids overflow on 32-bit hosts and precedes slicing.
+    if(console_size>bytes.size()-1221 || search_size>bytes.size()-1221-console_size ||
+       file_size>bytes.size()-1221-console_size-search_size ||
+       drive_size>bytes.size()-1221-console_size-search_size-file_size)return false;
+    uint16_t &strategy=stage.strategy;strategy=static_cast<unsigned char>(bytes[20]) |
+        (uint16_t(static_cast<unsigned char>(bytes[21]))<<8);
+    if(!DOS_ValidateMemAllocStrategy(strategy))return false;
+    std::string &tables=stage.tables;tables=bytes.substr(22,32);
+    if(!DOS_CheckpointInstallTables(tables,false))return false;
+    std::string &mscdex_bytes=stage.mscdex_bytes;mscdex_bytes=bytes.substr(54,9);
+    if(!DOS_CheckpointInstallMscdex(mscdex_bytes,false) ||
+       !DOS_CheckpointTablesOwnRange(tables,
+          static_cast<unsigned char>(mscdex_bytes[5]) |
+          (uint16_t(static_cast<unsigned char>(mscdex_bytes[6]))<<8),(2352u*2u+15u)/16u))return false;
+    std::string &console=stage.console;console=bytes.substr(63,console_size);
+    auto &searches=stage.searches;searches={};
+    if(!DOS_CheckpointSearchState::decode(
+          reinterpret_cast<const uint8_t*>(bytes.data()+63+console_size),search_size,searches) ||
+       !DOS_CON->CheckpointInstall(console,false) ||
+       !DOS_CheckpointImportSearches(searches,false))return false;
+    std::string &files=stage.files;files=bytes.substr(63+console_size+search_size,file_size);
+    if(!DOS_CheckpointInstallFiles(files,false))return false;
+    std::string &drives=stage.drives;drives=bytes.substr(63+console_size+search_size+file_size,drive_size);
+    auto &drive_stage=stage.drive_stage;
+    if(!DOS_CheckpointPrepareDrives(drives,searches,drive_stage))return false;
+    at=63+size_t(console_size)+search_size+file_size+drive_size;
+    const uint32_t pattern_size=word();
+    if(pattern_size!=bytes.size()-at-1154)return false;
+    std::string &patterns=stage.patterns;patterns=bytes.substr(at,pattern_size);
+    if(!DOS_CheckpointInstallPatterns(patterns,false))return false;
+    std::string &routing=stage.routing;routing=bytes.substr(at+pattern_size,8);
+    if(!DOS_CheckpointInstallSearchRouting(routing,false))return false;
+    std::string &bindings=stage.bindings;bindings=bytes.substr(at+pattern_size+8,1028);
+    if(!DOS_CheckpointInstallLfnBindings(bindings,false) ||
+       !DOS_CheckpointTerminalBindings(searches,bindings))return false;
+    std::string &memory_geometry=stage.memory_geometry;memory_geometry=bytes.substr(bytes.size()-118,12);
+    if(!DOS_CheckpointMemoryGeometry(memory_geometry,false))return false;
+    std::string &table_pointers=stage.table_pointers;table_pointers=bytes.substr(bytes.size()-106,38);
+    if(!DOS_CheckpointTablePointers(table_pointers,tables,false,false))return false;
+    std::string &country=stage.country;country=bytes.substr(bytes.size()-68,35);
+    if(!DOS_CheckpointCountry(country,false,false))return false;
+    std::string &callstate=stage.callstate;callstate=bytes.substr(bytes.size()-33,33);
+    if(!DOS_CheckpointTableOwners(table_pointers,tables,mscdex_bytes,callstate) ||
+       !DOS_CheckpointInstallCallState(callstate,false) ||
+       !DOS_CheckpointSdaOwners(tables,mscdex_bytes,callstate))return false;
+    if(!DOS_CON->CheckpointPrepare(console,stage.console_stage))return false;
+    stage.owner=DOS_CON;return true;
+}
+bool DOS_CheckpointCommitNested(DOS_CheckpointNestedStage &stage) {
+    auto *owner=stage.owner;stage.owner=nullptr;
+    if(!owner || owner!=DOS_CON)return false;
+    auto &console_stage=stage.console_stage;
+    auto &searches=stage.searches;auto &drive_stage=stage.drive_stage;
+    auto &tables=stage.tables;
+    auto &mscdex_bytes=stage.mscdex_bytes;
+    auto &files=stage.files;
+    auto &patterns=stage.patterns;
+    auto &routing=stage.routing;
+    auto &bindings=stage.bindings;
+    auto &memory_geometry=stage.memory_geometry;
+    auto &table_pointers=stage.table_pointers;
+    auto &country=stage.country;
+    auto &callstate=stage.callstate;
+    const auto strategy=stage.strategy;
+    // No guest execution between prepared admission and commit.
+    // A violated internal invariant after effect is NOT a no-effect refusal.
+    if(!DOS_CON->CheckpointCommit(console_stage))
+        throw std::logic_error("console changed after nested DOS preflight");
+    if(!DOS_CheckpointImportSearches(searches,true))
+        throw std::logic_error("search owners changed after nested DOS preflight");
+    DOS_CheckpointCommitDrives(drive_stage);
+    if(!DOS_CheckpointInstallMscdex(mscdex_bytes,true))
+        throw std::logic_error("MSCDEX changed after nested DOS preflight");
+    if(!DOS_CheckpointInstallFiles(files,true))
+        throw std::logic_error("file graph changed after nested DOS preflight");
+    if(!DOS_CheckpointTablePointers(table_pointers,tables,false,true))
+        throw std::logic_error("table pointer owners changed after nested DOS preflight");
+    if(!DOS_CheckpointCountry(country,false,true))
+        throw std::logic_error("country owner changed after nested DOS preflight");
+    if(!DOS_CheckpointInstallTables(tables,true))
+        throw std::logic_error("tables changed after nested DOS preflight");
+    if(!DOS_CheckpointInstallPatterns(patterns,true))
+        throw std::logic_error("LFN patterns changed after nested DOS preflight");
+    if(!DOS_CheckpointInstallSearchRouting(routing,true))
+        throw std::logic_error("search routing changed after nested DOS preflight");
+    if(!DOS_CheckpointInstallLfnBindings(bindings,true))
+        throw std::logic_error("LFN bindings changed after nested DOS preflight");
+    if(!DOS_CheckpointInstallCallState(callstate,true))
+        throw std::logic_error("DOS call state changed after nested preflight");
+    if(!DOS_SetMemAllocStrategy(strategy))
+        throw std::logic_error("memory strategy changed after nested DOS preflight");
+    return true;
+}
+
+bool DOS_CheckpointInstallNested(const std::string &bytes,bool apply) {
+    DOS_CheckpointNestedStage stage;
+    return DOS_CheckpointPrepareNested(bytes,stage) && (!apply || DOS_CheckpointCommitNested(stage));
+}
+
+// Join decoded DOS nested bytes with their immutable physical RAM image before
+// any restore effects. The archive/RAM layout decoder remains the caller's
+// responsibility; this entry never uses current guest bytes as saved evidence.
+bool DOS_CheckpointPreflightImage(const std::string &nested,const uint8_t *ram,size_t size,uint16_t info_segment) {
+    if(!ram || size>0x100000u || !DOS_CheckpointInstallNested(nested,false))return false;
+    const size_t call=nested.size()-33;
+    const auto word=[&](size_t at) {
+        return uint32_t(static_cast<unsigned char>(nested[call+at])) |
+            (uint32_t(static_cast<unsigned char>(nested[call+at+1]))<<8);
+    };
+    const uint16_t first=static_cast<uint16_t>(word(20));
+    if(!DOS_CheckpointMcbImageInfo(ram,size,info_segment,first))return false;
+    // The info-block's guest first-DPB pointer and native DOS table record
+    // describe the same owner. Compare physical addresses (far aliases are
+    // legitimate), never the destination's current allocation.
+    const size_t dpb_at=size_t(info_segment)*16u+offsetof(DOS_InfoBlock::sDIB,firstDPB);
+    if(dpb_at>size || 4u>size-dpb_at)return false;
+    uint32_t guest_dpb=0;for(unsigned i=0;i<4;i++)guest_dpb|=uint32_t(ram[dpb_at+i])<<(8*i);
+    const size_t pointers=nested.size()-106; // DTP1 before country35 and DCS6-33
+    const auto pointer=[&](size_t offset) {
+        uint32_t value=0;for(unsigned i=0;i<4;i++)
+            value|=uint32_t(static_cast<unsigned char>(nested[pointers+offset+i]))<<(8*i);
+        return value;
+    };
+    const auto present=[&](uint32_t far_pointer,size_t span) {
+        const size_t at=size_t(far_pointer>>16)*16u+(far_pointer&65535u);
+        return at<=size && span<=size-at;
+    };
+    // Native table geometry can be valid while a truncated RAM image omits
+    // the bytes it designates. Join every actual table extent with this image.
+    const uint32_t table_sizes[]={64,64,192,32,400};
+    for(unsigned i=0;i<5;i++) {
+        const uint32_t ptr=pointer(8+4*i);
+        if(ptr && !present(ptr,table_sizes[i]))return false;
+    }
+    const uint32_t native_dpb=static_cast<unsigned char>(nested[pointers+32]) |
+        (uint32_t(static_cast<unsigned char>(nested[pointers+33]))<<8);
+    if(uint64_t(guest_dpb>>16)*16u+(guest_dpb&65535u)!=uint64_t(native_dpb)*16u)return false;
+    const unsigned stride=static_cast<unsigned char>(nested[pointers+34]) |
+        (unsigned(static_cast<unsigned char>(nested[pointers+35]))<<8);
+    if(!present(native_dpb<<16,size_t(DOS_DRIVES)*stride))return false;
+
+    const size_t sda=size_t(word(23))*16u+word(25),span=word(27);
+    if(sda>size || span>size-sda || span<0x17)return false;
+    // DOS_SetDefaultDrive updates both native and SDA drive; they must agree.
+    if(ram[sda+0x16]!=static_cast<unsigned char>(nested[call+22]))return false;
+    const uint32_t psp=uint32_t(ram[sda+0x10])|(uint32_t(ram[sda+0x11])<<8);
+    uint32_t dta=0;for(unsigned i=0;i<4;i++)dta|=uint32_t(ram[sda+0x0c+i])<<(8*i);
+    const size_t dta_phys=size_t(dta>>16)*16u+(dta&65535u);
+    const size_t psp_phys=size_t(psp)*16u;
+    // Structural accessible spans only: PSP ownership/signature and DTA search
+    // meaning are separate obligations, not inferred from these bounds.
+    if(!psp || psp_phys>size || 256u>size-psp_phys ||
+       dta_phys>size || 43u>size-dta_phys)return false;
+    // DOS_PSP::{Get,Set}FileHandle and FindFreeFileEntry use max_files
+    // (PSP:32h) and file_table (PSP:34h), not necessarily the inline20 bytes.
+    // The PSP span alone therefore cannot establish accessible handle storage.
+    const unsigned max_files=unsigned(ram[psp_phys+0x32]) |
+        (unsigned(ram[psp_phys+0x33])<<8);
+    uint32_t file_table=0;for(unsigned i=0;i<4;i++)
+        file_table|=uint32_t(ram[psp_phys+0x34+i])<<(8*i);
+    if(max_files && !present(file_table,max_files))return false;
+    const auto length=[&](size_t at) {
+        uint32_t value=0;for(unsigned i=0;i<4;i++)
+            value|=uint32_t(static_cast<unsigned char>(nested[at+i]))<<(8*i);
+        return value;
+    };
+    // InstallNested's completed decode established these lengths and DFH1
+    // framing. Join saved PSP bytes to saved descriptors, not current RAM.
+    const size_t files_at=63u+size_t(length(4))+size_t(length(8));
+    const size_t handles_at=size_t(file_table>>16)*16u+(file_table&65535u);
+    if(!DOS_CheckpointFileSelectors(nested.substr(files_at,length(12)),
+          max_files?ram+handles_at:nullptr,max_files))return false;
+
+
+    return true;
+}
+
+// Archive coordinator adapter: consume the memory owner's completed frame,
+// never legacy Memory POD or current RAM as a substitute for saved bytes.
+bool DOS_CheckpointPreflightRamFrame(const std::string &nested,const std::string &frame,uint16_t info_segment) {
+    const uint8_t *ram=nullptr;size_t size=0;
+    if(!MEM_CheckpointDecodeRam(frame,ram,size))return false;
+    return DOS_CheckpointPreflightImage(nested,ram,std::min(size,size_t(0x100000u)),info_segment);
+}
+
+// Joined archive-consumer admission. Invalidate a previous preparation before
+// any nested DOS parsing/allocation can fail. Saved DOS coordinates and Memory
+// preparation consume the same immutable RAM argument, never live guest bytes.
+bool DOS_CheckpointPrepareMemory(const std::string &nested,uint16_t info_segment,
+        const std::string &ram,const std::string &a20,const std::string &allocator,
+        const std::string &handlers,const std::string &lfb,MEM_CheckpointStage &stage) {
+    stage.Discard();
+    // Restoring saved RAM does not relocate the native DOS_InfoBlock object.
+    // GetPointer exposes its segment plus the fixed firstDPB offset. Require
+    // that exact native coordinate before trusting saved info-root validation.
+    const uint32_t native_info=dos_infoblock.GetPointer();
+    if(uint16_t(native_info>>16)!=info_segment ||
+       uint16_t(native_info)!=offsetof(DOS_InfoBlock::sDIB,firstDPB))return false;
+    if(!DOS_CheckpointPreflightRamFrame(nested,ram,info_segment))return false;
+    return MEM_CheckpointPrepare(ram,a20,allocator,handlers,lfb,stage);
+}
+
+// Synchronous stopped-lease consumer: prepare BOTH owners before the first
+// write. No public admission/session semantics or readiness qualification here.
+bool DOS_CheckpointRestoreMemory(const std::string &nested,uint16_t info_segment,
+        const std::string &ram,const std::string &a20,const std::string &allocator,
+        const std::string &handlers,const std::string &lfb) {
+    DOS_CheckpointNestedStage dos_stage;
+    MEM_CheckpointStage memory_stage;
+    if(!DOS_CheckpointPrepareMemory(nested,info_segment,ram,a20,allocator,handlers,lfb,memory_stage) ||
+       !DOS_CheckpointPrepareNested(nested,dos_stage))return false;
+    // All allocations and native DOS checks precede Memory effects. Caller must
+    // keep the lease: no guest execution or external callback can intervene.
+    if(!MEM_CheckpointCommit(memory_stage))return false;
+    if(!DOS_CheckpointCommitNested(dos_stage))
+        throw std::logic_error("DOS owner lost after joined Memory commit");
+    return true;
+}
+
+bool DOS_CheckpointCaptureVirtualInventory(std::string &out);
+bool DOS_CheckpointMatchVirtualInventory(const std::string &bytes);
+bool DOS_CheckpointCaptureGlobals(std::string &out);
+bool DOS_CheckpointInstallGlobals(const std::string &bytes,bool apply);
+
+// One logical captured payload binds DOS coordinates and completed component
+// bytes. This codec is internal; it does not assert profile qualification.
+static bool DOS_CheckpointDecodeMemory(const std::string &bytes,uint16_t &info,
+                                      std::string (&parts)[11],
+                                      const uint8_t **borrowed_ram=nullptr,size_t *ram_size=nullptr) {
+    if(bytes.size()<50 || bytes.compare(0,4,"DMJH"))return false;
+    const auto byte=[&](size_t at){return static_cast<unsigned char>(bytes[at]);};
+    const uint16_t saved_info=uint16_t(byte(4)|(unsigned(byte(5))<<8));
+    size_t at=50;
+    uint32_t lengths[11];
+    // Validate the complete envelope before any allocation: a malformed late
+    // length must not become an OOM exception after copying earlier payloads.
+    for(unsigned part=0;part<11;part++) {
+        uint32_t length=0;for(unsigned i=0;i<4;i++)length|=uint32_t(byte(6+part*4+i))<<(8*i);
+        if(length>bytes.size()-at)return false;
+        lengths[part]=length;at+=length;
+    }
+    if(at!=bytes.size())return false;
+    const uint8_t *ram=nullptr;size_t size=0;
+    if(borrowed_ram) {
+        if(!ram_size || lengths[1]<12)return false;
+        const size_t start=50+lengths[0];
+        if(bytes.compare(start,4,"RAM1"))return false;
+        uint64_t length=0;for(unsigned i=0;i<8;i++)
+            length|=uint64_t(byte(start+4+i))<<(8*i);
+        if(!length || length%4096u || length!=lengths[1]-12u)return false;
+        ram=reinterpret_cast<const uint8_t*>(bytes.data()+start+12);size=size_t(length);
+    }
+    std::string decoded[11];at=50;
+    for(unsigned part=0;part<11;part++) {
+        if(part!=1 || !borrowed_ram)decoded[part]=bytes.substr(at,lengths[part]);
+        at+=lengths[part];
+    }
+    if(borrowed_ram){*borrowed_ram=ram;*ram_size=size;}
+    for(unsigned part=0;part<11;part++)parts[part].swap(decoded[part]);
+    info=saved_info;return true;
+}
+// Archive coherence is independent of native destination compatibility. Both
+// individually valid records can disagree and must not be installed in sequence.
+bool DOS_CheckpointMatchMemoryBytes(const std::string &dos_bytes,const std::string &memory_bytes) {
+    uint16_t info=0;std::string parts[11];const uint8_t *ram=nullptr;size_t size=0;
+    return DOS_CheckpointDecodeMemory(dos_bytes,info,parts,&ram,&size) &&
+        MEM_CheckpointMatchRamBytes(memory_bytes,ram,size,parts[2],parts[3],parts[4],parts[5],parts[6]);
+}
+static bool DOS_CheckpointGlobalOwners(const std::string &,const std::string &);
+// Compare the existing DOS-owned DMG1 slot, never recapture destination RAM or
+// create a second geometry installer. Complete payload validators remain required.
+bool DOS_CheckpointMatchGeometryBytes(const std::string &bytes,const std::string &geometry) {
+    uint16_t info=0;std::string parts[11];const uint8_t *ram=nullptr;size_t size=0;
+    return geometry.size()==12 && geometry.compare(0,4,"DMG1")==0 &&
+        DOS_CheckpointDecodeMemory(bytes,info,parts,&ram,&size) &&
+        parts[0].size()>=1221 && parts[0].compare(0,4,"DN19")==0 &&
+        parts[0].compare(parts[0].size()-118,12,geometry)==0;
+}
+
+// Saved-registry coherence, independent of destination slot ordering. Native
+// DOS registry admission/installation remains the DOS owner's responsibility.
+bool DOS_CheckpointMatchEMSDeviceBytes(const std::string &bytes,unsigned expected) {
+    if(expected!=0 && expected!=4 && expected!=5)return false;
+    uint16_t info=0;std::string parts[11];
+    if(!DOS_CheckpointDecodeMemory(bytes,info,parts))return false;
+    const auto &registry=parts[9];
+    if(registry.size()<4 || registry.compare(0,4,"DRI7"))return false;
+    size_t at=4;unsigned found=0;
+    for(unsigned slot=0;slot<DOS_DEVICES;++slot) {
+        if(at==registry.size())return false;
+        const unsigned tag=static_cast<unsigned char>(registry[at++]);
+        if(tag>25)return false;
+        if(tag==4 || tag==5){if(found || tag!=expected)return false;found=tag;}
+        if(tag) {
+            if(registry.size()-at<19)return false;
+            at+=19;
+        }
+    }
+    return at==registry.size() && found==expected;
+}
+
+bool DOS_CheckpointCaptureMemory(uint16_t info_segment,std::string &out) {
+    std::string parts[11];
+    if(!DOS_CheckpointCaptureNested(parts[0]) || !MEM_CheckpointCaptureRam(parts[1]) ||
+       !MEM_CheckpointCaptureA20(parts[2]) || !MEM_CheckpointCaptureAllocator(parts[3]) ||
+       !MEM_CheckpointCaptureHandlers(parts[4]) || !MEM_CheckpointCaptureLfb(parts[5]) || !MEM_CheckpointCaptureRouting(parts[6]) ||
+       !DOS_CheckpointCaptureGlobals(parts[7]) || !DOS_CheckpointCaptureVirtualInventory(parts[8]) || !DOS_CheckpointDeviceRegistry(parts[9],true) || !DOS_CheckpointMultiplex(parts[10],true))return false;
+    if(!DOS_CheckpointGlobalOwners(parts[0],parts[7]))return false;
+    MEM_CheckpointStage validation;
+    DOS_CheckpointNestedStage dos_validation;
+    // Capture may publish only bytes accepted by both actual restore owners.
+    // Nested export alone does not exercise retained drive/console preparation.
+    if(!DOS_CheckpointPrepareMemory(parts[0],info_segment,parts[1],parts[2],parts[3],parts[4],parts[5],validation) ||
+       !DOS_CheckpointPrepareNested(parts[0],dos_validation))return false;
+    std::string bytes("DMJH",4);
+    bytes.push_back(char(info_segment));bytes.push_back(char(info_segment>>8));
+    for(const auto &part:parts) {
+        if(part.size()>UINT32_MAX)return false;
+        for(unsigned i=0;i<4;i++)bytes.push_back(char(uint32_t(part.size())>>(8*i)));
+    }
+    for(const auto &part:parts)bytes.append(part);
+    out.swap(bytes);return true;
+}
+// DCP packet bytes belong to the captured DOS table allocator, never a
+// destination-RAM substitute. Native coordinates are matched by DGL2.
+static bool DOS_CheckpointGlobalOwners(const std::string &nested,const std::string &globals) {
+    if(nested.size()<1221 || globals.size()<21)return false;
+    const auto word=[](const std::string &s,size_t at,unsigned count) {
+        uint32_t v=0;for(unsigned i=0;i<count;i++)
+            v|=uint32_t(static_cast<unsigned char>(s[at+i]))<<(8*i);
+        return v;
+    };
+    const uint32_t dcp=word(globals,12,2),first=dcp*16u;
+    const uint32_t size=word(globals,14,1)*16u,last=first+size;
+    if(!DOS_CheckpointTablesOwnBytes(nested.substr(22,32),dcp,0,size))return false;
+    const auto overlaps=[&](uint32_t start,uint32_t length) {
+        return first<uint64_t(start)+length && start<last;
+    };
+    const size_t call=nested.size()-33,pointers=nested.size()-106;
+    if(overlaps(word(nested,call+23,2)*16u+word(nested,call+25,2),word(nested,call+27,2)) ||
+       overlaps(word(nested,55,2)*16u,((2352u*2u+15u)/16u)*16u))return false;
+    // DCP is a separate DOS_GetMemory allocation, not merely any bytes inside
+    // the broad table allocator. Do not admit a packet alias of another owner.
+    const unsigned offsets[]={8,12,16,20,24,32};
+    const unsigned sizes[]={64,64,192,32,400,DOS_DRIVES*word(nested,pointers+34,2)};
+    for(unsigned i=0;i<6;i++) {
+        const uint32_t ptr=word(nested,pointers+offsets[i],i==5?2:4);
+        if(!ptr)continue;
+        const uint32_t start=i==5?ptr*16u:(ptr>>16)*16u+(ptr&65535u);
+        if(overlaps(start,sizes[i]))return false;
+    }
+    return true;
+}
+// Production Component validation uses the very same saved bytes, routing,
+// globals and both owner preparations as restore, but never commits effects.
+// This is structural/native compatibility, not whole-profile readiness.
+bool DOS_CheckpointValidateMemoryBytes(const std::string &bytes) {
+    DOS_CheckpointMultiplexStage multiplex_stage;
+    uint16_t info=0;std::string parts[11];const uint8_t *ram=nullptr;size_t size=0;
+    if(!DOS_CheckpointDecodeMemory(bytes,info,parts,&ram,&size) || !MEM_CheckpointMatchRouting(parts[6]) ||
+       !DOS_CheckpointInstallGlobals(parts[7],false) || !DOS_CheckpointMatchVirtualInventory(parts[8]) || !DOS_CheckpointRestoreDeviceRegistry(parts[9],false) || !DOS_CheckpointPrepareMultiplex(parts[10],multiplex_stage) ||
+       !DOS_CheckpointGlobalOwners(parts[0],parts[7]))return false;
+    DOS_CheckpointNestedStage dos_stage;
+    MEM_CheckpointStage memory_stage;
+    const auto native_info=dos_infoblock.GetPointer();
+    return uint16_t(native_info>>16)==info &&
+           uint16_t(native_info)==offsetof(DOS_InfoBlock::sDIB,firstDPB) &&
+           DOS_CheckpointPreflightImage(parts[0],ram,std::min(size,size_t(0x100000u)),info) &&
+           MEM_CheckpointPrepareBorrowed(ram,size,parts[2],parts[3],parts[4],parts[5],memory_stage) &&
+           DOS_CheckpointPrepareNested(parts[0],dos_stage);
+}
+bool DOS_CheckpointRestoreMemoryBytes(const std::string &bytes) {
+    DOS_CheckpointMultiplexStage multiplex_stage;
+    uint16_t info=0;std::string parts[11];
+    if(!DOS_CheckpointDecodeMemory(bytes,info,parts) || !MEM_CheckpointMatchRouting(parts[6]) ||
+       !DOS_CheckpointInstallGlobals(parts[7],false) || !DOS_CheckpointMatchVirtualInventory(parts[8]) || !DOS_CheckpointRestoreDeviceRegistry(parts[9],false) || !DOS_CheckpointPrepareMultiplex(parts[10],multiplex_stage) ||
+       !DOS_CheckpointGlobalOwners(parts[0],parts[7]))return false;
+    if(!DOS_CheckpointRestoreMemory(parts[0],info,parts[1],parts[2],parts[3],parts[4],parts[5]))return false;
+    // Same stopped lease, no yield or allocating operation since preflight.
+    if(!DOS_CheckpointRestoreDeviceRegistry(parts[9],true) ||
+       !DOS_CheckpointCommitMultiplex(multiplex_stage) || !DOS_CheckpointInstallGlobals(parts[7],true))
+        throw std::logic_error("DOS globals changed after joined restore");
+    return true;
+}
+
+// Strict archive plan: Memory is the sole RAM/mapping installer. This DOS
+// adapter consumes the already-installed Memory state, never replays it.
+// The synchronous joined helper above remains for its existing bounded users.
+std::unique_ptr<SaveState::FileInstallStage>
+DOS_CheckpointPrepareOwnersBytes(const std::string &bytes) {
+    struct Stage final : SaveState::FileInstallStage {
+        std::string saved,parts[11];
+        const uint8_t *ram=nullptr;size_t ram_size=0;
+        DOS_CheckpointMultiplexStage multiplex;
+        DOS_CheckpointNestedStage nested;
+        DOSCheckpointRegistryStage registry;
+        bool used=false;
+        bool commit() override {
+            if(used)return false;used=true;
+            // Memory is the sole installer. Crosscheck against its just-committed
+            // bytes; never prepare/reinstall its graph after mutation begins.
+            if(!MEM_CheckpointMatchesInstalledRam(ram,ram_size,parts[2],parts[3],parts[4],parts[5],parts[6]))return false;
+            if(!DOS_CheckpointCommitNested(nested))return false;
+            if(!registry.commit() ||
+               !DOS_CheckpointCommitMultiplex(multiplex) || !DOS_CheckpointInstallGlobals(parts[7],true))
+                throw std::logic_error("DOS globals changed after strict owner commit");
+            return true;
+        }
+    };
+    std::unique_ptr<Stage> stage(new Stage);stage->saved=bytes;
+    uint16_t info=0;auto &parts=stage->parts;
+    if(!DOS_CheckpointDecodeMemory(stage->saved,info,parts,&stage->ram,&stage->ram_size) ||
+       !MEM_CheckpointMatchRouting(parts[6]) || !DOS_CheckpointInstallGlobals(parts[7],false) ||
+       !DOS_CheckpointMatchVirtualInventory(parts[8]) ||
+       !DOSCheckpointPrepareRegistry(parts[9],stage->registry) || !DOS_CheckpointPrepareMultiplex(parts[10],stage->multiplex) ||
+       !DOS_CheckpointGlobalOwners(parts[0],parts[7]))return {};
+    const auto native_info=dos_infoblock.GetPointer();
+    if(uint16_t(native_info>>16)!=info ||
+       uint16_t(native_info)!=offsetof(DOS_InfoBlock::sDIB,firstDPB) ||
+       !DOS_CheckpointPreflightImage(parts[0],stage->ram,std::min(stage->ram_size,size_t(0x100000u)),info) ||
+       !DOS_CheckpointPrepareNested(parts[0],stage->nested))return {};
+    return std::unique_ptr<SaveState::FileInstallStage>(stage.release());
+}
+bool DOS_CheckpointRestoreOwnersBytes(const std::string &bytes) {
+    auto stage=DOS_CheckpointPrepareOwnersBytes(bytes);
+    return stage && stage->commit();
 }

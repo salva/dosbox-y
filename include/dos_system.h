@@ -19,6 +19,7 @@
 
 #ifndef DOSBOX_DOS_SYSTEM_H
 #define DOSBOX_DOS_SYSTEM_H
+#include <list>
 
 #include "cross.h"
 #include "string.h"
@@ -132,6 +133,7 @@ public:
 	virtual bool	WriteToControlChannel(PhysPt bufptr,uint16_t size,uint16_t * retcode);
 	virtual uint8_t	GetStatus(bool input_flag);
 	void SetDeviceNumber(Bitu num) { devnum=num;}
+    Bitu GetDeviceNumber() const { return devnum; }
 private:
 	Bitu devnum = 0;
 };
@@ -205,6 +207,54 @@ class DOS_Drive;
 
 class DOS_Drive_Cache {
 public:
+    // Count actual cache-owned FindFirst snapshots, independent of current DTA.
+    // This is lifetime observation only, not terminal/allocator serialization.
+    size_t CheckpointLiveSearches() const {
+        size_t live=0;
+        for(const auto *context : dirFindFirst)if(context)++live;
+        return live;
+    }
+    // Slot history is independent of guest DTA selection. Never serialize a
+    // host iterator; strict payload will carry IDs/errors and allocator only.
+    size_t CheckpointTerminalSearches() const {
+        size_t count=0;for(bool terminal:checkpoint_terminal)if(terminal)++count;
+        return count;
+    }
+    bool CheckpointSearchHistoryKnown() const {return checkpoint_history_known;}
+    uint16_t CheckpointNextSearchID() const {return nextFreeFindFirst;}
+    struct CheckpointSearchState {
+        uint16_t next=0,count=0;
+        uint16_t terminal[64]={};
+    };
+    bool CheckpointExportSearches(CheckpointSearchState &out) const {
+        if(!checkpoint_history_known || CheckpointLiveSearches() ||
+           CheckpointTerminalSearches()>64 || nextFreeFindFirst>=MAX_OPENDIRS)return false;
+        CheckpointSearchState value{};value.next=nextFreeFindFirst;
+        for(uint16_t i=0;i<MAX_OPENDIRS;i++)
+            if(checkpoint_terminal[i])value.terminal[value.count++]=i;
+        out=value;return true;
+    }
+    static bool CheckpointValidateSearches(const CheckpointSearchState &value) {
+        if(value.next>=MAX_OPENDIRS || value.count>64)return false;
+        for(unsigned i=0;i<value.count;i++)
+            if(value.terminal[i]>=MAX_OPENDIRS ||
+               (i && value.terminal[i]<=value.terminal[i-1]))return false;
+        for(unsigned i=value.count;i<64;i++)if(value.terminal[i])return false;
+        return true;
+    }
+    bool CheckpointImportSearches(const CheckpointSearchState &value,bool apply=true) {
+        // Reject bootstrap live/terminal history instead of aliasing saved DTAs.
+        // Caller must validate drive/error records and all owners before commit.
+        if(!CheckpointValidateSearches(value) || CheckpointLiveSearches() ||
+           CheckpointTerminalSearches() || !checkpoint_history_known)return false;
+        if(!apply)return true;
+        nextFreeFindFirst=value.next;
+        for(unsigned i=0;i<value.count;i++)checkpoint_terminal[value.terminal[i]]=true;
+        return true;
+    }
+
+
+
 	DOS_Drive_Cache					(void);
 	DOS_Drive_Cache					(const char* path, DOS_Drive *drive); 
 	~DOS_Drive_Cache				(void);
@@ -232,6 +282,25 @@ public:
 	void		MediaChange			(void);
 	void		SetLabel			(const char* vname,bool cdrom,bool allowupdate);
 	char*		GetLabel			(void) { return label; };
+    bool CheckpointLabelBytes(std::string &out) const {
+        const char *end=static_cast<const char*>(memchr(label,0,sizeof(label)));
+        if(!end)return false;
+        std::string bytes(sizeof(label)+1,0);
+        memcpy(&bytes[0],label,end-label);bytes[sizeof(label)]=updatelabel?1:0;
+        out.swap(bytes);return true;
+    }
+    bool CheckpointInstallLabel(const std::string &bytes,bool apply,size_t offset=0) {
+        if(offset>bytes.size() || bytes.size()-offset<sizeof(label)+1 ||
+           (!offset && bytes.size()!=sizeof(label)+1))return false;
+        const char *start=bytes.data()+offset;
+        const char *end=static_cast<const char*>(memchr(start,0,sizeof(label)));
+        if(!end || static_cast<unsigned char>(start[sizeof(label)])>1)return false;
+        for(const char *p=end;p<start+sizeof(label);p++)if(*p)return false;
+        if(!apply)return true;
+        memcpy(label,start,sizeof(label));updatelabel=start[sizeof(label)]!=0;
+        return true;
+    }
+
 
 	class CFileInfo {
 	public:
@@ -256,6 +325,29 @@ public:
 		std::vector<CFileInfo*>	fileList;
 		std::vector<CFileInfo*>	longNameList;
 	};
+
+    // Tree portion of the persistent cache. Other cache routing/path owners
+    // must be joined before strict DOS file qualification.
+    static bool CheckpointTreeBytes(const CFileInfo *root,std::string &out);
+    static bool CheckpointInstallTree(const std::string &bytes,CFileInfo *&root,bool apply);
+    struct CheckpointCacheState {
+        CFileInfo *root=nullptr,*saved=nullptr;
+        CFileInfo *routing[MAX_OPENDIRS]={};
+        char path[CROSS_LEN]={},base[CROSS_LEN]={},saved_path[CROSS_LEN]={},expanded[CROSS_LEN]={};
+        char names[MAX_OPENDIRS]={},volume[CROSS_LEN]={};
+        bool first=false,update=false,terminal[MAX_OPENDIRS]={};
+        TDirSort sort=NOSORT;
+        uint16_t search=0,next=0;
+        bool prepared=false; // consumed by commit; a stage cannot replay effects
+        CheckpointCacheState()=default;
+        ~CheckpointCacheState();
+        CheckpointCacheState(const CheckpointCacheState&)=delete;
+        CheckpointCacheState &operator=(const CheckpointCacheState&)=delete;
+    };
+    bool CheckpointCacheBytes(std::string &out) const;
+    bool CheckpointPrepareCache(const std::string &bytes,CheckpointCacheState &out) const;
+    void CheckpointCommitCache(CheckpointCacheState &state) noexcept;
+
 
 private:
 	void ClearFileInfo(CFileInfo *dir);
@@ -291,6 +383,9 @@ private:
 	char		dirSearchName		[MAX_OPENDIRS] = {};
 	CFileInfo*	dirFindFirst		[MAX_OPENDIRS] = {};
 	uint16_t		nextFreeFindFirst = 0;
+    bool checkpoint_terminal[MAX_OPENDIRS] = {};
+    bool checkpoint_history_known = true;
+
 
 	char		label				[CROSS_LEN] = {};
 	bool		updatelabel = false;
@@ -369,11 +464,25 @@ enum { DOS_SEEK_SET=0,DOS_SEEK_CUR=1,DOS_SEEK_END=2};
 */
 
 typedef bool (MultiplexHandler)(void);
-void DOS_AddMultiplexHandler(MultiplexHandler * handler);
+void DOS_AddMultiplexHandler(MultiplexHandler * handler,const char *identity=nullptr);
+// Stopped-owner logical order; unknown/duplicate owners refuse. Apply stages
+// native list allocation before swapping; no guest calls or handler recreation.
+bool DOS_CheckpointMultiplex(std::string &bytes,bool capture,bool apply=false);
+bool DOS_CheckpointMemoryGeometry(std::string &bytes,bool capture);
+bool DOS_CheckpointMatchGeometryBytes(const std::string &,const std::string &);
+struct DOS_CheckpointMultiplexStage {
+    std::list<MultiplexHandler*> source,ordered;bool prepared=false;
+};
+bool DOS_CheckpointPrepareMultiplex(std::string &,DOS_CheckpointMultiplexStage &);
+bool DOS_CheckpointCommitMultiplex(DOS_CheckpointMultiplexStage &);
+
 void DOS_DelMultiplexHandler(MultiplexHandler * handler);
 
 /* AddDevice stores the pointer to a created device */
 void DOS_AddDevice(DOS_Device * adddev);
+// Exact native EMS identity/policy witness; never matches an advertised name alone.
+unsigned EMS_CheckpointDeviceIdentity(const DOS_Device *device);
+bool DOS_CheckpointMatchEMSDeviceBytes(const std::string &bytes,unsigned expected);
 /* DelDevice destroys the device that is pointed to. */
 void DOS_DelDevice(DOS_Device * dev);
 

@@ -24,9 +24,11 @@
 #include <string>
 
 #include "dosbox.h"
+#include "../debug/debug_lua.h"
 #include "logging.h"
 #include "mem.h"
 #include "dos_inc.h"
+#include "drives.h"
 #include "regs.h"
 #include "callback.h"
 #include "debug.h"
@@ -297,6 +299,10 @@ static void SetupCMDLine(uint16_t pspseg, const DOS_ParamBlock& block) {
  *        an error code so that the INT 21h EXEC call can print an informative
  *        error message! --J.C. */
 bool DOS_Execute(const char* name, PhysPt block_pt, uint16_t flags) {
+
+#if C_DEBUG_LUA
+    const std::string entry_name(name);
+#endif
 	EXE_Header head;Bitu i;
 	uint16_t fhandle;uint16_t len;uint32_t pos;
 	uint16_t pspseg;
@@ -368,6 +374,11 @@ bool DOS_Execute(const char* name, PhysPt block_pt, uint16_t flags) {
 			return false;
 		}
 	}
+#if C_DEBUG_LUA
+    // Provenance from the actual successful open, including fallback opens.
+    std::string entry_executable;
+    DOS_CheckpointExecutable(fhandle,entry_executable);
+#endif
 	len=sizeof(EXE_Header);
 	if (!DOS_ReadFile(fhandle,(uint8_t *)&head,&len)) {
 		DOS_CloseFile(fhandle);
@@ -968,6 +979,9 @@ bool DOS_Execute(const char* name, PhysPt block_pt, uint16_t flags) {
 #if C_DEBUG		
 		/* Started from debug.com, then set breakpoint at start */
 		DEBUG_CheckExecuteBreakpoint(RealSeg(csip),RealOff(csip));
+#if C_DEBUG_LUA
+        Debugger_EntryLoaded(entry_name.c_str(),pspseg,loadseg,RealSeg(csip),RealOff(csip),entry_executable.c_str());
+#endif
 #endif
 		return true;
 	}

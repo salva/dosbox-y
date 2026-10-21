@@ -28,7 +28,7 @@
 
 static inline void conc4d_sub_func(const SRCTYPE* &src, SRCTYPE* &cache, PTYPE* &line0, const unsigned int block_proc, Bitu &hadChange) {
 #if !defined(C_SCALER_FULL_LINE)
-        if (memcmp(src,cache,block_proc * sizeof(SRCTYPE)) == 0
+        if (!render.scale.sourceCacheInvalid && memcmp(src,cache,block_proc * sizeof(SRCTYPE)) == 0
 # if (SBPP == 9)
 		&& !(
 			render.pal.modified[src[0]] | 
@@ -86,7 +86,11 @@ static inline void conc4d_sub_func(const SRCTYPE* &src, SRCTYPE* &cache, PTYPE* 
 		do {
 			const SRCTYPE S = *src++;
 			*cache++ = S;
-			const PTYPE P = PMAKE(S);
+            PTYPE P = PMAKE(S);
+#if DBPP == 32 && SBPP != 8 && SBPP != 9
+            if(render.scale.mapRGB32)
+                P=PTYPE(render.scale.mapRGB32(uint8_t(P>>16),uint8_t(P>>8),uint8_t(P)));
+#endif
 			SCALERFUNC;
 			line0 += SCALERWIDTH;
 #if (SCALERHEIGHT > 1) 

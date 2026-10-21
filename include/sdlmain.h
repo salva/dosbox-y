@@ -261,4 +261,8 @@ typedef struct {
 BOOL CALLBACK EnumDispProc(HMONITOR hMon, HDC dcMon, RECT* pRcMon, LPARAM lParam);
 #endif
 
+// Emulator-thread accepted-motion primitive; does not validate native profile.
+void GFX_DispatchMappedMouseMotion(int32_t host_x, int32_t host_y,
+                                 int32_t relative_x, int32_t relative_y);
+
 #endif /*DOSBOX_SDLMAIN_H*/

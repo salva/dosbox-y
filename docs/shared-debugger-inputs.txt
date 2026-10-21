@@ -1,0 +1,93 @@
+# Shared debugger review input manifest
+Generated from immutable Git trees; blob IDs are Git SHA-1, not working-file hashes.
+Remote: https://github.com/joncampbell123/dosbox-x.git
+Accepted scope: card-b-a brief v1; card-b brief v1; project brief v7.
+Design output: docs/shared-debugger-{design,sources,handoff}.md; commit identity reported in card status.
+
+[Y] commit d37ce64ed66d5be924744828f1612a74a8313ca1
+tree 2867ac2a082106029ec6de94802edb41fc337585
+cf708a920a3ff0fa4fc4fedf906febb6af86efc3  TODO.md
+80e9f444b9eebb899a369f151e62b064f048806c  docs/PROJECT-HANDOFF.md
+192ae91d69ca74fe70191dbf120315bd03857a22  docs/design-alternatives/dosbox-y-demand-mcp-design-20261020/F01-demand-mcp/01-analysis-r1.md
+c057bad38762bded618a92a3b193aac98af5c5b8  docs/design-alternatives/dosbox-y-demand-mcp-design-20261020/F01-demand-mcp/01-analysis-r2.md
+baf0bfb7f3bd4f8b4f9d8fa42c3a7efda7bc23b9  docs/design-alternatives/dosbox-y-demand-mcp-design-20261020/F01-demand-mcp/01-analysis-r3.md
+cb1c1c898211dfa82dfec62f0cd9535bbf2032a7  docs/design-alternatives/dosbox-y-demand-mcp-design-20261020/F01-demand-mcp/02-design-r1.md
+a819470b0b5673c0680d13ee8d76f11214fdefab  docs/design-alternatives/dosbox-y-demand-mcp-design-20261020/F01-demand-mcp/02-design-r2.md
+3f0c60dbaaf2467b2f73adcae463297371c9addc  docs/design-alternatives/dosbox-y-demand-mcp-design-20261020/F01-demand-mcp/02-design-r3.md
+d5fe90e0b31c389e69e9361dd7a03486b8151cc7  docs/design-alternatives/dosbox-y-demand-mcp-design-20261020/F01-demand-mcp/03-plan-r1.md
+628ce0a3d226e2c3babe674f9bef3ee0f9197cf5  docs/design-alternatives/dosbox-y-demand-mcp-design-20261020/F01-demand-mcp/03-plan-r2.md
+4ba16ba1e3662f679ab4301f04e840ae3b91d9d5  docs/design-alternatives/dosbox-y-demand-mcp-design-20261020/F01-demand-mcp/03-plan-r3.md
+6bb60f8e4fd3c32e459ad7f2c695e57f7bcb8a8d  docs/design-alternatives/dosbox-y-demand-mcp-design-20261020/F01-demand-mcp/04-disposition-r2.md
+8d16a7343b649760154c741317cb62c53d2a6d3e  docs/design-alternatives/dosbox-y-demand-mcp-design-20261020/F01-demand-mcp/04-disposition-r3.md
+2c9c58cb1d97f88f29cecf2f82c7d6340da5e880  docs/lua-execution-lifetimes.md
+a3c0c7828f81c8875f9c3c7494302da4404b2330  docs/lua-live-control-api.md
+9c0bf5b3870878e6de1d4ef69de7849d2da8f669  include/machine_service.h
+7fe9c86c15055143202d886fe3f1a10949287920  include/native_control_owner.h
+cde4a030e0ef7ab745e7cf8cd6a9fca12c05b2c9  include/timer.h
+f720dd7f3fa8b98857a78ec88710c6eb52f46248  lua-debugger/api_spec.md
+c39112a220a0aa5a3de34cfd5639fd1821d094a3  src/cpu/callback.cpp
+d60072c82b3e36e9f40e821a15e13a0c4c46794c  src/debug/debug.cpp
+110b72f613d500196150c4d43984e02996a82877  src/debug/debug_common.cpp
+ac2a183cb8c8972badd26b7b27fdee2b3a82920b  src/debug/debug_common.h
+4ecca33bdb506cc8ae6b14ca020232bdab22bc65  src/debug/debug_lua.cpp
+b92e72c12b2a850a3f5a0e4cc4c35d773359f188  src/debug/lean_live.inc
+999fd37ac849a8b88767f9073c11e11a75b91875  src/dosbox.cpp
+be326fb0e60b4fd2611f5ca50c867adbab83a450  src/gui/sdlmain.cpp
+3409baa3af69a88a19be457af7451ad916abfb34  src/hardware/mixer.cpp
+9442b4608211008dcde023df0762d5a8f9c3b11d  src/hardware/pic.cpp
+b15fb815bfda31501a16d0faf0218f0a5aa364d8  src/misc/savestates.cpp
+063d3fc937d280300acd8e49e5748d0364791077  tests/fresh-process/README.md
+
+[master] commit 479c00d62c9fc1a335ee336446a9231acf088477
+tree 6d591a641f74d1616885c41095ac98226dcb6253
+e11bf5abfec4c8d21ae09c09afe18bd1e2a996ab  include/agent/agent_bridge.h
+3c4d612e17ab9c091e37bd8b7c0d4e2a00fed93a  include/agent/agent_protocol.h
+6f920d3ddb347adee5b8b47bb0c31f87b991b19a  include/agent/agent_server.h
+d1abe842db1711f69f9f91d8faa743c16848cc56  include/agent/debugger_adapter.h
+4706822445749fd7f502ca3d68e5e1d4c07176f9  include/agent/debugger_output_parser.h
+89e2767c9643ac13c4d91356424e13c68a7f6361  include/agent/trace_store.h
+bd729ceb586bb7ec373a6a94355017f5dacd89b1  include/timer.h
+d087eccb230d2f1ce4a739d2ef8de68083950a15  src/agent/bridge/agent_bridge.cpp
+465f7e7aaec870bb18f853095f47a7669257fec7  src/agent/debugger/debugger_adapter.cpp
+c9a9c9156f3f858fe4032737ae12ddf257a0f156  src/agent/parser/debugger_output_parser.cpp
+a315ca19f3c4f4cf0a917dd24ef404afb07002c0  src/agent/protocol/agent_protocol.cpp
+29363cfae5c325762f73f640587497f464900b6b  src/agent/server/agent_server.cpp
+4876ae7cec19f2d2adc24c771d02e75440709c05  src/agent/trace/trace_store.cpp
+363f635979da6fe8bf10461797d168a337216c24  src/agent/transport/local_transport.cpp
+edc5346cfc9fea2660f6b6ff7c82ec7f1cfe1821  src/agent/transport/rpc_transport.h
+4d1fc7f349f78693fa800816d0ddac047275d1c4  src/cpu/callback.cpp
+36c909c5b02daca521eff3d612a32107d9db551a  src/debug/debug.cpp
+64eb329d4e37afcd7274d37e58b714be8c635c04  src/debug/debug_mcp.cpp
+d3f12061c3ab4f3ce9c82a2973b08e6c1c3b86f1  src/debug/debug_mcp.h
+53895a236f5004058ac50e777219d87f5833caab  src/dosbox.cpp
+79624b01567251664ceaabce2de0a0eddefe2a86  src/gui/sdlmain.cpp
+d224e2496b08608cbdbb0272f34f0f8df00b575b  src/hardware/mixer.cpp
+31e250739eb87ba128ec3f2f3e1a5d7167a5af13  src/hardware/pic.cpp
+27545af937b836dd6ed052132fd990696784abb1  src/misc/savestates.cpp
+
+[main-ai] commit e9943719461a2d49d26ca837658f0dfe621e31a1
+tree d78048ab4ae268086a954024d94e4ac09623340f
+533c3d3e70a0975e4a6e1b7b8ca804f233f3f0e2  include/agent/agent_bridge.h
+3c4d612e17ab9c091e37bd8b7c0d4e2a00fed93a  include/agent/agent_protocol.h
+4d979b08572510029b0299f60e9ab328c0459c04  include/agent/agent_server.h
+d1abe842db1711f69f9f91d8faa743c16848cc56  include/agent/debugger_adapter.h
+4706822445749fd7f502ca3d68e5e1d4c07176f9  include/agent/debugger_output_parser.h
+89e2767c9643ac13c4d91356424e13c68a7f6361  include/agent/trace_store.h
+665339639c3f4c09ccb24c58e828edaeb58da5c9  include/timer.h
+5f171a193524c78ee93480fb251595635602aa84  src/agent/bridge/agent_bridge.cpp
+50fa58062bf03e70a3b70df3e2d3033441943604  src/agent/debugger/debugger_adapter.cpp
+d5bd62189109d76846957bda09d38c44ad3a0945  src/agent/parser/debugger_output_parser.cpp
+1e65a1b1eb7b4068d156e46522b094a8221a86b5  src/agent/protocol/agent_protocol.cpp
+2c91ed9f0afe8b25a82a51171034514a6afec0ef  src/agent/server/agent_server.cpp
+1cff7ebb064aa8960142166292ad2c9714c8e9df  src/agent/trace/trace_store.cpp
+6af5648c43b8500ef6c5e994408f5db576767060  src/agent/transport/local_transport.cpp
+edc5346cfc9fea2660f6b6ff7c82ec7f1cfe1821  src/agent/transport/rpc_transport.h
+4d1fc7f349f78693fa800816d0ddac047275d1c4  src/cpu/callback.cpp
+b3947e214d5d8af356ed3381d929323d56f94f57  src/debug/debug.cpp
+64eb329d4e37afcd7274d37e58b714be8c635c04  src/debug/debug_mcp.cpp
+d3f12061c3ab4f3ce9c82a2973b08e6c1c3b86f1  src/debug/debug_mcp.h
+1bd2f053ecae0a5647bb7bd82269bb853591e282  src/dosbox.cpp
+1dbe811db25e220bb0dcbcb7f3931712cfc3cf80  src/gui/sdlmain.cpp
+d224e2496b08608cbdbb0272f34f0f8df00b575b  src/hardware/mixer.cpp
+704ded9681e385bb19ad75976f335dbcaf29e9d4  src/hardware/pic.cpp
+95cc58b6fc3970ae3a2c537652c6dfa724c45c6c  src/misc/savestates.cpp

@@ -1,3 +1,4 @@
+#include <functional>
 /*
  *  Copyright (C) 2002-2021  The DOSBox Team
  *
@@ -27,6 +28,7 @@
 #include "logging.h"
 #include "video.h"
 #include "render.h"
+#include "capture_frame.h"
 #include "setup.h"
 #include "control.h"
 #include "mapper.h"
@@ -88,6 +90,9 @@ bool scalerSourceCacheBufferAlloc(unsigned int p,unsigned int h) {
 		return false;
 	}
 
+	// Source-cache snapshots include guard/slack bytes. Initialize the entire
+	// allocation so captures never expose previous allocator contents.
+	memset(scalerSourceCacheBuffer, 0, scalerSourceCacheBufferSize);
 	return true;
 }
 
@@ -111,6 +116,58 @@ void resetFontSize(), drawmenu(Bitu val);
 #endif
 void SetWindowTransparency(int trans);
 
+#include "render_palette_record.h"
+#include "render_palette_rebuild.h"
+#include "render_source_record.h"
+#include "render_source_rebuild.h"
+#include "render_progress_record.h"
+bool RENDER_ProgressLogicalBytes(std::string &bytes,bool install,bool encode) {
+    return RENDER_ProgressRecord(bytes,install,encode,render.src.height,
+        render.scale.inHeight,render.scale.inLine,render.scale.outLine);
+}
+
+bool RENDER_SourceLogicalBytes(std::string &bytes,bool install,bool encode) {
+    return RENDER_SourceRebuild(bytes,install,encode,render,scalerSourceCacheBuffer,
+        scalerSourceCacheBufferSize,[](size_t n){return malloc(n);},[](void *p){free(p);});
+}
+// Select derived native dispatch from captured logical source doubling, never
+// from destination geometry or a transported callback identity.
+static const ScalerLineBlock_t &RENDER_LogicalNormalTable(const std::string &mode,bool encode) {
+    const bool doubled=encode?render.src.dblw:(mode.size()==37 && mode[31]!=0);
+    return doubled?ScaleNormalDw.Random:ScaleNormal1x.Random;
+}
+bool RENDER_PaletteLogicalBytes(std::string &bytes,bool install,bool encode) {
+    if(render.scale.outMode!=scalerMode8 && render.scale.outMode!=scalerMode15 &&
+       render.scale.outMode!=scalerMode16 && render.scale.outMode!=scalerMode32)return false;
+    if(!RENDER_PaletteRecord(bytes,install,encode,render.pal,GFX_palette32bpp,
+        unsigned(render.scale.outMode),render.scale.outMode==scalerMode32))return false;
+    if(install && !encode) {
+        RENDER_RebuildPendingPalette(render.pal,GFX_palette32bpp,GFX_GetBShift());
+        RENDER_RebuildPalette(render.pal,unsigned(render.scale.outMode),unsigned(scalerMode32),GFX_GetRGB);
+    }
+    return true;
+}
+
+bool RENDER_PreparePaletteLogicalBytes(const std::string &bytes,std::function<bool()> &prepared) {
+    if(bytes.size()<8)return false;
+    unsigned mode=0;for(unsigned b=0;b<4;++b)mode|=unsigned(uint8_t(bytes[4+b]))<<(8*b);
+    if(mode!=unsigned(scalerMode8) && mode!=unsigned(scalerMode15) &&
+       mode!=unsigned(scalerMode16) && mode!=unsigned(scalerMode32))return false;
+    return RENDER_PreparePaletteRecord(bytes,render.pal,render.scale.outMode,[](){
+        RENDER_RebuildPendingPalette(render.pal,GFX_palette32bpp,GFX_GetBShift());
+        RENDER_RebuildPalette(render.pal,unsigned(render.scale.outMode),unsigned(scalerMode32),GFX_GetRGB);
+    },prepared);
+}
+
+#include "render_scaler_identity_record.h"
+bool RENDER_PaletteModePreflightBytes(std::string &bytes,std::string &mode) {
+    Render_t staged=render;
+    if(!RENDER_ScalerIdentityRecord(mode,true,false,staged,RENDER_LogicalNormalTable(mode,false)))return false;
+    uint32_t scratch[256]{};
+    return RENDER_PaletteRecord(bytes,false,false,staged.pal,scratch,
+        unsigned(staged.scale.outMode),staged.scale.outMode==scalerMode32);
+}
+
 static void Check_Palette(void) {
     /* Clean up any previous changed palette data */
     if (render.pal.changed) {
@@ -119,6 +176,8 @@ static void Check_Palette(void) {
     }
     if (render.pal.first>render.pal.last) 
         return;
+    for(Bitu entry=render.pal.first;entry<=render.pal.last;++entry)
+        render.pal.effective[entry]=render.pal.rgb[entry];
     Bitu i;
     switch (render.scale.outMode) {
         case scalerMode8:
@@ -179,6 +238,8 @@ void RENDER_SetPal(uint8_t entry,uint8_t red,uint8_t green,uint8_t blue) {
     if (render.pal.last<entry) render.pal.last=entry;
 }
 
+static void RENDER_SetContinuation(RenderContinuation phase);
+
 static void RENDER_EmptyLineHandler(const void * src) {
     (void)src;//UNUSED
 }
@@ -237,6 +298,7 @@ static inline bool cacheHit_AVX2(const Bitu *src, Bitu *cache, Bits count) {
  *      and video bandwidth are more limited. */
 
 static inline bool RENDER_DrawLine_scanline_cacheHit(const void *s) {
+    if (s && render.scale.sourceCacheInvalid)return false;
     if (s) {
         const Bitu *src = (Bitu*)s;
         Bitu *cache = (Bitu*)(render.scale.cacheRead);
@@ -284,6 +346,7 @@ static INLINE void cn_ScalerAddLines( Bitu changed, Bitu count ) {
     } else {
         Scaler_ChangedLines[++Scaler_ChangedLineIndex] = count;
     }
+    render.scale.completedOutputRows += count;
     render.scale.outWrite += render.scale.outPitch * count;
 }
 
@@ -300,7 +363,7 @@ static void RENDER_DrawLine_countdown_wait(const void * s) {
     }
     else {
         RENDER_scaler_countdown = RENDER_scaler_countdown_init;
-        RENDER_DrawLine = RENDER_DrawLine_countdown;
+        RENDER_SetContinuation(RenderContinuation::FullLine);
         RENDER_DrawLine( s );
     }
 }
@@ -311,7 +374,7 @@ static void RENDER_DrawLine_countdown(const void * s) {
 
     render.scale.lineHandler(s);
     if (--RENDER_scaler_countdown == 0)
-        RENDER_DrawLine = RENDER_DrawLine_countdown_wait;
+        RENDER_SetContinuation(RenderContinuation::FullLineWait);
 }
 #endif
 
@@ -322,7 +385,7 @@ static void RENDER_ScalerLineHandler(const void * s) {
 	else {
 		LOG(LOG_MISC,LOG_WARN)("RENDER: Attempted to render too much (in=%u/out=%u/height=%u)",
 			(unsigned int)render.scale.inLine,(unsigned int)render.scale.outLine,(unsigned int)render.src.height);
-		RENDER_DrawLine = RENDER_EmptyLineHandler;
+		RENDER_SetContinuation(RenderContinuation::Idle);
 	}
 }
 
@@ -334,19 +397,30 @@ static void RENDER_StartLineHandler(const void * s) {
 
     if (RENDER_DrawLine_scanline_cacheHit(s)) { // line has not changed
         render.scale.cacheRead += render.scale.cachePitch;
+        // Normally lazy hits have no native output. After logical restore
+        // the backend can already be acquired: keep its cursor in lockstep
+        // with the logical completed rows, including aspect-repeated rows.
+        if (GFX_IsUpdating())
+            render.scale.outWrite += render.scale.outPitch * Scaler_Aspect[ render.scale.inLine ];
+        render.scale.completedOutputRows += Scaler_Aspect[ render.scale.inLine ];
         Scaler_ChangedLines[0] += Scaler_Aspect[ render.scale.inLine ];
         render.scale.inLine++;
         render.scale.outLine++;
     }
     else {
-        if (!GFX_StartUpdate( render.scale.outWrite, render.scale.outPitch )) {
-            RENDER_DrawLine = RENDER_EmptyLineHandler;
-            return;
+        // Restore may have reconstructed the active output at the logical
+        // continuation position already. Reacquisition would reset that pointer
+        // and applying skipped rows again would advance it twice.
+        if (!GFX_IsUpdating()) {
+            if (!GFX_StartUpdate( render.scale.outWrite, render.scale.outPitch )) {
+                RENDER_SetContinuation(RenderContinuation::Idle);
+                return;
+            }
+            render.scale.outWrite += render.scale.outPitch * Scaler_ChangedLines[0];
         }
-        render.scale.outWrite += render.scale.outPitch * Scaler_ChangedLines[0];
 #if defined(C_SCALER_FULL_LINE)
         RENDER_scaler_countdown = RENDER_scaler_countdown_init;
-        RENDER_DrawLine = RENDER_DrawLine_countdown;
+        RENDER_SetContinuation(RenderContinuation::FullLine);
 #else
 	// apparently the render code is randomly drawing too many scanlines, so,
 	// to avoid crashes and buffer overruns, we're going to have to use a line
@@ -358,7 +432,7 @@ static void RENDER_StartLineHandler(const void * s) {
 	// OpenGL output crashes (buffer overruns and glibc "double free or corruption"
 	// runtime termination) and this was the only way I could stop it. --J.C.
         //RENDER_DrawLine = render.scale.lineHandler;
-	RENDER_DrawLine = RENDER_ScalerLineHandler;
+	RENDER_SetContinuation(RenderContinuation::Scale);
 #endif
         RENDER_DrawLine( s );
     }
@@ -394,6 +468,194 @@ static void RENDER_ClearCacheHandler(const void * src) {
     render.scale.lineHandler( src );
 }
 
+extern bool VGA_DrawScanlineLogicalBytes(std::string&,bool,bool);
+#include "render_frame_record.h"
+bool RENDER_FrameLogicalBytes(std::string &bytes,bool install,bool encode) {
+    return RENDER_FrameRecord(bytes,install,encode,render);
+}
+bool RENDER_PrepareFrameLogicalBytes(const std::string &bytes,std::function<bool()> &prepared) {
+    return RENDER_PrepareFrameRecord(bytes,render,prepared);
+}
+
+#include "render_phase_record.h"
+bool RENDER_PhaseLogicalBytes(std::string &bytes,bool install,bool encode) {
+    std::string surface;
+    if(encode){
+        if(!GFX_SurfaceLogicalBytes(surface,false,true,render.scale.outWrite,render.scale.outPitch,0,render.updating,&render.scale.completedOutputRows))return false;
+        std::string out="RU09";out.push_back(char(render.updating));out.push_back(char(render.fullFrame));
+        out.push_back(char(render.active));out.push_back(char(render.disablerender));out+=surface;bytes.swap(out);return true;
+    }
+    // Phase-only legacy records lack composed output and cannot reconstruct it.
+    if(bytes.size()<8 || bytes.compare(0,4,"RU09"))return false;
+    for(unsigned i=4;i<8;++i)if(static_cast<unsigned char>(bytes[i])>1)return false;
+    // These are captured logical renderer decisions, not destination resource
+    // prerequisites. Backend admission is validated independently below.
+    if(!GFX_SurfaceLogicalBytes(bytes,false,false,render.scale.outWrite,render.scale.outPitch,8,bytes[4]!=0,&render.scale.completedOutputRows))return false;
+    if(!install)return true;
+    if(!GFX_SurfaceLogicalBytes(bytes,true,false,render.scale.outWrite,render.scale.outPitch,8,bytes[4]!=0,&render.scale.completedOutputRows))return false;
+    // The palette child has installed logical effective RGB before this
+    // backend reconstruction; never retain source-native color packing.
+    RENDER_RebuildPalette(render.pal,unsigned(render.scale.outMode),unsigned(scalerMode32),GFX_GetRGB);
+    RENDER_RebuildPendingPalette(render.pal,GFX_palette32bpp,GFX_GetBShift());
+    RENDER_RebuildOutputMapping(render.scale,unsigned(scalerMode32),GFX_GetRGB);
+    // Phase reconstructs output capability only. RS03 owns the independently
+    // captured comparison history and validity; do not force a different lazy
+    // versus scaler branch merely because the output allocation is fresh.
+    render.active=bytes[6]!=0;render.disablerender=bytes[7]!=0;
+    render.updating=bytes[4]!=0;render.fullFrame=bytes[5]!=0;return true;
+}
+extern bool OUTPUT_SURFACE_PrepareLogicalBytes(const std::string &,size_t,bool,uint8_t *&,Bitu &,Bitu &,std::function<bool()> &);
+bool RENDER_PreparePhaseLogicalBytes(const std::string &bytes,std::function<bool()> &prepared) {
+    if(bytes.size()<8 || bytes.compare(0,4,"RU09"))return false;
+    for(unsigned i=4;i<8;++i)if(uint8_t(bytes[i])>1)return false;
+    std::function<bool()> surface;
+    if(!OUTPUT_SURFACE_PrepareLogicalBytes(bytes,8,bytes[4]!=0,render.scale.outWrite,
+        render.scale.outPitch,render.scale.completedOutputRows,surface))return false;
+    const bool updating=bytes[4]!=0,full=bytes[5]!=0,active=bytes[6]!=0,disabled=bytes[7]!=0;
+    prepared=[=](){
+        if(!surface())return false;
+        RENDER_RebuildPalette(render.pal,unsigned(render.scale.outMode),unsigned(scalerMode32),GFX_GetRGB);
+        RENDER_RebuildPendingPalette(render.pal,GFX_palette32bpp,GFX_GetBShift());
+        RENDER_RebuildOutputMapping(render.scale,unsigned(scalerMode32),GFX_GetRGB);
+        render.active=active;render.disablerender=disabled;render.updating=updating;render.fullFrame=full;return true;
+    };return true;
+}
+#include "render_scaler_identity_record.h"
+bool RENDER_ScalerIdentityLogicalBytes(std::string &bytes,bool install,bool encode) {
+    if (install && !encode) {
+        auto staged = render;
+        if (!RENDER_ScalerIdentityRecord(bytes,true,false,staged,RENDER_LogicalNormalTable(bytes,false))) return false;
+        // Allocation is derived from captured common source geometry, not the
+        // destination's previous mode or serialized native capacity. No setup,
+        // backend acquisition or guest-visible register replay.
+        if (!TempLineRebuild(unsigned(staged.src.width))) return false;
+        render = staged;
+        render.scale.inHeight = render.src.height;
+        return true;
+    }
+    return RENDER_ScalerIdentityRecord(bytes,false,encode,render,RENDER_LogicalNormalTable(bytes,encode));
+}
+extern bool TempLinePrepareRebuild(unsigned,std::function<bool()> &);
+bool RENDER_PrepareScalerIdentityLogicalBytes(const std::string &bytes,std::function<bool()> &prepared) {
+    auto copy=bytes;auto staged=render;
+    if(!RENDER_ScalerIdentityRecord(copy,true,false,staged,RENDER_LogicalNormalTable(copy,false)))return false;
+    std::function<bool()> scratch;
+    if(!TempLinePrepareRebuild(unsigned(staged.src.width),scratch))return false;
+    const auto source=staged.src;const auto input=staged.scale.inMode,output=staged.scale.outMode;
+    const auto line=staged.scale.lineHandler,palette=staged.scale.linePalHandler;
+    prepared=[source,input,output,line,palette,scratch](){
+        if(!scratch())return false;
+        render.src=source;render.scale.inMode=input;render.scale.outMode=output;
+        render.scale.blocks=source.width/SCALER_BLOCKSIZE;
+        render.scale.lastBlock=source.width%SCALER_BLOCKSIZE;
+        render.scale.complexHandler=nullptr;render.scale.lineHandler=line;
+        render.scale.linePalHandler=palette;render.scale.inHeight=source.height;return true;
+    };return true;
+}
+#include "render_mode_preflight.h"
+bool RENDER_LinesPhasePreflightBytes(std::string &bytes,std::string &mode,std::string &phase) {
+    return RENDER_LinesPhasePreflight(bytes,mode,phase,render,RENDER_LogicalNormalTable(mode,false));
+}
+bool RENDER_LinesModePreflightBytes(std::string &bytes,std::string &mode) {
+    return RENDER_LinesModePreflight(bytes,mode,render,RENDER_LogicalNormalTable(mode,false));
+}
+bool RENDER_SourceModePreflightBytes(std::string &bytes,std::string &mode) {
+    return RENDER_SourceModePreflight(bytes,mode,render,RENDER_LogicalNormalTable(mode,false),
+        scalerSourceCacheBuffer,scalerSourceCacheBufferSize);
+}
+bool RENDER_ProgressModePreflightBytes(std::string &bytes,std::string &mode) {
+    return RENDER_ProgressModePreflight(bytes,mode,render,RENDER_LogicalNormalTable(mode,false));
+}
+#include "render_raster_composition.h"
+extern bool RENDER_LinesLogicalBytes(std::string &,bool,bool);
+bool RENDER_RasterLogicalBytes(std::string &bytes,bool install,bool encode,
+    std::string &mode,std::string &phase) {
+    return RENDER_RasterComposition(bytes,install,encode,mode,phase,
+        RENDER_SourceLogicalBytes,RENDER_LinesLogicalBytes,RENDER_ProgressLogicalBytes,
+        RENDER_SourceModePreflightBytes,RENDER_LinesPhasePreflightBytes,
+        RENDER_ProgressModePreflightBytes);
+}
+extern bool RENDER_PrepareLinesLogicalBytes(const std::string &,std::function<bool()> &);
+bool RENDER_PrepareRasterLogicalBytes(const std::string &bytes,const std::string &mode,
+    const std::string &phase,std::function<bool()> &prepared) {
+    auto copy=bytes,saved_mode=mode,saved_phase=phase;
+    if(!RENDER_RasterLogicalBytes(copy,false,false,saved_mode,saved_phase))return false;
+    std::string records[3];size_t at=28;
+    for(unsigned n=0;n<3;++n){uint64_t size=0;
+        for(unsigned b=0;b<8;++b)size|=uint64_t(uint8_t(bytes[4+n*8+b]))<<(8*b);
+        if(size>bytes.size()-at)return false;
+        records[n]=bytes.substr(at,size_t(size));at+=size_t(size);
+    }
+    auto next=render;
+    if(!RENDER_ScalerIdentityRecord(saved_mode,true,false,next,RENDER_LogicalNormalTable(saved_mode,false)))return false;
+    next.scale.inHeight=next.src.height;
+    std::function<bool()> source,lines;
+    if(!RENDER_PrepareSourceRebuild(records[0],next,render,scalerSourceCacheBuffer,scalerSourceCacheBufferSize,source) ||
+       !RENDER_PrepareLinesLogicalBytes(records[1],lines) ||
+       !RENDER_ProgressRecord(records[2],true,false,next.src.height,next.scale.inHeight,
+           next.scale.inLine,next.scale.outLine))return false;
+    const auto height=next.src.height,in_height=next.scale.inHeight;
+    const auto in_line=next.scale.inLine,out_line=next.scale.outLine;
+    prepared=[=](){
+        if(render.src.height!=height || render.scale.inHeight!=in_height)return false;
+        if(!source() || !lines())return false;
+        render.scale.inLine=in_line;render.scale.outLine=out_line;return true;
+    };return true;
+}
+// Only this adapter binds a logical continuation to a native function. Never
+// infer the saved phase by comparing addresses or require destination dispatch.
+static ScalerLineHandler_t RENDER_ResolveContinuation(RenderContinuation phase) {
+    switch(phase) {
+    case RenderContinuation::Idle:return RENDER_EmptyLineHandler;
+    case RenderContinuation::LazyCompare:return RENDER_StartLineHandler;
+    case RenderContinuation::SourceOnly:return RENDER_FinishLineHandler;
+    case RenderContinuation::Scale:return RENDER_ScalerLineHandler;
+    case RenderContinuation::Refresh:return RENDER_ClearCacheHandler;
+    case RenderContinuation::Palette:return render.scale.linePalHandler;
+#if defined(C_SCALER_FULL_LINE)
+    case RenderContinuation::FullLine:return RENDER_DrawLine_countdown;
+    case RenderContinuation::FullLineWait:return RENDER_DrawLine_countdown_wait;
+#endif
+    default:return nullptr;
+    }
+}
+static void RENDER_SetContinuation(RenderContinuation phase) {
+    render.continuation=phase;
+    RENDER_DrawLine=RENDER_ResolveContinuation(phase);
+}
+bool RENDER_DispatchModePreflightBytes(std::string &bytes,std::string &mode) {
+    Render_t staged=render;
+    if(!RENDER_ScalerIdentityRecord(mode,true,false,staged,RENDER_LogicalNormalTable(mode,false)))return false;
+    auto phase=staged.continuation;
+    if(!RENDER_DispatchRecord(bytes,true,false,phase))return false;
+    return phase!=RenderContinuation::Palette || staged.scale.linePalHandler;
+}
+bool RENDER_DispatchLogicalBytes(std::string &bytes,bool install,bool encode) {
+    auto phase=render.continuation;
+    if(encode){
+        // Validate logical phase capability without inspecting the current native
+        // dispatch pointer. Never emit a phase this owner cannot reconstruct.
+        if(!RENDER_ResolveContinuation(phase))return false;
+        return RENDER_DispatchRecord(bytes,false,true,phase);
+    }
+    if(!RENDER_DispatchRecord(bytes,true,false,phase))return false;
+    if(!RENDER_ResolveContinuation(phase))return false;
+    if(install)RENDER_SetContinuation(phase);
+    return true;
+}
+
+bool RENDER_PrepareDispatchLogicalBytes(const std::string &bytes,std::function<bool()> &prepared) {
+    auto copy=bytes;auto phase=render.continuation;
+    if(!RENDER_DispatchRecord(copy,true,false,phase))return false;
+    // Saved mode is installed earlier; Palette's exact handler may differ
+    // from the fresh destination's current handler until then.
+    if(phase==RenderContinuation::FullLine || phase==RenderContinuation::FullLineWait)return false;
+    prepared=[phase](){
+        if(!RENDER_ResolveContinuation(phase))return false;
+        RENDER_SetContinuation(phase);return true;
+    };return true;
+}
+
 extern void GFX_SetTitle(int32_t cycles, int frameskip, Bits timing, bool paused);
 
 bool RENDER_StartUpdate(void) {
@@ -416,6 +678,7 @@ bool RENDER_StartUpdate(void) {
     }
     render.scale.inLine = 0;
     render.scale.outLine = 0;
+    render.scale.completedOutputRows = 0;
     render.scale.cacheRead = (uint8_t*)scalerSourceCacheBuffer;
     render.scale.outWrite = nullptr;
     render.scale.outPitch = 0;
@@ -428,17 +691,17 @@ bool RENDER_StartUpdate(void) {
             return false;
         render.fullFrame = true;
         vga.draw.must_complete_frame = true;
-        RENDER_DrawLine = RENDER_ClearCacheHandler;
+        RENDER_SetContinuation(RenderContinuation::Refresh);
     } else {
         if (render.pal.changed) {
             /* Assume pal changes always do a full screen update anyway */
             if (GCC_UNLIKELY(!GFX_StartUpdate( render.scale.outWrite, render.scale.outPitch )))
                 return false;
-            RENDER_DrawLine = render.scale.linePalHandler;
+            RENDER_SetContinuation(RenderContinuation::Palette);
             vga.draw.must_complete_frame = true;
             render.fullFrame = true;
         } else {
-            RENDER_DrawLine = RENDER_StartLineHandler;
+            RENDER_SetContinuation(RenderContinuation::LazyCompare);
             if (GCC_UNLIKELY(CaptureState & (CAPTURE_IMAGE|CAPTURE_VIDEO))) 
                 render.fullFrame = true;
             else
@@ -450,7 +713,7 @@ bool RENDER_StartUpdate(void) {
 }
 
 static void RENDER_Halt( void ) {
-    RENDER_DrawLine = RENDER_EmptyLineHandler;
+    RENDER_SetContinuation(RenderContinuation::Idle);
     GFX_EndUpdate(nullptr);
     render.updating=false;
     render.active=false;
@@ -472,6 +735,21 @@ void AspectRatio_mapper_shortcut(bool pressed) {
 
 void VGA_DebugOverlay();
 
+// Native frame seam: observer executes synchronously on the emulator thread.
+// It must not pause, retain cache pointers, or mutate the renderer.
+static CaptureFrame::Clock completed_frame_clock;
+static CaptureFrame::Observer completed_frame_observer = nullptr;
+static void *completed_frame_context = nullptr;
+
+bool RENDER_SetCompletedFrameObserver(CaptureFrame::Observer observer, void *context) {
+    if (observer && completed_frame_observer) return false;
+    completed_frame_observer = observer;
+    completed_frame_context = observer ? context : nullptr;
+    return true;
+}
+uint64_t RENDER_CompletedFrameSequence() { return completed_frame_clock.sequence(); }
+bool RENDER_CompletedFrameExhausted() { return completed_frame_clock.exhausted(); }
+
 void RENDER_EndUpdate( bool abort ) {
     //LOG_MSG("RENDER_EndUpdate called abort=%d", abort ? 1 : 0);
     if (GCC_UNLIKELY(!render.updating))
@@ -480,10 +758,26 @@ void RENDER_EndUpdate( bool abort ) {
     if (video_debug_overlay && !abort && render.active && render.scale.outLine != 0)
         VGA_DebugOverlay();
 
-    if (!abort && render.active && RENDER_DrawLine == RENDER_ClearCacheHandler)
+    if (!abort && render.active && render.continuation == RenderContinuation::Refresh)
         render.scale.clearCache = false;
 
-    RENDER_DrawLine = RENDER_EmptyLineHandler;
+    // Eligibility is independent of CAPTURE_IMAGE/NOCHANGE. Static pixels can
+    // have a new identity; aborted/skipped/inactive updates cannot.
+    uint32_t frame_flags = 0;
+    if (render.src.dblw != render.src.dblh) {
+        if (render.src.dblw) frame_flags |= CAPTURE_FLAG_DBLW;
+        if (render.src.dblh) frame_flags |= CAPTURE_FLAG_DBLH;
+    }
+    if (Scaler_ChangedLineIndex == 0) frame_flags |= CAPTURE_FLAG_NOCHANGE;
+    CaptureFrame::View frame = {0, static_cast<uint32_t>(PIC_Ticks),
+        static_cast<uint32_t>(render.src.width), static_cast<uint32_t>(render.src.height),
+        static_cast<uint32_t>(render.src.bpp), frame_flags, render.scale.cachePitch,
+        static_cast<const uint8_t *>(scalerSourceCacheBuffer),
+        reinterpret_cast<const uint8_t *>(&render.pal.rgb)};
+    completed_frame_clock.end(render.updating, render.active, render.disablerender,
+        abort, frame, completed_frame_observer, completed_frame_context);
+
+    RENDER_SetContinuation(RenderContinuation::Idle);
     if (render.disablerender) {
         GFX_EndUpdate(nullptr);
     }
@@ -531,26 +825,15 @@ void RENDER_EndUpdate( bool abort ) {
     }
 }
 
+#include "render_aspect_rebuild.h"
 static Bitu MakeAspectTable(Bitu skip,Bitu height,double scaley,Bitu miny) {
-    Bitu i;
-    double lines=0;
-    Bitu linesadded=0;
-    for (i=0;i<skip;i++)
-        Scaler_Aspect[i] = 0;
-
-    height += skip;
-    for (i=skip;i<height;i++) {
-        lines += scaley;
-        if (lines >= miny) {
-            Bitu templines = (Bitu)lines;
-            lines -= templines;
-            linesadded += templines;
-            Scaler_Aspect[i] = (uint8_t)templines;
-        } else {
-            Scaler_Aspect[i] = 0;
-        }
-    }
-    return linesadded;
+    uint64_t output=0;
+    RenderAspectRecipe recipe;
+    recipe.skip=skip;recipe.height=height;recipe.scale=scaley;
+    recipe.minimum=miny;recipe.valid=true;
+    if(!Scaler_ResolveAspect(recipe,output))
+        E_Exit("Invalid renderer aspect recipe or allocation failure");
+    return Bitu(output);
 }
 
 std::string RENDER_GetScaler(void) {
@@ -937,6 +1220,7 @@ forcenormal:
 		render.scale.outMode = scalerMode32;
 	else 
 		E_Exit("Failed to create a rendering output");
+    RENDER_RebuildOutputMapping(render.scale,unsigned(scalerMode32),GFX_GetRGB);
 	ScalerLineBlock_t *lineBlock;
 
 	/* how many bytes will be needed in the write cache?
@@ -1064,11 +1348,12 @@ forcenormal:
 	render.pal.changed = false;
 	memset(render.pal.modified, 0, sizeof(render.pal.modified));
 	//Finish this frame using an empty handler because the render pointers are now invalid due to cache buffer reallocation
-	if (!render.disablerender) RENDER_DrawLine = RENDER_EmptyLineHandler;
+	if (!render.disablerender) RENDER_SetContinuation(RenderContinuation::Idle);
 	vga.draw.must_complete_frame = true;
 	render.scale.outWrite = nullptr;
 	/* Signal the next frame to first reinit the cache */
 	render.scale.clearCache = true;
+    render.scale.sourceCacheInvalid=false;
 
 	if (!sdl.window_too_small)
 		render.active=true;
@@ -1749,6 +2034,32 @@ class SerializeRender : public SerializeGlobalPOD
 {
 public:
 	SerializeRender() : SerializeGlobalPOD("Render") {}
+
+    // Vga VJ14 composes renderer phase/mode/raster/palette and draw history.
+    // Render is an explicit binding only; it must never install them twice.
+    // Vga contributes renderer0 and RB01 binding to the shared description.
+    // The registry still asks every component to participate; do not inherit
+    // the default unsupported result or duplicate the delegated owner here.
+    bool describeFileMachine(SaveState::FileMachineDescription&) const override {
+        return true;
+    }
+    uint32_t fileSchema() const override {return 1;}
+    void getFileBytes(std::ostream &stream) override {
+        stream.write("RB01Vga/VJ14",12);
+    }
+    bool validateFileBytes(const std::string &bytes) const override {
+        return bytes=="RB01Vga/VJ14";
+    }
+    bool installFileBytes(const std::string &bytes) override {
+        // Effect-free binding admission. Vga is the sole logical installer.
+        return validateFileBytes(bytes);
+    }
+    const char *fileStateRejection() const override {
+        // Vga is the sole joined owner/installer and runtime gate, including
+        // software surface resources. This record owns only RB01 identity.
+        return "";
+    }
+
 
 private:
 	void getBytes(std::ostream& stream) override

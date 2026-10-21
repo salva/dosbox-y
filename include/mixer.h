@@ -96,6 +96,9 @@ public:
 	void Enable(bool _yesno);
 	void SaveState( std::ostream& stream );
 	void LoadState( std::istream& stream );
+    // Strict persistent caller only; legacy slot/checkpoint layout is unchanged.
+    void SavePersistentState(std::ostream& stream);
+    void LoadPersistentState(std::istream& stream);
 
 	MIXER_Handler handler;
 	float volmain[2];

@@ -708,3 +708,45 @@ void DOS_SDA::Init() {
 	for(uint8_t i=0;i<sizeof(sSDA);i++) mem_writeb(pt+i,0x00);
 	sSave(sSDA,drive_crit_error,0xff);   
 }
+
+// Host-side LFN DTA patterns are not guest RAM. Keep exact logical bytes,
+// including inactive slots, without serializing native structure padding.
+bool DOS_CheckpointInstallPatterns(const std::string &bytes,bool apply) {
+    if(bytes.size()<4 || bytes.compare(0,4,"LFP1"))return false;
+    size_t at=4;
+    for(unsigned slot=0;slot<260;slot++) {
+        if(bytes.size()-at<4)return false;
+        const unsigned drive=static_cast<unsigned char>(bytes[at]);
+        const unsigned length=static_cast<unsigned char>(bytes[at+2]) |
+            (unsigned(static_cast<unsigned char>(bytes[at+3]))<<8);
+        at+=4;
+        if(drive>=DOS_DRIVES || length>LFN_NAMELENGTH || length>bytes.size()-at ||
+           bytes.find('\0',at)<at+length)return false;
+        at+=length;
+    }
+    if(at!=bytes.size())return false;
+    if(!apply)return true;
+    at=4;
+    for(unsigned slot=0;slot<260;slot++) {
+        sdriv[slot]=static_cast<unsigned char>(bytes[at++]);
+        sattr[slot]=static_cast<unsigned char>(bytes[at++]);
+        const unsigned length=static_cast<unsigned char>(bytes[at]) |
+            (unsigned(static_cast<unsigned char>(bytes[at+1]))<<8);at+=2;
+        memcpy(sname[slot],bytes.data()+at,length);
+        memset(sname[slot]+length,0,sizeof(sname[slot])-length);at+=length;
+    }
+    return true;
+}
+
+bool DOS_CheckpointCapturePatterns(std::string &out) {
+    std::string bytes("LFP1",4);
+    for(unsigned slot=0;slot<260;slot++) {
+        const char *end=static_cast<const char*>(memchr(sname[slot],0,sizeof(sname[slot])));
+        if(!end || sdriv[slot]>=DOS_DRIVES)return false;
+        const unsigned length=static_cast<unsigned>(end-sname[slot]);
+        bytes.push_back(char(sdriv[slot]));bytes.push_back(char(sattr[slot]));
+        bytes.push_back(char(length&255));bytes.push_back(char(length>>8));
+        bytes.append(sname[slot],length);
+    }
+    out.swap(bytes);return true;
+}

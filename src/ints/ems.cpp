@@ -23,6 +23,11 @@
 #include "callback.h"
 #include "logging.h"
 #include "mem.h"
+#include "ems_handle_record.h"
+#include "ems_service_binding_record.h"
+#include "xms_service_record.h"
+#include <stdexcept>
+#include <typeinfo>
 #include "paging.h"
 #include "bios.h"
 #include "keyboard.h"
@@ -174,6 +179,25 @@ const char *EMS_Type_String(void) {
 static EMM_Handle emm_handles[EMM_MAX_HANDLES];
 static EMM_Mapping emm_mappings[EMM_MAX_PHYS];
 static EMM_Mapping emm_segmentmappings[0x40];
+
+// Native logical child, joined against detached Memory MAL1, never live links.
+bool EMS_HandleLogicalBytes(std::string &bytes,bool capture,bool apply,
+                            const std::string &saved_allocator) {
+    MEM_CheckpointAllocatorStage allocation;
+    if(!MEM_CheckpointPrepareAllocator(saved_allocator,allocation))return false;
+    return EMS_HandleRecord(bytes,capture,apply,emm_handles,EMM_MAX_HANDLES,allocation);
+}
+
+// EMS bookkeeping maps are not the CPU's live first-MB routing. Restore only
+// this owner's logical records, never EMM_MapPage/Segment (A20 + TLB effects).
+bool EMS_StateLogicalBytes(std::string &bytes,bool capture,bool apply,
+                           const std::string &saved_allocator) {
+    MEM_CheckpointAllocatorStage allocation;
+    if(!MEM_CheckpointPrepareAllocator(saved_allocator,allocation))return false;
+    return EMS_LogicalRecord(bytes,capture,apply,emm_handles,EMM_MAX_HANDLES,
+                             emm_mappings,emm_segmentmappings,allocation);
+}
+
 #endif
 
 #if !defined(OSFREE)
@@ -252,6 +276,7 @@ public:
 	}
 	bool ReadFromControlChannel(PhysPt bufptr,uint16_t size,uint16_t * retcode) override;
 	bool WriteToControlChannel(PhysPt /*bufptr*/,uint16_t /*size*/,uint16_t * /*retcode*/) override {return true;}
+    bool CheckpointEmm386Policy() const {return is_emm386;}
 private:
 //	uint8_t cache;
 	bool is_emm386;
@@ -1411,6 +1436,39 @@ static Bitu VCPI_PM_Handler() {
 
 #if !defined(OSFREE)
 bool vcpi_virtual_a20 = true;
+
+// ES01 stores logical service history, not setup-derived guest RAM. Fields can
+// remain stale when VCPI is inactive; preserve rather than normalize them.
+bool EMS_ServiceLogicalBytes(std::string &bytes,bool capture,bool apply) {
+    if(capture) {
+        if(uint64_t(vcpi.pm_interface)>UINT32_MAX)return false;
+        std::string out="ES01";
+        const auto put=[&](uint32_t v,unsigned n){for(unsigned i=0;i<n;++i)out.push_back(char(v>>(8*i)));};
+        put(GEMMIS_seg,2);put(vcpi.enabled?1:0,1);put(vcpi.ems_handle,2);
+        put(uint32_t(vcpi.pm_interface),4);put(uint32_t(vcpi.private_area),4);
+        put(vcpi.pic1_remapping,1);put(vcpi.pic2_remapping,1);put(vcpi_virtual_a20?1:0,1);
+        bytes.swap(out);return true;
+    }
+    if(bytes.size()!=20 || bytes.compare(0,4,"ES01"))return false;
+    const auto get=[&](size_t at,unsigned n){uint32_t v=0;
+        for(unsigned i=0;i<n;++i)v|=uint32_t(static_cast<unsigned char>(bytes[at+i]))<<(8*i);
+        return v;};
+    if(get(6,1)>1 || get(19,1)>1)return false;
+    const auto gemmis=uint16_t(get(4,2));const bool enabled=get(6,1)!=0;
+    const auto handle=uint16_t(get(7,2));const auto pm=get(9,4),area=get(13,4);
+    // private_area is a guest physical address stored in signed MemHandle,
+    // not an allocator handle. Decode its bit pattern without signed overflow.
+    const int32_t signed_area=area<=uint32_t(INT32_MAX)?int32_t(area):
+        -1-int32_t(UINT32_MAX-area);
+    if(apply) {
+        GEMMIS_seg=gemmis;vcpi.enabled=enabled;vcpi.ems_handle=handle;
+        vcpi.pm_interface=pm;vcpi.private_area=signed_area;
+        vcpi.pic1_remapping=uint8_t(get(17,1));vcpi.pic2_remapping=uint8_t(get(18,1));
+        vcpi_virtual_a20=get(19,1)!=0;
+    }
+    return true;
+}
+
 #endif
 
 #if !defined(OSFREE)
@@ -1799,6 +1857,123 @@ public:
 			return 0;
 	}
 
+    unsigned SavedSystemHandlePages() const {return oshandle_memsize_16kb;}
+    // EC01 contains native VCPI callback coordinates, not guest code. Startup
+    // policy determines native inventory; vcpi.enabled is logical service state
+    // and may not be used to discard installed callback owners.
+    bool NativeVCPIBindingBytes(std::string &bytes,bool capture,bool apply) {
+        uint16_t slots[3]={};
+        if(capture) {
+            slots[0]=call_vcpi.Get_callback();
+            slots[1]=call_v86mon.Get_callback();
+            slots[2]=call_win_vm86_ctl.Get_callback();
+        } else {
+            if(bytes.size()!=10 || bytes.compare(0,4,"EC01"))return false;
+            for(unsigned c=0;c<3;++c)for(unsigned j=0;j<2;++j)
+                slots[c]|=uint16_t(uint8_t(bytes[4+c*2+j]))<<(8*j);
+        }
+        if(!ENABLE_VCPI) {
+            if(slots[0] || slots[1] || slots[2] || call_vcpi.Get_callback() ||
+               call_v86mon.Get_callback() || call_win_vm86_ctl.Get_callback())return false;
+        } else {
+            const CALLBACK_HandlerObject::RestoredBinding bindings[]={
+                {&call_vcpi,slots[0],&VCPI_PM_Handler},
+                {&call_v86mon,slots[1],&V86_Monitor},
+                {&call_win_vm86_ctl,slots[2],&WinVM86Ctl}};
+            if(!CALLBACK_HandlerObject::RebindRestoredSet(bindings,3,!capture && apply))return false;
+        }
+        if(capture) {
+            std::string out="EC01";
+            for(auto slot:slots)for(unsigned j=0;j<2;++j)out.push_back(char(slot>>(8*j)));
+            bytes.swap(out);
+        }
+        return true;
+    }
+
+    bool NativeInt4BBindingBytes(std::string &bytes,bool capture,bool apply) {
+        uint16_t slot=0;RealPt previous=0;
+        if(capture) {
+            if(!call_vdma.VectorBindingRestored(slot,0x4b,previous,&INT4B_Handler,true,false))return false;
+            std::string out="EV01";
+            for(unsigned i=0;i<2;++i)out.push_back(char(slot>>(8*i)));
+            for(unsigned i=0;i<4;++i)out.push_back(char(previous>>(8*i)));
+            bytes.swap(out);return true;
+        }
+        if(bytes.size()!=10 || bytes.compare(0,4,"EV01"))return false;
+        for(unsigned i=0;i<2;++i)slot|=uint16_t(uint8_t(bytes[4+i]))<<(8*i);
+        for(unsigned i=0;i<4;++i)previous|=uint32_t(uint8_t(bytes[6+i]))<<(8*i);
+        return call_vdma.VectorBindingRestored(slot,0x4b,previous,&INT4B_Handler,false,apply);
+    }
+
+    // Assemble all EMS native participants before admitting target occupancy.
+    // Child singleton preflights cannot admit raw/vector/object permutations.
+    bool NativeBindingsJoined(const std::string &raw,const std::string &vector,
+                              const std::string &callbacks,bool apply,
+                              const CALLBACK_HandlerObject::RestoredBinding *xms=nullptr) {
+        if(raw.size()!=12 || raw.compare(0,4,"EB01") ||
+           vector.size()!=10 || vector.compare(0,4,"EV01") ||
+           callbacks.size()!=10 || callbacks.compare(0,4,"EC01") ||
+           !ems_baseseg || !RegisteredDevice())return false;
+        const auto get=[](const std::string &s,size_t at,unsigned n){uint32_t v=0;
+            for(unsigned i=0;i<n;++i)v|=uint32_t(uint8_t(s[at+i]))<<(8*i);return v;};
+        const auto segment=uint16_t(get(raw,4,2));if(!segment)return false;
+        CALLBACK_HandlerObject::RestoredBinding bindings[6]={
+            {nullptr,uint16_t(get(raw,6,2)),&INT67_Handler,&call_int67},
+            {&call_vdma,uint16_t(get(vector,4,2)),&INT4B_Handler,nullptr,true,0x4b,get(vector,6,4)},
+            {&call_vcpi,uint16_t(get(callbacks,4,2)),&VCPI_PM_Handler},
+            {&call_v86mon,uint16_t(get(callbacks,6,2)),&V86_Monitor},
+            {&call_win_vm86_ctl,uint16_t(get(callbacks,8,2)),&WinVM86Ctl}};
+        if(!ENABLE_VCPI && (get(callbacks,4,2) || get(callbacks,6,2) || get(callbacks,8,2) ||
+            call_vcpi.Get_callback() || call_v86mon.Get_callback() || call_win_vm86_ctl.Get_callback()))return false;
+        size_t count=ENABLE_VCPI?5:2;
+        if(xms)bindings[count++]=*xms;
+        if(!CALLBACK_HandlerObject::RebindRestoredSet(bindings,count,apply))return false;
+        if(apply){ems_baseseg=segment;old67_pointer=get(raw,8,4);}
+        return true;
+    }
+
+    unsigned SavedDeviceIdentity() const {return DeviceIdentity(emm_device);}
+    unsigned DeviceIdentity(const DOS_Device *device) const {
+        if(!device || device!=emm_device || !RegisteredDevice() ||
+           typeid(*device)!=typeid(device_EMM))return 0;
+        return static_cast<const device_EMM *>(device)->CheckpointEmm386Policy()?5u:4u;
+    }
+    bool RegisteredDevice() const {
+        if(!emm_device)return false;
+        unsigned matches=0;
+        for(unsigned i=0;i<DOS_DEVICES;++i)if(Devices[i]==emm_device)++matches;
+        // Check membership before dereferencing: a stale owner pointer must not
+        // authorize capture. DOS owns registry ordering and installation.
+        return matches==1 && emm_device->IsName("EMMXXXX0");
+    }
+    bool RebindSavedInt67(uint16_t slot,bool apply) {
+        return ems_baseseg && RegisteredDevice() &&
+            CALLBACK_RebindRestoredRaw(call_int67,slot,&INT67_Handler,apply);
+    }
+    // EB01: guest segment, raw dispatch slot, previous INT67 vector. Guest RAM
+    // (including current IVT/stub bytes) belongs to Memory, never replay here.
+    bool NativeBindingBytes(std::string &bytes,bool capture,bool apply) {
+        if(capture) {
+            if(call_int67>UINT16_MAX || !RebindSavedInt67(uint16_t(call_int67),false))return false;
+            std::string out="EB01";
+            const auto put=[&](uint32_t v,unsigned n){for(unsigned i=0;i<n;++i)out.push_back(char(v>>(8*i)));};
+            put(ems_baseseg,2);put(uint16_t(call_int67),2);put(old67_pointer,4);
+            bytes.swap(out);return true;
+        }
+        if(bytes.size()!=12 || bytes.compare(0,4,"EB01"))return false;
+        const auto get=[&](size_t at,unsigned n){uint32_t v=0;
+            for(unsigned i=0;i<n;++i)v|=uint32_t(static_cast<unsigned char>(bytes[at+i]))<<(8*i);
+            return v;};
+        const uint16_t segment=uint16_t(get(4,2)),slot=uint16_t(get(6,2));
+        const uint32_t previous=get(8,4);
+        if(!segment || !RebindSavedInt67(slot,false))return false;
+        if(!apply)return true;
+        if(!RebindSavedInt67(slot,true))throw std::logic_error("EMS native binding lost after preflight");
+        ems_baseseg=segment;old67_pointer=previous;return true;
+    }
+
+
+
 	EMS(Section* configuration):Module_base(configuration) {
 
 		/* Virtual DMA interrupt callback */
@@ -2096,6 +2271,9 @@ public:
 	
 #if !defined(OSFREE)
 static EMS* test = NULL;
+unsigned EMS_CheckpointDeviceIdentity(const DOS_Device *device) {
+    return test?test->DeviceIdentity(device):0;
+}
 void CALLBACK_DeAllocate(Bitu in);
 #endif
 
@@ -2187,6 +2365,203 @@ namespace
 class SerializeEMS : public SerializeGlobalPOD
 {
 public:
+    uint32_t fileSchema() const override {return 5;} // EJ03 composed active, EN01 inactive
+    bool activeProfile() const {
+        return machine==MCH_VGA && test &&
+            (ems_type==EMS_MIXED || ems_type==EMS_BOARD || ems_type==EMS_EMM386);
+    }
+    // Fixed child framing before allocation/owner validation. Archive bytes are
+    // not installation permission: readiness/native joint closure stays separate.
+    bool activeParts(std::string &bytes,bool capture,std::string (&parts)[6],
+                     const CALLBACK_HandlerObject::RestoredBinding *xms=nullptr) const {
+        if(!activeProfile())return false;
+        if(capture) {
+            if(!MEM_CheckpointCaptureAllocator(parts[0]) ||
+               !EMS_StateLogicalBytes(parts[1],true,false,parts[0]) ||
+               !EMS_ServiceLogicalBytes(parts[2],true,false) ||
+               !test->NativeBindingBytes(parts[3],true,false) ||
+               !test->NativeInt4BBindingBytes(parts[4],true,false) ||
+               !test->NativeVCPIBindingBytes(parts[5],true,false) ||
+               !EMS_ServiceCallbackJoin(parts[2],parts[5],ENABLE_VCPI,CB_SIZE))return false;
+            std::string out="EJ03";
+            for(const auto &part:parts) {
+                if(part.size()>UINT32_MAX)return false;
+                for(unsigned i=0;i<4;++i)out.push_back(char(uint32_t(part.size())>>(8*i)));
+            }
+            for(const auto &part:parts)out+=part;
+            bytes.swap(out);return true;
+        }
+        if(bytes.size()<28 || bytes.compare(0,4,"EJ03"))return false;
+        uint32_t lengths[6]={};uint64_t total=28;
+        for(unsigned c=0;c<6;++c) {
+            for(unsigned i=0;i<4;++i)lengths[c]|=uint32_t(static_cast<unsigned char>(bytes[4+c*4+i]))<<(8*i);
+            total+=lengths[c];
+        }
+        if(total!=bytes.size() || lengths[1]!=6482 || lengths[2]!=20 || lengths[3]!=12 || lengths[4]!=10 || lengths[5]!=10)return false;
+        size_t at=28;
+        for(unsigned c=0;c<6;++c){parts[c]=bytes.substr(at,lengths[c]);at+=lengths[c];}
+        return EMS_StateLogicalBytes(parts[1],false,false,parts[0]) &&
+            EMS_ServiceLogicalBytes(parts[2],false,false) &&
+            test->NativeBindingsJoined(parts[3],parts[4],parts[5],false,xms) &&
+            EMS_ServiceCallbackJoin(parts[2],parts[5],ENABLE_VCPI,CB_SIZE);
+    }
+    bool inactiveProfile() const {
+        return machine==MCH_VGA && test && ems_type==EMS_NONE && !vcpi.enabled && !GEMMIS_seg;
+    }
+    const char *fileStateRejection() const override {
+        if(machine==MCH_VGA && test) {
+            std::string vector_binding;
+            if(!test->NativeInt4BBindingBytes(vector_binding,true,false))return "ems_int4b_binding_invalid";
+        }
+        if(machine==MCH_VGA && test && ems_type!=EMS_NONE) {
+            std::string binding;
+            if(!test->NativeBindingBytes(binding,true,false))return "ems_int67_binding_invalid";
+            std::string callbacks;
+            if(!test->NativeVCPIBindingBytes(callbacks,true,false))return "ems_vcpi_binding_invalid";
+            std::string service;
+            if(!EMS_ServiceLogicalBytes(service,true,false))return "ems_service_state_invalid";
+            std::string allocator,handles;
+            if(!MEM_CheckpointCaptureAllocator(allocator) ||
+               !EMS_StateLogicalBytes(handles,true,false,allocator))return "ems_handle_graph_invalid";
+            return "ems_active_mapping_callback_runtime_unqualified";
+        }
+        if(!inactiveProfile())return "ems_profile_mismatch";
+        std::string binding;
+        if(!test->NativeInt4BBindingBytes(binding,true,false) ||
+           !test->NativeInt4BBindingBytes(binding,false,false))
+            return "ems_int4b_binding_invalid";
+        return "";
+    }
+    bool describeFileMachine(SaveState::FileMachineDescription &description) const override {
+        const bool active=machine==MCH_VGA && test &&
+            (ems_type==EMS_MIXED || ems_type==EMS_BOARD || ems_type==EMS_EMM386);
+        if(!inactiveProfile() && !active)return false;
+        SaveState::FileMachineOwner owner;
+        owner.instance="ems0";owner.model="dosbox-x.inactive-ems-service";
+        owner.model_schema=1;owner.hardware=false;
+        SaveState::FileMachineValue policy;
+        policy.name="zero_int67";policy.type=SaveState::FileMachineValue::Type::boolean;
+        policy.number=zero_int67_if_no_ems;owner.configuration.push_back(policy);
+        if(active) {
+            owner.model="dosbox-x.expanded-memory-service";
+            owner.model_schema=1;
+            const auto flag=[&](const char *name,bool value){
+                SaveState::FileMachineValue v;v.name=name;
+                v.type=SaveState::FileMachineValue::Type::boolean;v.number=value;
+                owner.configuration.push_back(v);};
+            const auto number=[&](const char *name,uint64_t value){
+                SaveState::FileMachineValue v;v.name=name;
+                v.type=SaveState::FileMachineValue::Type::unsigned_integer;v.number=value;
+                owner.configuration.push_back(v);};
+            number("emulation_mode",ems_type);
+            number("page_frame_segment",EMM_PAGEFRAME);
+            number("system_handle_pages_16k",test->SavedSystemHandlePages());
+            flag("system_handle_even_mb",ems_syshandle_on_even_mb);
+            flag("zero_on_allocation",dbg_zero_on_ems_allocmem);
+            flag("vcpi_policy",ENABLE_VCPI);
+            flag("v86_startup_policy",ENABLE_V86_STARTUP);
+        }
+        description.owners.push_back(std::move(owner));
+        description.links.push_back({"ems0","dos","dos0"});
+        description.links.push_back({"ems0","memory","memory0"});
+        if(active) {
+            // CPU installs actual paging translations; EMS owns bookkeeping.
+            description.links.push_back({"ems0","paging","cpu0"});
+            description.links.push_back({"ems0","a20_service","xms0"});
+        }
+
+        description.bindings.push_back({"ems0","EMS","","ems0",5});
+        // EMS_NONE still installs INT4B. Callback/vector logical ownership
+        // remains a whole-machine prerequisite, not an absent-device claim.
+        return true;
+    }
+    void getFileBytes(std::ostream &out) override {
+        if(!out)return;
+        if(inactiveProfile()){
+            std::string binding;
+            if(!test->NativeInt4BBindingBytes(binding,true,false) || binding.size()!=10){out.setstate(std::ios::failbit);return;}
+            out.write("EN02",4);out.put(zero_int67_if_no_ems?1:0);
+            out.write(binding.data(),binding.size());return;
+        }
+        std::string bytes,parts[6];
+        if(!activeParts(bytes,true,parts)){out.setstate(std::ios::failbit);return;}
+        out.write(bytes.data(),std::streamsize(bytes.size()));
+    }
+    bool validateFileBytes(const std::string &bytes) const override {
+        if(bytes.size()==15 && !bytes.compare(0,4,"EN02")) {
+            // Saved RAM contains the source stub/vector. Without a joint native
+            // rebind, only identical slot AND previous-vector metadata is safe.
+            // Reject differing acquisition before mutation; never accept the
+            // destination's self-roundtrip as evidence about saved source RAM.
+            std::string current;
+            return inactiveProfile() && static_cast<unsigned char>(bytes[4])<=1 &&
+                bytes[4]==char(zero_int67_if_no_ems?1:0) &&
+                test->NativeInt4BBindingBytes(current,true,false) &&
+                current==bytes.substr(5) &&
+                test->NativeInt4BBindingBytes(current,false,false);
+        }
+        std::string copy=bytes,parts[6];return activeParts(copy,false,parts);
+    }
+    bool validateCapturedFiles(const std::map<std::string,std::string> &files) const override {
+        const auto ems=files.find("EMS");if(ems==files.end())return false;
+        if(ems->second.size()==15 && !ems->second.compare(0,4,"EN02"))return inactiveProfile() && validateFileBytes(ems->second);
+        const auto dos=files.find("Dos");
+        if(dos==files.end() || !test ||
+           !DOS_CheckpointMatchEMSDeviceBytes(dos->second,test->SavedDeviceIdentity()))return false;
+        const auto memory=files.find("Memory");if(memory==files.end())return false;
+        const auto xms=files.find("XMS");if(xms==files.end())return false;
+        return joinedNativeBytes(ems->second,xms->second,false,&memory->second);
+    }
+    // Shared completed-file admission and stopped native installation. The
+    // caller still owns ordered Memory/DOS/logical installation and fatal
+    // disposal after any earlier mutation; this operation never runs the guest.
+    bool joinedNativeBytes(const std::string &ems,const std::string &xms_bytes,
+                           bool apply,const std::string *memory=nullptr) const {
+        // Resolve native identities from both saved inventories BEFORE target
+        // occupancy admission. Per-owner singleton preflight rejects valid
+        // cross-owner cycles and cannot be used as a prerequisite here.
+        if(!XMS_CheckpointValidateLogicalBytes(xms_bytes))return false;
+        CALLBACK_HandlerObject::RestoredBinding participant={};
+        const CALLBACK_HandlerObject::RestoredBinding *joined=nullptr;
+        std::string saved=xms_bytes,xparts[4];bool hma=false,umb=false,initialized=false;
+        uint32_t callback=0;uint16_t slot=0;
+        if(saved!="XN01") {
+            if(!XMS_ServiceParts(saved,false,hma,umb,initialized,callback,slot,xparts) ||
+               !XMS_CheckpointNativeBinding(slot,participant))return false;
+            joined=&participant;
+        }
+        std::string bytes=ems,parts[6];
+        if(!activeParts(bytes,false,parts,joined) ||
+           (memory && !MEM_CheckpointMatchAllocatorBytes(*memory,parts[0])))return false;
+        MEM_CheckpointAllocatorStage allocation;
+        if(!MEM_CheckpointPrepareAllocator(parts[0],allocation))return false;
+        if((saved!="XN01" && xparts[2]!=parts[0]) ||
+           !EMS_XMSAllocationJoin(parts[1],saved=="XN01"?saved:xparts[1],allocation))return false;
+        return !apply || test->NativeBindingsJoined(parts[3],parts[4],parts[5],true,joined);
+    }
+    bool installFileBytes(const std::string &bytes) override {
+        if(!bytes.compare(0,4,"EJ03")) {
+            std::string saved=bytes,parts[6],installed_allocator;
+            if(!activeParts(saved,false,parts) ||
+               !MEM_CheckpointCaptureAllocator(installed_allocator) ||
+               installed_allocator!=parts[0])return false;
+            // Memory alone installs allocation and CPU alone installs routes.
+            // Stage/decode every logical/native child before effects. EL01's
+            // vector allocations complete before it assigns any live field.
+            if(!EMS_StateLogicalBytes(parts[1],false,true,parts[0]))return false;
+            // Stopped lease: no event/guest execution may intervene. Any lost
+            // admission after the handle/map assignment is fatal, not a stale
+            // effect-free refusal. Never replay map/register/IVT/Setup writes.
+            if(!test->NativeBindingsJoined(parts[3],parts[4],parts[5],true) ||
+               !EMS_ServiceLogicalBytes(parts[2],false,true))
+                throw std::logic_error("EMS restore invariant lost after logical install");
+            return true;
+        }
+        // Inactive arrays are unreachable through guest EMS dispatch. Neither
+        // native handles nor vector/callback registrations are replayed here.
+        return inactiveProfile() && validateFileBytes(bytes) &&
+            bytes[4]==char(zero_int67_if_no_ems?1:0);
+    }
     SerializeEMS() : SerializeGlobalPOD("EMS")
     {
         registerPOD(emm_handles);
@@ -2201,5 +2576,9 @@ public:
         registerPOD(vcpi.pic2_remapping);
     }
 } dummy;
+}
+bool EMS_CheckpointInstallNativeBindings(const std::string &ems,
+                                         const std::string &xms,bool apply) {
+    return dummy.joinedNativeBytes(ems,xms,apply);
 }
 #endif

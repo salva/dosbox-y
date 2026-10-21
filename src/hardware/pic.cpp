@@ -1,3 +1,5 @@
+#include <vector>
+#include <utility>
 /*
  *  Copyright (C) 2002-2021  The DOSBox Team
  *
@@ -25,6 +27,10 @@
 #include "logging.h"
 #include "pic.h"
 #include "timer.h"
+#include <cmath>
+#include <limits>
+#include <vector>
+#include <type_traits>
 #include "setup.h"
 #include "control.h"
 
@@ -1122,6 +1128,12 @@ extern void *DMA_DAC_Event_PIC_Event;
 extern void *DSP_FinishReset_PIC_Event;
 extern void *DSP_RaiseIRQEvent_PIC_Event;
 extern void *END_DMA_Event_PIC_Event;
+extern void *Parallel_EventHandler_PIC_Event;
+#if C_PRINTER
+extern void *PRINTER_EventHandler_PIC_Event;
+extern bool PRINTER_CheckpointEventValue(Bitu);
+#endif
+extern bool PARALLEL_CheckpointEventValue(Bitu);
 extern void *Serial_EventHandler_PIC_Event;				// Serialport.cpp
 extern void *PIT0_Event_PIC_Event;								// Timer.cpp
 extern void *VGA_DisplayStartLatch_PIC_Event;			// Vga.cpp
@@ -1208,6 +1220,286 @@ const void *pic_state_timer_table[] = {
 
 
 
+// Strict logical queue preflight, observational and allocation-free. Validate
+// membership before dereference: corrupted links must not become host reads.
+static bool PIC_LogicalCallbackKnown(PIC_EventHandler handler);
+const char *PIC_CheckpointQueueRejection() {
+    if(InEventService)return "pic_event_service_active";
+    bool seen[PIC_QUEUESIZE]={};unsigned visited=0;
+    auto slot=[](const PICEntry *entry)->int {
+        const uintptr_t address=reinterpret_cast<uintptr_t>(entry);
+        const uintptr_t base=reinterpret_cast<uintptr_t>(&pic_queue.entries[0]);
+        if(address<base || address-base>=sizeof(pic_queue.entries) ||
+           (address-base)%sizeof(PICEntry))return -1;
+        return int((address-base)/sizeof(PICEntry));
+    };
+    pic_tickindex_t previous=0;bool first=true;
+    for(const PICEntry *entry=pic_queue.next_entry;entry;entry=entry->next) {
+        const int index=slot(entry);
+        if(index<0 || seen[index])return "pic_queue_links_invalid";
+        seen[index]=true;++visited;
+        if(!std::isfinite(entry->index))return "pic_queue_clock_invalid";
+        if(!first && entry->index<previous)return "pic_queue_order_invalid";
+        first=false;previous=entry->index;
+        if(!PIC_LogicalCallbackKnown(entry->pic_event))return "pic_queue_callback_unqualified";
+    }
+    for(const PICEntry *entry=pic_queue.free_entry;entry;entry=entry->next) {
+        const int index=slot(entry);
+        if(index<0 || seen[index])return "pic_queue_links_invalid";
+        seen[index]=true;++visited;
+    }
+    return visited==PIC_QUEUESIZE ? "" : "pic_queue_partition_invalid";
+}
+// PIC strict queue preflight end
+
+bool PIC_CheckpointEventPending(PIC_EventHandler handler,bool &pending) {
+    pending=false;
+    if(!handler || *PIC_CheckpointQueueRejection())return false;
+    for(const PICEntry *entry=pic_queue.next_entry;entry;entry=entry->next)
+        if(entry->pic_event==handler){pending=true;break;}
+    return true;
+}
+
+// Logical queue record only. Controller, tick epoch, service lag and tick-handler
+// ownership must be coordinated by the outer PIC payload before qualification.
+struct PIC_LogicalCallback {const char *name;const void *address;};
+static const PIC_LogicalCallback pic_logical_callbacks[]={
+    {"cmos_timerevent",cmos_timerevent_PIC_Event},
+    {"DISNEY_disable",DISNEY_disable_PIC_Event},
+    {"GUS_TimerEvent",GUS_TimerEvent_PIC_Event},
+    {"KEYBOARD_TransferBuffer",KEYBOARD_TransferBuffer_PIC_Event},
+    {"MOUSE_Limit_Events",MOUSE_Limit_Events_PIC_Event},
+    {"MPU401_Event",MPU401_Event_PIC_Event},
+    {"DMA_Silent_Event",DMA_Silent_Event_PIC_Event},
+    {"DSP_FinishReset",DSP_FinishReset_PIC_Event},
+    {"DSP_RaiseIRQEvent",DSP_RaiseIRQEvent_PIC_Event},
+    {"DMA_DAC_Event",DMA_DAC_Event_PIC_Event},
+    {"END_DMA_Event",END_DMA_Event_PIC_Event},
+    {"Serial_EventHandler",Serial_EventHandler_PIC_Event},
+    {"Parallel_EventHandler",Parallel_EventHandler_PIC_Event},
+#if C_PRINTER
+    {"PRINTER_EventHandler",PRINTER_EventHandler_PIC_Event},
+#endif
+    {"PIT0_Event",PIT0_Event_PIC_Event},
+    {"VGA_DisplayStartLatch",VGA_DisplayStartLatch_PIC_Event},
+    {"VGA_DrawEGASingleLine",VGA_DrawEGASingleLine_PIC_Event},
+    {"VGA_DrawSingleLine",VGA_DrawSingleLine_PIC_Event},
+    {"VGA_Other_VertInterrupt",VGA_Other_VertInterrupt_PIC_Event},
+    {"VGA_PanningLatch",VGA_PanningLatch_PIC_Event},
+    {"VGA_SetupDrawing",VGA_SetupDrawing_PIC_Event},
+    {"VGA_VertInterrupt",VGA_VertInterrupt_PIC_Event},
+    {"VGA_VerticalTimer",VGA_VerticalTimer_PIC_Event},
+    {"fmport_a_pic_event",fmport_a_pic_event_PIC_Event},
+    {"fmport_b_pic_event",fmport_b_pic_event_PIC_Event},
+    {"PIC_IRQCheckDelayed",PIC_IRQCheckDelayed_PIC_Event},
+};
+// Strict logical admission and semantic encoding must share one registry. The
+// legacy positional table intentionally lacks newer logical-only device owners.
+static bool PIC_LogicalCallbackKnown(PIC_EventHandler handler) {
+    if(!handler)return true;
+    for(const auto &callback:pic_logical_callbacks)
+        if(callback.address && reinterpret_cast<uintptr_t>(callback.address)==reinterpret_cast<uintptr_t>(handler))return true;
+    return false;
+}
+
+
+#include "pic_logical_clock.h"
+
+extern bool SERIAL_CheckpointEventValue(Bitu);
+
+struct PIC_QueueStage {
+    struct Record {pic_tickindex_t clock=0;Bitu value=0;PIC_EventHandler callback=nullptr;};
+    std::vector<Record> records;
+    void commit() const noexcept {
+        const auto count=records.size();
+        for(unsigned i=0;i<PIC_QUEUESIZE;++i){
+            auto &entry=pic_queue.entries[i];entry=PICEntry{};
+            if(i<count){entry.index=records[i].clock;entry.value=records[i].value;
+                entry.pic_event=records[i].callback;
+                entry.next=i+1<count?&pic_queue.entries[i+1]:nullptr;
+            }else entry.next=i+1<PIC_QUEUESIZE?&pic_queue.entries[i+1]:nullptr;
+        }
+        pic_queue.next_entry=count?&pic_queue.entries[0]:nullptr;
+        pic_queue.free_entry=count<PIC_QUEUESIZE?&pic_queue.entries[count]:nullptr;
+    }
+};
+static bool PIC_LogicalQueueBytes(std::string &bytes,bool install,bool encode,
+                                 PIC_QueueStage *prepared=nullptr) {
+    if(InEventService)return false;
+    // Queue order is logical, including equal-time ordering. Native pool slots
+    // and free-list links are rebuilt, not state-file compatibility semantics.
+    using Staged=PIC_QueueStage::Record;
+    size_t at=4;bool ok=true;
+    std::string output="PQ03";
+    auto integer=[&](uint64_t &value,unsigned width) {
+        if(encode){for(unsigned j=0;j<width;++j)output.push_back(char(value>>(8*j)));}
+        else {if(at>bytes.size() || width>bytes.size()-at){ok=false;return;}value=0;
+            for(unsigned j=0;j<width;++j)value|=uint64_t(static_cast<unsigned char>(bytes[at+j]))<<(8*j);at+=width;}
+    };
+    uint64_t count=0;
+    if(encode){
+        if(*PIC_CheckpointQueueRejection())return false;
+        for(auto entry=pic_queue.next_entry;entry;entry=entry->next)++count;
+    }else if(bytes.size()<6 || bytes.compare(0,4,"PQ03"))return false;
+    integer(count,2);
+    if(!ok || count>PIC_QUEUESIZE)return false;
+    std::vector<Staged> staged(static_cast<size_t>(count));
+    const PICEntry *source=pic_queue.next_entry;
+    for(unsigned i=0;i<count;++i) {
+        auto &record=staged[i];
+        if(encode){record.clock=source->index;record.value=source->value;record.callback=source->pic_event;source=source->next;}
+        if(!PIC_LogicalClock(encode?output:bytes,at,record.clock,encode))return false;uint64_t value=encode?record.value:0;integer(value,8);
+        if(value>std::numeric_limits<Bitu>::max())ok=false;record.value=Bitu(value);
+        // Stable ASCII identity, not legacy table index or host function address.
+        std::string name;
+        if(encode) {
+            for(const auto &binding:pic_logical_callbacks)
+                if(binding.address && reinterpret_cast<uintptr_t>(binding.address)==reinterpret_cast<uintptr_t>(record.callback)){
+                    if(!name.empty() && name!=binding.name)return false;name=binding.name;}
+            if(record.callback && name.empty())return false;
+        }
+        uint64_t length=encode?name.size():0;integer(length,1);
+        if(length>255)return false; // zero is the explicit null callback
+        if(encode)output+=name;
+        else {
+            if(at+length>bytes.size())return false;name=bytes.substr(at,length);at+=length;
+            for(const auto &binding:pic_logical_callbacks)if(name==binding.name && binding.address)
+                record.callback=reinterpret_cast<PIC_EventHandler>(const_cast<void*>(binding.address));
+            if(length && !record.callback)return false;
+        }
+    }
+    for(const auto &record:staged)
+        if(record.callback==reinterpret_cast<PIC_EventHandler>(Parallel_EventHandler_PIC_Event) &&
+           !PARALLEL_CheckpointEventValue(record.value))return false;
+    for(const auto &record:staged)
+        if(record.callback==reinterpret_cast<PIC_EventHandler>(Serial_EventHandler_PIC_Event) &&
+           !SERIAL_CheckpointEventValue(record.value))return false;
+#if C_PRINTER
+    for(const auto &record:staged)
+        if(record.callback==reinterpret_cast<PIC_EventHandler>(PRINTER_EventHandler_PIC_Event) &&
+           !PRINTER_CheckpointEventValue(record.value))return false;
+#endif
+    if(!ok || (!encode && at!=bytes.size()))return false;
+    for(size_t i=1;i<staged.size();++i)
+        if(staged[i].clock<staged[i-1].clock)return false;
+    if(encode){bytes.swap(output);return true;}
+    if(prepared)prepared->records=std::move(staged);
+    else if(install){PIC_QueueStage stage;stage.records=std::move(staged);stage.commit();}
+    return true;
+}
+// PIC logical queue record end
+
+// Complete logical record staging. Tick handlers must match the destination's
+// existing owned list exactly; never delete/recreate externally owned handlers.
+struct PIC_LogicalStage final : SaveState::FileInstallStage {
+    PIC_QueueStage queue;
+    PIC_Controller controllers[2];
+    Bitu ticks=0,irq=0,pending=0;pic_tickindex_t lag=0;
+    bool used=false;
+    std::vector<std::pair<const TickerBlock*,void*>> tickers;
+    bool policies[4];uint64_t delay=0;unsigned hacks[16];
+    bool commit() noexcept override {
+        if(used)return false;used=true;
+        if(machine!=MCH_VGA || InEventService ||
+           policies[0]!=enable_slave_pic || policies[1]!=enable_pc_xt_nmi_mask ||
+           policies[2]!=never_mark_cascade_in_service || policies[3]!=ignore_cascade_in_service ||
+           delay!=PIC_irq_delay_ns)return false;
+        for(unsigned i=0;i<16;++i)if(hacks[i]!=PIC_IRQ_hax[i])return false;
+        const auto *ticker=firstticker;
+        for(const auto &expected:tickers){
+            if(ticker!=expected.first || reinterpret_cast<void*>(ticker->handler)!=expected.second)return false;
+            ticker=ticker->next;
+        }
+        if(ticker)return false;
+        queue.commit();pics[0]=controllers[0];pics[1]=controllers[1];
+        PIC_Ticks=ticks;PIC_IRQCheck=irq;PIC_IRQCheckPending=pending;srv_lag=lag;
+        return true;
+    }
+};
+static bool PIC_LogicalBytes(std::string &bytes,bool install,bool encode,
+                            PIC_LogicalStage *prepared=nullptr) {
+    if(machine!=MCH_VGA || InEventService)return false;
+    size_t at=0;bool ok=true;
+    auto integer=[&](uint64_t &value,unsigned width) {
+        if(encode)for(unsigned j=0;j<width;++j)bytes.push_back(char(value>>(8*j)));
+        else {if(at+width>bytes.size()){ok=false;return;}value=0;
+            for(unsigned j=0;j<width;++j)value|=uint64_t(static_cast<unsigned char>(bytes[at+j]))<<(8*j);at+=width;}
+    };
+    auto field=[&](auto &value,unsigned width,uint64_t maximum) {
+        uint64_t v=encode?uint64_t(value):0;integer(v,width);
+        if(v>maximum)ok=false;
+        if(!encode)value=static_cast<typename std::remove_reference<decltype(value)>::type>(v);
+    };
+    if(encode)bytes="PC03";
+    else {if(bytes.size()<4||bytes.compare(0,4,"PC03"))return false;at=4;}
+    Bitu ticks=PIC_Ticks,irq=PIC_IRQCheck,pending=PIC_IRQCheckPending;
+    field(ticks,8,std::numeric_limits<Bitu>::max());field(irq,1,1);field(pending,1,1);
+    pic_tickindex_t lag=srv_lag;
+    if(!PIC_LogicalClock(bytes,at,lag,encode))return false;
+    // Configuration is a precondition, not an import side effect.
+    bool config[]={enable_slave_pic,enable_pc_xt_nmi_mask,never_mark_cascade_in_service,ignore_cascade_in_service};
+    for(bool expected:config){bool actual=expected;field(actual,1,1);if(actual!=expected)ok=false;}
+    uint64_t irq_delay=PIC_irq_delay_ns;integer(irq_delay,8);if(irq_delay!=PIC_irq_delay_ns)ok=false;
+    // These flags alter dispatch eligibility using guest CS/DS. They are
+    // configuration preconditions, not state to silently replace on import.
+    for(unsigned expected:PIC_IRQ_hax){uint64_t actual=expected;integer(actual,4);if(actual!=expected)ok=false;}
+
+    PIC_Controller controllers[2]={pics[0],pics[1]};
+    for(auto &p:controllers){
+        field(p.icw_words,1,4);field(p.icw_index,1,3);
+        field(p.special,1,1);field(p.auto_eoi,1,1);field(p.rotate_on_auto_eoi,1,1);
+        field(p.single,1,1);field(p.request_issr,1,1);
+        field(p.vector_base,1,255);field(p.input,1,255);field(p.edge,1,255);
+        field(p.irr,1,255);field(p.imr,1,255);field(p.imrr,1,255);
+        field(p.isr,1,255);field(p.isrr,1,255);field(p.isr_ignore,1,255);field(p.active_irq,1,8);
+        if(p.imrr!=uint8_t(~p.imr)||p.isrr!=uint8_t((~p.isr)|p.isr_ignore)|| (p.auto_eoi&&p.isr))ok=false;
+        unsigned active=8;for(unsigned bit=0;bit<8;++bit)if(p.isr&(1u<<bit)){active=bit;break;}
+        if(active!=p.active_irq)ok=false;
+    }
+    // Detect cycles before traversing; enforce the selected file schema bound.
+    const TickerBlock *slow=firstticker,*fast=firstticker;
+    while(fast&&fast->next){slow=slow->next;fast=fast->next->next;if(slow==fast)return false;}
+    unsigned ticker_count=0;
+    for(const TickerBlock *ticker=firstticker;ticker;ticker=ticker->next){
+        if(++ticker_count>256)return false;
+        const char *name=nullptr;
+        const uintptr_t address=reinterpret_cast<uintptr_t>(ticker->handler);
+        if(address==reinterpret_cast<uintptr_t>(KEYBOARD_TickHandler_PIC_Timer))name="KEYBOARD_TickHandler";
+        else if(address==reinterpret_cast<uintptr_t>(MIXER_Mix_PIC_Timer))name="MIXER_Mix";
+        if(!name||!ticker->handler)return false;
+        uint64_t length=encode?strlen(name):0;integer(length,1);
+        if(!length||length>255)return false;
+        if(encode)bytes+=name;
+        else {if(at+length>bytes.size()||bytes.compare(at,length,name))return false;at+=length;}
+    }
+    uint64_t terminator=0;integer(terminator,1);if(terminator)ok=false;
+    std::string queue;
+    if(encode){if(!PIC_LogicalQueueBytes(queue,false,true))return false;bytes+=queue;}
+    else {
+        if(!ok||at>bytes.size())return false;
+        queue=bytes.substr(at);
+        if(!PIC_LogicalQueueBytes(queue,false,false,prepared?&prepared->queue:nullptr))return false;
+    }
+    if(!ok)return false;
+    if(!encode && prepared){
+        prepared->controllers[0]=controllers[0];prepared->controllers[1]=controllers[1];
+        prepared->ticks=ticks;prepared->irq=irq;prepared->pending=pending;prepared->lag=lag;
+        for(unsigned i=0;i<4;++i)prepared->policies[i]=config[i];
+        prepared->delay=PIC_irq_delay_ns;
+        for(unsigned i=0;i<16;++i)prepared->hacks[i]=PIC_IRQ_hax[i];
+        for(const auto *ticker=firstticker;ticker;ticker=ticker->next)
+            prepared->tickers.emplace_back(ticker,reinterpret_cast<void*>(ticker->handler));
+    } else if(!encode && install){
+        PIC_LogicalStage stage;
+        if(!PIC_LogicalBytes(bytes,false,false,&stage))return false;
+        return stage.commit();
+    }
+    return true;
+}
+// PIC logical component record end
+
+
+
 //#include <windows.h>
 uint16_t PIC_State_FindEvent( Bitu addr ) {
 	int size;
@@ -1262,6 +1554,66 @@ class SerializePic : public SerializeGlobalPOD
 public:
 		SerializePic() : SerializeGlobalPOD("Pic")
     {}
+    uint32_t fileSchema() const override {return 3;}
+    bool describeFileMachine(SaveState::FileMachineDescription &description) const override {
+        // First model is the IBM AT cascaded pair, not a silent description
+        // of PC-98's sparse ports or XT's alternative NMI mask owner.
+        if(IS_PC98_ARCH || !enable_slave_pic || master_cascade_irq!=2)return false;
+        SaveState::FileMachineOwner owner;
+        owner.instance="pic0";owner.model="dosbox-x.at-8259-pair";
+        owner.model_schema=1;owner.hardware=true;
+        auto policy=[&](const char *name,bool enabled) {
+            SaveState::FileMachineValue value;value.name=name;
+            value.type=SaveState::FileMachineValue::Type::boolean;value.number=enabled;
+            owner.configuration.push_back(value);
+        };
+        policy("ignore_cascade_in_service",ignore_cascade_in_service);
+        policy("never_mark_cascade_in_service",never_mark_cascade_in_service);
+        policy("slave_enabled",enable_slave_pic);
+        policy("xt_nmi_mask",enable_pc_xt_nmi_mask);
+        auto number=[&](const std::string &name,uint64_t n) {
+            SaveState::FileMachineValue value;value.name=name;
+            value.type=SaveState::FileMachineValue::Type::unsigned_integer;value.number=n;
+            owner.configuration.push_back(value);
+        };
+        number("irq_delay_ns",PIC_irq_delay_ns);
+        for(unsigned irq=0;irq<16;++irq)number("irq_hack_"+std::to_string(irq),PIC_IRQ_hax[irq]);
+        std::sort(owner.configuration.begin(),owner.configuration.end(),
+                  [](const SaveState::FileMachineValue &a,const SaveState::FileMachineValue &b){return a.name<b.name;});
+        description.owners.push_back(std::move(owner));
+        description.resources.push_back({"pic0","port",0x20,2});
+        description.resources.push_back({"pic0","port",0xa0,2});
+        description.bindings.push_back({"pic0","Pic","","pic0",fileSchema()});
+        return true;
+    }
+
+    void getFileBytes(std::ostream &out) override {
+        std::string bytes;
+        if(!PIC_LogicalBytes(bytes,false,true)){out.setstate(std::ios::failbit);return;}
+        out.write(bytes.data(),bytes.size());
+    }
+    bool validateFileBytes(const std::string &bytes) const override {
+        std::string copy=bytes;return PIC_LogicalBytes(copy,false,false);
+    }
+    bool installFileBytes(const std::string &bytes) override {
+        std::string copy=bytes;return PIC_LogicalBytes(copy,true,false);
+    }
+    std::unique_ptr<SaveState::FileInstallStage> prepareFileInstall(const std::string &bytes) override {
+        auto stage=std::unique_ptr<PIC_LogicalStage>(new PIC_LogicalStage);
+        std::string copy=bytes;
+        if(!PIC_LogicalBytes(copy,false,false,stage.get()))return {};
+        return std::unique_ptr<SaveState::FileInstallStage>(stage.release());
+    }
+    const char *fileStateRejection() const override {
+        const char *reason=PIC_CheckpointQueueRejection();
+        if(*reason)return reason;
+        if(machine!=MCH_VGA)return "pic_runtime_profile_mismatch";
+        std::string bytes;
+        if(!PIC_LogicalBytes(bytes,false,true) || !PIC_LogicalBytes(bytes,false,false))
+            return "pic_logical_state_rejected";
+        return "";
+    }
+
 
 private:
     void getBytes(std::ostream& stream) override
@@ -1496,3 +1848,12 @@ private:
 } dummy;
 }
 
+
+// Stable strict IO02 handler identities; no native pointers enter archive.
+void IO_CheckpointRegistry_src_hardware_pic_cpp(std::vector<std::pair<IO_ReadHandler*,uint16_t>> &reads,
+        std::vector<std::pair<IO_WriteHandler*,uint16_t>> &writes) {
+    reads.push_back({read_data,18});
+    reads.push_back({read_command,19});
+    writes.push_back({write_data,20});
+    writes.push_back({write_command,21});
+}

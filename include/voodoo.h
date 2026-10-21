@@ -44,4 +44,14 @@ bool Voodoo_OGL_Active();
 void Voodoo_Output_Enable(bool enabled);
 PageHandler* VOODOO_GetPageHandler();
 
+// Strict dormant device owner; no rendering/guest I/O replay.
+#include <string>
+#include <functional>
+bool VOODOO_CaptureDormantOwner(std::string &);
+bool VOODOO_PrepareDormantOwner(const std::string &,std::function<bool()> &);
+bool VOODOO_DormantInterfaceReady();
+bool VOODOO_CheckpointEnabled();
+
+bool PCI_CaptureDormantSST(std::string &);
+bool PCI_PrepareDormantSST(const std::string &,std::function<bool()> &);
 #endif

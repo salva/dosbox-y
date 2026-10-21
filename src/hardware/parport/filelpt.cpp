@@ -1,3 +1,4 @@
+#include <limits>
 /*
  *  Copyright (C) 2002-2021  The DOSBox Team
  *
@@ -123,6 +124,26 @@ CFileLPT::CFileLPT (Bitu nr, uint8_t initIrq, CommandLine* cmd, bool sq)
 
 char bufput[105];
 int bufct = 0;
+// Shared across ports in the production classifier. Preserve the retained
+// classifier window (indices 0..100): bounded strncmp/lookahead can consume bytes beyond the current count.
+bool FILELPT_CheckpointActionPrefix(std::string &bytes,bool capture,bool apply) {
+    if(capture){
+        if(bufct<0 || bufct>100)return false;
+        std::string output("FP01",4);output.push_back(char(bufct));
+        output.append(bufput,101);bytes.swap(output);return true;
+    }
+    if(bytes.size()!=106 || bytes.compare(0,4,"FP01") || uint8_t(bytes[4])>100)return false;
+    if(apply){memcpy(bufput,bytes.data()+5,101);bufct=uint8_t(bytes[4]);}
+    return true;
+}
+
+bool FILELPT_PrepareActionPrefix(const std::string &bytes,std::function<bool()> &prepared) {
+    if(bytes.size()!=106 || bytes.compare(0,4,"FP01") || uint8_t(bytes[4])>100)return false;
+    struct Prefix {char data[101];int count;};
+    Prefix prefix{};memcpy(prefix.data,bytes.data()+5,101);prefix.count=uint8_t(bytes[4]);
+    prepared=[prefix](){memcpy(bufput,prefix.data,101);bufct=prefix.count;return true;};return true;
+}
+
 static char sig1PCL[] = "\x1b%-12345X@", sig2PCL[] = "\x1b\x45", sigPS[] = "\n%!";
 void CFileLPT::doAction() {
     if (action1.size()||action2.size()||action3.size()) {
@@ -208,6 +229,7 @@ CFileLPT::~CFileLPT () {
 	// close file
 	if(fileOpen) {
 		fclose(file);
+        file=nullptr;
 		lastChar = 0;
 		fileOpen=false;
 		doAction();
@@ -272,6 +294,66 @@ bool CFileLPT::Putchar(uint8_t val)
 
 	return true;
 }
+// Resolved configuration, not command-line spelling or host pointer identity.
+// Build locally so unsupported translation maps cannot leave a partial model.
+bool CFileLPT::describeCheckpointOwner(SaveState::FileMachineOwner &out) const {
+    if(!InstallationSuccessful || filetype<FILE_DEV || filetype>FILE_APPEND)return false;
+    Bitu codepage=0;
+    if(codepage_ptr){
+        bool found=false;
+        for(size_t i=0;charmap[i].codepage;++i)if(charmap[i].map==codepage_ptr){
+            if(found)return false;
+            found=true;codepage=charmap[i].codepage;
+        }
+        if(!found)return false;
+    }
+    SaveState::FileMachineOwner model;
+    model.instance="lpt"+std::to_string(port_nr+1);
+    model.model="dosbox-x.parallel.file";model.model_schema=1;model.hardware=true;
+    const auto text=[&](const char *key,const std::string &value){
+        SaveState::FileMachineValue field;field.name=key;
+        field.type=SaveState::FileMachineValue::Type::text;field.text=value;
+        model.configuration.push_back(field);
+    };
+    const auto number=[&](const char *key,uint64_t value,bool boolean=false){
+        SaveState::FileMachineValue field;field.name=key;field.number=value;
+        field.type=boolean?SaveState::FileMachineValue::Type::boolean:
+            SaveState::FileMachineValue::Type::unsigned_integer;
+        model.configuration.push_back(field);
+    };
+    number("index",port_nr);number("base",base);number("irq",irq);
+    number("output_mode",filetype);text("output_name",name);
+    text("action_ps",action1);text("action_pcl",action2);
+    text("action_default",action3);text("action_error",action4);
+    number("shell_hide",shellhide,true);number("append_form_feed",addFF,true);
+    number("append_line_feed",addLF,true);number("timeout_ms",timeout);
+    number("translation_codepage",codepage);
+    out=std::move(model);return true;
+}
+
+// Local logical latches only, not open-file/backend qualification. In particular
+// lastUsedTick affects the future timeout consumer; do not refresh it on import.
+bool CFileLPT::checkpointLatches(std::string &out) const {
+    std::string bytes("FL01",4);
+    bytes.push_back(char(datareg));bytes.push_back(char(controlreg));
+    bytes.push_back(char(lastChar));bytes.push_back(autofeed?1:0);
+    bytes.push_back(ack?1:0);bytes.push_back(ack_polarity?1:0);
+    const uint64_t tick=lastUsedTick;
+    for(unsigned i=0;i<8;++i)bytes.push_back(char(tick>>(8*i)));
+    out.swap(bytes);return true;
+}
+bool CFileLPT::restoreLatches(const std::string &bytes,bool apply) {
+    if(bytes.size()!=18 || bytes.compare(0,4,"FL01"))return false;
+    for(unsigned i=7;i<10;++i)if(uint8_t(bytes[i])>1)return false;
+    uint64_t tick=0;
+    for(unsigned i=0;i<8;++i)tick|=uint64_t(uint8_t(bytes[10+i]))<<(8*i);
+    if(tick>uint64_t(std::numeric_limits<Bitu>::max()))return false;
+    if(apply){datareg=uint8_t(bytes[4]);controlreg=uint8_t(bytes[5]);
+        lastChar=uint8_t(bytes[6]);autofeed=bytes[7]!=0;
+        ack=bytes[8]!=0;ack_polarity=bytes[9]!=0;lastUsedTick=Bitu(tick);}
+    return true;
+}
+
 Bitu CFileLPT::Read_PR() {
 	return datareg;
 }
@@ -313,6 +395,7 @@ void CFileLPT::handleUpperEvent(uint16_t type) {
 				fputc(12,file);
 			}
 			fclose(file);
+            file=nullptr;
 			lastChar = 0;
 			fileOpen=false;
 			LOG_MSG("Parallel %d: File closed.",(int)port_nr+1);

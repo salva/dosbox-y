@@ -21,6 +21,8 @@
 #include <stdlib.h>
 #include <time.h>
 #include <ctype.h>
+#include <limits>
+#include <typeinfo>
 #if defined(WIN32) && defined(__MINGW32__)
 # include <malloc.h>
 #endif
@@ -2997,4 +2999,126 @@ void POD_Load_DOS_Files( std::istream& stream )
                 if (ide_index >= 0) IDE_CDROM_Attach(ide_index, ide_slave, it);
             }
     }
+}
+
+extern bool DOS_CheckpointDeviceOwnerKnown(Bitu slot);
+
+// Strict nested device-handle state. No external file reopen and no host pointer
+// serialization. Destination handle topology must already match; reconstruction
+// of missing wrappers is deliberately not implied by this internal codec.
+bool DOS_CheckpointInstallFiles(const std::string &bytes,bool apply) {
+    if(bytes.size()<8 || bytes.compare(0,4,"DFH1"))return false;
+    size_t at=4;
+    auto word=[&](unsigned count){uint32_t v=0;for(unsigned i=0;i<count;i++)
+        v|=uint32_t(static_cast<unsigned char>(bytes[at++]))<<(8*i);return v;};
+    if(word(4)!=DOS_FILES)return false;
+    // Validate the entire descriptor graph before writing even the first field.
+    for(Bitu slot=0;slot<DOS_FILES;slot++) {
+        if(at>=bytes.size())return false;
+        const unsigned present=word(1);
+        if(present>1 || bool(Files[slot])!=bool(present))return false;
+        if(!present)continue;
+        auto *file=Files[slot];
+        if(typeid(*file)!=typeid(DOS_Device) || bytes.size()-at<23)return false;
+        for(Bitu earlier=0;earlier<slot;earlier++)if(Files[earlier]==file)return false;
+        const uint32_t device=word(4);word(4);const uint32_t refs=word(4);
+        if(device>=DOS_DEVICES || !DOS_CheckpointDeviceOwnerKnown(device) ||
+           Devices[device]->GetDeviceNumber()!=device ||
+           static_cast<DOS_Device*>(file)->GetDeviceNumber()!=device ||
+           !file->GetName() || !Devices[device]->GetName() ||
+           strcmp(file->GetName(),Devices[device]->GetName()) ||
+           refs>uint64_t(std::numeric_limits<Bits>::max()))return false;
+        // DOS_AddDevice assigns exactly one slot and sets that slot number.
+        // Name equality alone must not admit an aliased registry owner.
+        for(Bitu other=0;other<DOS_DEVICES;other++)
+            if(other!=device && Devices[other]==Devices[device])return false;
+        word(1);word(1); // logical drive and handle drive (including ff sentinel)
+        for(unsigned i=0;i<3;i++)if(word(1)>1)return false;
+        word(2);word(2);word(2);
+    }
+    if(at!=bytes.size())return false;
+    if(!apply)return true;
+    at=8;
+    for(Bitu slot=0;slot<DOS_FILES;slot++) {
+        if(!word(1))continue;
+        auto *file=Files[slot];word(4);file->flags=word(4);file->refCtr=word(4);
+        file->drive=word(1);file->SetDrive(word(1));
+        file->neverclose=word(1);file->open=word(1);file->newtime=word(1);
+        file->attr=word(2);file->time=word(2);file->date=word(2);
+    }
+    return true;
+}
+
+bool DOS_CheckpointCaptureFiles(std::string &out) {
+    if(DOS_FILES>UINT32_MAX)return false;
+    std::string bytes("DFH1",4);
+    auto word=[&](uint32_t v,unsigned count){for(unsigned i=0;i<count;i++)
+        bytes.push_back(char((v>>(8*i))&255));};
+    word(static_cast<uint32_t>(DOS_FILES),4);
+    for(Bitu slot=0;slot<DOS_FILES;slot++) {
+        auto *file=Files[slot];word(file?1:0,1);if(!file)continue;
+        if(typeid(*file)!=typeid(DOS_Device) || file->refCtr<0 ||
+           uint64_t(file->refCtr)>UINT32_MAX)return false;
+        const auto device=static_cast<DOS_Device*>(file)->GetDeviceNumber();
+        if(device>UINT32_MAX)return false;
+        word(static_cast<uint32_t>(device),4);word(file->flags,4);word(uint32_t(file->refCtr),4);
+        word(file->drive,1);word(file->GetDrive(),1);
+        word(file->neverclose,1);word(file->open,1);word(file->newtime,1);
+        word(file->attr,2);word(file->time,2);word(file->date,2);
+    }
+    if(!DOS_CheckpointInstallFiles(bytes,false))return false;
+    out.swap(bytes);return true;
+}
+
+// Persistent host-side search routing, separate from guest DTA bytes. Values
+// 257 and negative selectors are not defined by the existing LFN interface.
+bool DOS_CheckpointInstallSearchRouting(const std::string &bytes,bool apply) {
+    if(bytes.size()!=8 || bytes.compare(0,4,"DSR1"))return false;
+    const unsigned drive=static_cast<unsigned char>(bytes[4]);
+    const unsigned selector=static_cast<unsigned char>(bytes[5]) |
+        (unsigned(static_cast<unsigned char>(bytes[6]))<<8);
+    const unsigned sfn=static_cast<unsigned char>(bytes[7]);
+    if(drive>=DOS_DRIVES || (selector>LFN_FILEFIND_IMG && selector!=LFN_FILEFIND_NONE) || sfn>1)return false;
+    if(!apply)return true;
+    sdrive=int(drive);lfn_filefind_handle=int(selector);force_sfn=sfn!=0;
+    return true;
+}
+
+bool DOS_CheckpointCaptureSearchRouting(std::string &out) {
+    if(sdrive<0 || sdrive>=DOS_DRIVES || lfn_filefind_handle<0 ||
+       (lfn_filefind_handle>LFN_FILEFIND_IMG && lfn_filefind_handle!=LFN_FILEFIND_NONE))return false;
+    std::string bytes("DSR1",4);
+    bytes.push_back(char(sdrive));bytes.push_back(char(lfn_filefind_handle&255));
+    bytes.push_back(char(lfn_filefind_handle>>8));bytes.push_back(force_sfn?1:0);
+    out.swap(bytes);return true;
+}
+
+// Validate guest PSP handle selectors against this decoded descriptor graph.
+// Counts may include duplicate aliases; exact refcounts include other PSPs and
+// native users, so this join deliberately does not infer global ref equality.
+bool DOS_CheckpointFileSelectors(const std::string &bytes,const uint8_t *selectors,size_t count) {
+    if((count && !selectors) || !DOS_CheckpointInstallFiles(bytes,false))return false;
+    bool occupied[255]={};
+    uint32_t references[255]={},aliases[255]={};
+    size_t at=8;
+    for(Bitu slot=0;slot<DOS_FILES;slot++) {
+        const bool present=bytes[at++]!=0;
+        if(slot<255)occupied[slot]=present;
+        if(present) {
+            if(slot<255)for(unsigned i=0;i<4;i++)
+                references[slot]|=uint32_t(static_cast<unsigned char>(bytes[at+8+i]))<<(8*i);
+            at+=23;
+        }
+    }
+    for(size_t i=0;i<count;i++) {
+        const unsigned slot=selectors[i];
+        if(slot!=255) {
+            if(!occupied[slot])return false;
+            // DuplicateEntry/child inheritance add one ref per alias; CloseFile
+            // removes one and may delete the wrapper. Other PSP/native users
+            // permit excess refs, but cannot justify fewer than this PSP owns.
+            if(aliases[slot]==UINT32_MAX || ++aliases[slot]>references[slot])return false;
+        }
+    }
+    return true;
 }

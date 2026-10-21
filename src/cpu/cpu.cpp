@@ -22,6 +22,7 @@
 #include <stddef.h>
 
 #include "cpu.h"
+#include <limits>
 #include "debug.h"
 #include "mapper.h"
 #include "paging.h"
@@ -831,6 +832,8 @@ void CPU_CheckSegments(void) {
 
 class TaskStateSegment {
 public:
+    bool LogicalBytes(std::string &bytes,bool install,bool encode,
+                      std::function<bool()> *prepared=nullptr);
 	TaskStateSegment() {
 	}
 	bool IsValid(void) {
@@ -4412,7 +4415,6 @@ void TaskStateSegment::LoadState( std::istream& stream )
 // TODO: This looks to be unused
 uint16_t CPU_FindDecoderType( CPU_Decoder *decoder )
 {
-    (void)decoder;//UNUSED
 
 	uint16_t decoder_idx;
 
@@ -4420,27 +4422,27 @@ uint16_t CPU_FindDecoderType( CPU_Decoder *decoder )
 
 
 	if(0) {}
-	else if( cpudecoder == &CPU_Core_Normal_Run ) decoder_idx = 0;
-	else if( cpudecoder == &CPU_Core_Prefetch_Run ) decoder_idx = 1;
+	else if( decoder == &CPU_Core_Normal_Run ) decoder_idx = 0;
+	else if( decoder == &CPU_Core_Prefetch_Run ) decoder_idx = 1;
 #if !defined(C_EMSCRIPTEN)
-	else if( cpudecoder == &CPU_Core_Simple_Run ) decoder_idx = 2;
-	else if( cpudecoder == &CPU_Core_Full_Run ) decoder_idx = 3;
-	else if( cpudecoder == &CPU_Core_Normal_Trap_Run ) decoder_idx = 100;
+	else if( decoder == &CPU_Core_Simple_Run ) decoder_idx = 2;
+	else if( decoder == &CPU_Core_Full_Run ) decoder_idx = 3;
+	else if( decoder == &CPU_Core_Normal_Trap_Run ) decoder_idx = 100;
 #endif
 #if C_DYNAMIC_X86
-	else if( cpudecoder == &CPU_Core_Dyn_X86_Run ) decoder_idx = 4;
+	else if( decoder == &CPU_Core_Dyn_X86_Run ) decoder_idx = 4;
 #endif
 #if (C_DYNREC)
-	else if( cpudecoder == &CPU_Core_Dynrec_Run ) decoder_idx = 5;
+	else if( decoder == &CPU_Core_Dynrec_Run ) decoder_idx = 5;
 #endif
-	else if( cpudecoder == &CPU_Core_Normal_Trap_Run ) decoder_idx = 100;
+	else if( decoder == &CPU_Core_Normal_Trap_Run ) decoder_idx = 100;
 #if C_DYNAMIC_X86
-	else if( cpudecoder == &CPU_Core_Dyn_X86_Trap_Run ) decoder_idx = 101;
+	else if( decoder == &CPU_Core_Dyn_X86_Trap_Run ) decoder_idx = 101;
 #endif
 #if(C_DYNREC)
-	else if( cpudecoder == &CPU_Core_Dynrec_Trap_Run ) decoder_idx = 102;
+	else if( decoder == &CPU_Core_Dynrec_Trap_Run ) decoder_idx = 102;
 #endif
-	else if( cpudecoder == &HLT_Decode ) decoder_idx = 200;
+	else if( decoder == &HLT_Decode ) decoder_idx = 200;
 
 
 	return decoder_idx;
@@ -4940,6 +4942,252 @@ bool MMX_CoprocessorException(void) {
 	return false;
 }
 
+// Control/timing child for the staged CPU owner. No guest-facing setters.
+bool CPU_ControlLogicalBytes(std::string &bytes,bool install,bool encode,std::function<bool()> *prepared=nullptr) {
+    auto staged=cpu;
+    auto cycles=CPU_Cycles,left=CPU_CycleLeft,removed=CPU_IODelayRemoved;
+    uint32_t maximum=uint32_t(CPU_CycleMax),decoder=CPU_FindDecoderType(cpudecoder);
+    uint32_t old_decoder=cpu.hlt.old_decoder?CPU_FindDecoderType(cpu.hlt.old_decoder):65535;
+    // 65535 represents null only; an unknown non-null function is not null.
+    if(encode&&cpu.hlt.old_decoder&&old_decoder==65535)return false;
+    uint32_t idt_base=cpu.idt.GetBase(),idt_limit=cpu.idt.GetLimit(),interrupt=lastint;
+    bool nmi_gate=CPU_NMI_gate,nmi_active=CPU_NMI_active,nmi_pending=CPU_NMI_pending;
+    std::string out="CC02";size_t at=4;bool ok=true;
+    if(!encode&&(bytes.size()<4||bytes.compare(0,4,"CC02")))return false;
+    auto field=[&](auto &value,unsigned width,uint64_t limit){
+        uint64_t n=encode?uint64_t(value):0;
+        if(encode&&n>limit)ok=false;
+        if(encode){for(unsigned j=0;j<width;++j)out.push_back(char(n>>(8*j)));}
+        else {if(at>bytes.size()||width>bytes.size()-at){ok=false;return;}
+            for(unsigned j=0;j<width;++j)n|=uint64_t(static_cast<unsigned char>(bytes[at++]))<<(8*j);}
+        if(n>limit)ok=false;
+        if(!encode)value=static_cast<typename std::remove_reference<decltype(value)>::type>(n);
+    };
+    // Fixed cycle policy is destination configuration, not silently changed.
+    field(maximum,4,UINT32_MAX);field(decoder,2,65535);field(old_decoder,2,65535);
+    field(staged.cpl,1,3);
+    field(staged.mpl,1,3);
+    field(staged.cr0,4,UINT32_MAX);
+    field(staged.cr4,4,UINT32_MAX);
+    field(staged.pmode,1,1);
+    field(staged.masks.eflags,4,UINT32_MAX);
+    field(staged.stack.mask,4,UINT32_MAX);
+    field(staged.stack.notmask,4,UINT32_MAX);
+    field(staged.stack.big,1,1);
+    field(staged.code.big,1,1);
+    field(staged.hlt.cs,2,65535);
+    field(staged.hlt.eip,4,UINT32_MAX);
+    field(staged.exception.which,4,UINT32_MAX);
+    field(staged.exception.error,4,UINT32_MAX);
+    field(staged.trap_skip,1,1);
+    uint32_t backwards=cpu.direction==-1;
+    if(encode&&cpu.direction!=1&&cpu.direction!=-1)return false;
+    field(backwards,1,1);
+    for(auto &value:staged.drx)field(value,4,UINT32_MAX);
+    for(auto &value:staged.trx)field(value,4,UINT32_MAX);
+    field(idt_base,4,UINT32_MAX);field(idt_limit,4,UINT32_MAX);field(interrupt,1,255);
+    // Preserve signed native cycle values through explicit 64-bit two's-complement.
+    auto signed_field=[&](auto &value){
+        uint64_t n=encode?uint64_t(int64_t(value)):0;
+        field(n,8,UINT64_MAX);
+        int64_t decoded=n<=INT64_MAX?int64_t(n):-1-int64_t(UINT64_MAX-n);
+        if(decoded<std::numeric_limits<cpu_cycles_count_t>::min()||
+           decoded>std::numeric_limits<cpu_cycles_count_t>::max())ok=false;
+        if(!encode)value=cpu_cycles_count_t(decoded);
+    };
+    signed_field(cycles);signed_field(left);signed_field(removed);
+    field(nmi_gate,1,1);field(nmi_active,1,1);field(nmi_pending,1,1);
+    auto current=CPU_IndexDecoderType(uint16_t(decoder));
+    auto prior=old_decoder==65535?nullptr:CPU_IndexDecoderType(uint16_t(old_decoder));
+    if(!ok||(!encode&&at!=bytes.size())||!current||
+       (old_decoder!=65535&&!prior)||(decoder==200&&!prior)||
+       maximum!=uint32_t(CPU_CycleMax)||CPU_CycleMax<=0)return false;
+    if(encode){bytes.swap(out);return true;}
+    if(install || prepared){
+        auto apply=[=](){
+        if(maximum!=uint32_t(CPU_CycleMax) || CPU_CycleMax<=0)return false;
+        // Preserve separately owned GDT/LDT object; only assign this child's data.
+        CPU_NMI_gate=nmi_gate;CPU_NMI_active=nmi_active;CPU_NMI_pending=nmi_pending;
+        cpu.cpl=staged.cpl;
+        cpu.mpl=staged.mpl;
+        cpu.cr0=staged.cr0;
+        cpu.cr4=staged.cr4;
+        cpu.pmode=staged.pmode;
+        cpu.masks.eflags=staged.masks.eflags;
+        cpu.stack.mask=staged.stack.mask;
+        cpu.stack.notmask=staged.stack.notmask;
+        cpu.stack.big=staged.stack.big;
+        cpu.code.big=staged.code.big;
+        cpu.hlt.cs=staged.hlt.cs;
+        cpu.hlt.eip=staged.hlt.eip;
+        cpu.exception.which=staged.exception.which;
+        cpu.exception.error=staged.exception.error;
+        cpu.trap_skip=staged.trap_skip;
+        cpu.direction=backwards?-1:1;
+        for(unsigned i=0;i<8;++i){cpu.drx[i]=staged.drx[i];cpu.trx[i]=staged.trx[i];}
+        cpu.hlt.old_decoder=prior;cpu.idt.SetBase(idt_base);cpu.idt.SetLimit(idt_limit);
+        CPU_Cycles=cycles;CPU_CycleLeft=left;CPU_IODelayRemoved=removed;
+        lastint=uint8_t(interrupt);cpudecoder=current;
+        return true;
+        };
+        if(prepared)*prepared=std::move(apply);else return apply();
+    }
+    return true;
+}
+
+// Cached task descriptor state: SetSelector is not an import operation.
+bool TaskStateSegment::LogicalBytes(std::string &bytes,bool install,bool encode,std::function<bool()> *prepared) {
+    uint32_t values[7]={desc.saved.fill[0],desc.saved.fill[1],uint32_t(selector),
+        uint32_t(base),uint32_t(limit),uint32_t(is386),uint32_t(valid)};
+    if(encode){
+        if(selector>65535||uint64_t(limit)>UINT32_MAX||
+           (is386!=0&&is386!=8))return false;
+        std::string out="TS01";
+        for(auto value:values)for(unsigned j=0;j<4;++j)out.push_back(char(value>>(8*j)));
+        bytes.swap(out);return true;
+    }
+    if(bytes.size()!=32||bytes.compare(0,4,"TS01"))return false;
+    for(unsigned i=0;i<7;++i){values[i]=0;
+        for(unsigned j=0;j<4;++j)values[i]|=uint32_t(static_cast<unsigned char>(bytes[4+i*4+j]))<<(8*j);}
+    if(values[2]>65535||(values[5]!=0&&values[5]!=8)||values[6]>1)return false;
+    if(install || prepared){
+        auto apply=[=](){
+        desc.saved.fill[0]=values[0];desc.saved.fill[1]=values[1];selector=values[2];
+        base=values[3];limit=values[4];is386=values[5];valid=values[6]!=0;
+        return true;
+        };
+        if(prepared)*prepared=std::move(apply);else return apply();
+    }
+    return true;
+}
+
+// Stage GDT/LDT cached metadata without LLDT guest-memory reads or faults.
+bool GDTDescriptorTable::LogicalBytes(std::string &bytes,bool install,bool encode,std::function<bool()> *prepared) {
+    uint32_t values[5]={uint32_t(table_base),uint32_t(table_limit),
+        uint32_t(ldt_base),uint32_t(ldt_limit),uint32_t(ldt_value)};
+    if(encode){
+        if(uint64_t(table_limit)>UINT32_MAX||uint64_t(ldt_limit)>UINT32_MAX||ldt_value>65535)return false;
+        std::string out="GT01";
+        for(auto value:values)for(unsigned j=0;j<4;++j)out.push_back(char(value>>(8*j)));
+        bytes.swap(out);return true;
+    }
+    if(bytes.size()!=24||bytes.compare(0,4,"GT01"))return false;
+    for(unsigned i=0;i<5;++i){values[i]=0;
+        for(unsigned j=0;j<4;++j)values[i]|=uint32_t(static_cast<unsigned char>(bytes[4+i*4+j]))<<(8*j);}
+    if(values[4]>65535)return false;
+    if(install || prepared){
+        auto apply=[=](){
+            table_base=values[0];table_limit=values[1];ldt_base=values[2];ldt_limit=values[3];ldt_value=values[4];
+            return true;
+        };
+        if(prepared)*prepared=std::move(apply);else return apply();
+    }
+    return true;
+}
+
+// Explicit register values avoid native union/padding and Bitu layout on disk.
+bool CPU_RegistersLogicalBytes(std::string &bytes,bool install,bool encode,std::function<bool()> *prepared) {
+    auto regs=cpu_regs;auto segments=Segs;
+    std::string out="RG01";size_t at=4;bool ok=true;
+    if(!encode&&(bytes.size()<4||bytes.compare(0,4,"RG01")))return false;
+    auto field=[&](auto &value,unsigned width,uint32_t maximum){
+        uint32_t n=encode?uint32_t(value):0;
+        if(encode&&uint64_t(value)>maximum)ok=false;
+        if(encode){for(unsigned j=0;j<width;++j)out.push_back(char(n>>(8*j)));}
+        else {if(at>bytes.size()||width>bytes.size()-at){ok=false;return;}
+            for(unsigned j=0;j<width;++j)n|=uint32_t(static_cast<unsigned char>(bytes[at++]))<<(8*j);}
+        if(n>maximum)ok=false;
+        if(!encode)value=static_cast<typename std::remove_reference<decltype(value)>::type>(n);
+    };
+    for(auto &reg:regs.regs)field(reg.dword[DW_INDEX],4,UINT32_MAX);
+    field(regs.ip.dword[DW_INDEX],4,UINT32_MAX);field(regs.flags,4,UINT32_MAX);
+    for(unsigned i=0;i<8;++i){
+        field(segments.val[i],2,65535);field(segments.phys[i],4,UINT32_MAX);
+        field(segments.limit[i],4,UINT32_MAX);field(segments.expanddown[i],1,1);
+    }
+    if(!ok||(!encode&&at!=bytes.size()))return false;
+    if(encode)bytes.swap(out);
+    else if(prepared)*prepared=[=](){cpu_regs=regs;Segs=segments;return true;};
+    else if(install){cpu_regs=regs;Segs=segments;}
+    return true;
+}
+
+// Whole logical CPU payload. Allocate/frame/preflight every child before any
+// mutation; prepared paging reconstruction commits first without allocation.
+struct CPUInstallStage final : SaveState::FileInstallStage {
+    std::function<bool()> children[6];bool used=false;
+    unsigned architecture=0;bool automatic=false,policies[5]{};
+    cpu_cycles_count_t maximum=0;
+    bool commit() noexcept override {
+        if(used)return false;used=true;
+        const bool actual[]={do_seg_limits,do_lds_wraparound,mask_stack_ptr_on_enter,lmsw_allow_clear_pe_bit,enable_fpu};
+        if(CPU_ArchitectureType!=architecture || CPU_CycleAutoAdjust!=automatic || CPU_CycleMax!=maximum)return false;
+        for(unsigned i=0;i<5;++i)if(policies[i]!=actual[i])return false;
+        // Paging rebuilds destination-owned TLB first; preserve exact historical
+        // child ordering without re-decoding any payload after mutation.
+        if(!children[5]())return false;
+        for(unsigned i=0;i<5;++i)if(!children[i]())return false;
+        return true;
+    }
+};
+static bool CPU_StageLogicalBytes(std::string &bytes,bool install,bool encode,CPUInstallStage *prepared) {
+    std::string parts[6];std::string out="CP06";
+    out.push_back(char(CPU_ArchitectureType));
+    out.push_back(char(CPU_CycleAutoAdjust));
+    // Resolved instruction policies affect future execution of restored state.
+    const bool policies[]={do_seg_limits,do_lds_wraparound,
+        mask_stack_ptr_on_enter,lmsw_allow_clear_pe_bit,enable_fpu};
+    for(bool policy:policies)out.push_back(char(policy));
+    auto child=[&](unsigned i,bool commit,bool writing){
+        switch(i){
+        case 0:return CPU_ControlLogicalBytes(parts[i],commit,writing,prepared?&prepared->children[0]:nullptr);
+        case 1:return CPU_RegistersLogicalBytes(parts[i],commit,writing,prepared?&prepared->children[1]:nullptr);
+        case 2:return CPU_FlagsLogicalBytes(parts[i],commit,writing,prepared?&prepared->children[2]:nullptr);
+        case 3:return cpu.gdt.LogicalBytes(parts[i],commit,writing,prepared?&prepared->children[3]:nullptr);
+        case 4:return cpu_tss.LogicalBytes(parts[i],commit,writing,prepared?&prepared->children[4]:nullptr);
+        default:return PAGING_LogicalBytes(parts[i],commit,writing,prepared?&prepared->children[5]:nullptr);
+        }
+    };
+    if(encode){
+        for(unsigned i=0;i<6;++i){
+            if(!child(i,false,true)||parts[i].size()>UINT32_MAX)return false;
+            uint32_t length=uint32_t(parts[i].size());
+            for(unsigned j=0;j<4;++j)out.push_back(char(length>>(8*j)));
+            out+=parts[i];
+        }
+        bytes.swap(out);return true;
+    }
+    if(bytes.size()<11||bytes.compare(0,4,"CP06")||
+       static_cast<unsigned char>(bytes[4])!=CPU_ArchitectureType||
+       static_cast<unsigned char>(bytes[5])!=unsigned(CPU_CycleAutoAdjust))return false;
+    for(unsigned i=0;i<5;++i)
+        if(static_cast<unsigned char>(bytes[6+i])!=unsigned(policies[i]))return false;
+    size_t at=11;
+    for(unsigned i=0;i<6;++i){
+        if(at>bytes.size()||bytes.size()-at<4)return false;
+        uint32_t length=0;
+        for(unsigned j=0;j<4;++j)length|=uint32_t(static_cast<unsigned char>(bytes[at++]))<<(8*j);
+        if(length>bytes.size()-at)return false;
+        parts[i]=bytes.substr(at,length);at+=length;
+        if(!child(i,false,false))return false;
+    }
+    if(at!=bytes.size())return false;
+    if(prepared){
+        prepared->architecture=CPU_ArchitectureType;prepared->automatic=CPU_CycleAutoAdjust;
+        prepared->maximum=CPU_CycleMax;
+        for(unsigned i=0;i<5;++i)prepared->policies[i]=policies[i];
+    }else if(install){
+        CPUInstallStage stage;
+        if(!CPU_StageLogicalBytes(bytes,false,false,&stage))return false;
+        return stage.commit();
+    }
+    return true;
+}
+
+bool CPU_LogicalBytes(std::string &bytes,bool install,bool encode) {
+    return CPU_StageLogicalBytes(bytes,install,encode,nullptr);
+}
+
 namespace
 {
 class SerializeCPU : public SerializeGlobalPOD
@@ -4947,6 +5195,70 @@ class SerializeCPU : public SerializeGlobalPOD
 public:
 SerializeCPU() : SerializeGlobalPOD("CPU")
 {}
+uint32_t fileSchema() const override {return 6;}
+bool describeFileMachine(SaveState::FileMachineDescription &machine) const override {
+    if(cpudecoder!=CPU_Core_Normal_Run || CPU_CycleMax<=0 || CPU_CycleAutoAdjust ||
+       CPU_AutoDetermineMode!=CPU_AUTODETERMINE_NONE)return false;
+    SaveState::FileMachineOwner owner;
+    owner.instance="cpu0";owner.model="dosbox-x.normal-x86";
+    owner.model_schema=1;owner.hardware=true;
+    auto number=[&](const char *name,uint64_t n){
+        SaveState::FileMachineValue value;value.name=name;
+        value.type=SaveState::FileMachineValue::Type::unsigned_integer;value.number=n;
+        owner.configuration.push_back(value);
+    };
+    auto policy=[&](const char *name,bool n){
+        SaveState::FileMachineValue value;value.name=name;
+        value.type=SaveState::FileMachineValue::Type::boolean;value.number=n;
+        owner.configuration.push_back(value);
+    };
+    number("architecture",CPU_ArchitectureType);number("cycles",uint64_t(CPU_CycleMax));
+    policy("fpu_dispatch",enable_fpu);policy("lds_wraparound",do_lds_wraparound);
+    policy("lmsw_clear_pe",lmsw_allow_clear_pe_bit);policy("seg_limits",do_seg_limits);
+    policy("stack_mask_enter",mask_stack_ptr_on_enter);
+    machine.owners.push_back(std::move(owner));
+    // CP06 composes control/registers/flags/GDT/TSS/paging; these are logical
+    // CPU children, not additional hardware devices or independent installers.
+    machine.bindings.push_back({"cpu0","CPU","","cpu0",6});
+    // Stable CP06 child identities follow its six length-delimited slots.
+    // They share the CPU installer, not independent hardware registrations.
+    for(const char *path:{"control","registers","flags","gdt","tss","paging"})
+        machine.bindings.push_back({"cpu0","CPU",path,"cpu0",6});
+    return true;
+}
+
+// Qualified bounded real-mode normal-core continuation. CP06/control children
+// preserve actual signed cycle debt/lazy flags/segments, not a synthetic reset.
+// Public admission separately requires the exact owned native service frame.
+const char *fileStateRejection() const override {
+    if(cpudecoder!=CPU_Core_Normal_Run || cpu.pmode || (reg_flags&FLAG_VM) ||
+       CPU_CycleAutoAdjust || CPU_AutoDetermineMode!=CPU_AUTODETERMINE_NONE ||
+       CPU_CycleMax!=3000 || CPU_ArchitectureType!=CPU_ARCHTYPE_MIXED || !enable_fpu)
+        return "cpu_runtime_profile_mismatch";
+    // Query the real codec without mutation: unknown decoder, flags, paging
+    // or destination policy cannot be hidden by the bounded profile admission.
+    std::string bytes;
+    if(!CPU_LogicalBytes(bytes,false,true) || !CPU_LogicalBytes(bytes,false,false))
+        return "cpu_logical_state_rejected";
+    return "";
+}
+bool validateFileBytes(const std::string &bytes) const override {
+    auto copy=bytes;return CPU_LogicalBytes(copy,false,false);
+}
+void getFileBytes(std::ostream &stream) override {
+    std::string bytes;
+    if(!CPU_LogicalBytes(bytes,false,true)){stream.setstate(std::ios::failbit);return;}
+    stream.write(bytes.data(),bytes.size());
+}
+bool installFileBytes(const std::string &bytes) override {
+    auto copy=bytes;return CPU_LogicalBytes(copy,true,false);
+}
+std::unique_ptr<SaveState::FileInstallStage> prepareFileInstall(const std::string &bytes) override {
+    auto stage=std::unique_ptr<CPUInstallStage>(new CPUInstallStage);auto copy=bytes;
+    if(!CPU_StageLogicalBytes(copy,false,false,stage.get()))return {};
+    return std::unique_ptr<SaveState::FileInstallStage>(stage.release());
+}
+
 
 private:
 void getBytes(std::ostream& stream) override

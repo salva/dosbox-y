@@ -34,6 +34,7 @@
 #include "control.h"
 
 #include <algorithm>
+#include <stdexcept>
 
 #define XMS_HANDLES_MIN                     4u
 #define XMS_HANDLES_MAX						256u	/* 256 XMS Memory Blocks */ 
@@ -132,6 +133,14 @@ struct XMS_MemMove{
 static bool xms_global_enable = false;
 static int xms_local_enable_count = 0;
 
+#include "xms_a20_record.h"
+// Child codec for the enabled service composition. Not a complete XMS payload:
+// handles/UMB/HMA/callback graph and memory-owned A20 remain separate obligations.
+bool XMS_A20LogicalBytes(std::string &bytes,bool install,bool encode) {
+    return XMS_A20Record(bytes,install,encode,xms_global_enable,xms_local_enable_count);
+}
+
+
 void DOS_Write_HMA_CPM_jmp(void);
 
 Bitu XMS_EnableA20(bool enable) {
@@ -168,6 +177,16 @@ static constexpr bool umb_available = false;
 #endif
 
 static XMS_Block xms_handles[XMS_HANDLES_MAX];
+
+#include "xms_handle_record.h"
+// Caller supplies Memory's detached saved graph under the same stopped lease.
+// This child does not install memory, callbacks, UMB or qualify active XMS.
+bool XMS_HandleLogicalBytes(std::string &bytes,bool install,bool encode,
+                            const MEM_CheckpointAllocatorStage &allocator) {
+    return XMS_HandleRecord(bytes,install,encode,xms_handles,XMS_HANDLES,
+        [&](int32_t head,uint64_t size){return allocator.MatchesContiguousAllocation(head,size);});
+}
+
 
 Bitu XMS_GetTotalHandles(void) {
     return XMS_HANDLES;
@@ -755,6 +774,14 @@ class XMS: public Module_base {
 private:
 	CALLBACK_HandlerObject callbackhandler;
 public:
+    uint16_t SavedCallbackSlot() {return callbackhandler.Get_callback();}
+    CALLBACK_HandlerObject::RestoredBinding SavedNativeBinding(uint16_t slot) {
+        return {&callbackhandler,slot,&XMS_Handler};
+    }
+
+    bool RebindSavedCallback(uint16_t slot,bool apply) {
+        return callbackhandler.RebindRestored(slot,&XMS_Handler,apply);
+    }
 	XMS(Section* configuration):Module_base(configuration){
 		Section_prop * section=static_cast<Section_prop *>(configuration);
 #if !defined(OSFREE)
@@ -837,7 +864,7 @@ public:
 
 		Bitu i;
 		BIOS_ZeroExtendedSize(true);
-		DOS_AddMultiplexHandler(multiplex_xms);
+		DOS_AddMultiplexHandler(multiplex_xms,"xms");
 
 #if !defined(OSFREE)
 		enable_a20_on_windows_init = section->Get_bool("enable a20 on windows init");
@@ -1027,6 +1054,12 @@ public:
 };
 
 static XMS* test = NULL;
+bool XMS_CheckpointNativeBinding(uint16_t slot,CALLBACK_HandlerObject::RestoredBinding &out) {
+    if(!test || !xms_init || !xms_callback)return false;
+    out=test->SavedNativeBinding(slot);return true;
+}
+
+
 void XMS_DoShutDown() {
 	if (test != NULL) {
 		if (RunningProgram != "LOADLIN") delete test;
@@ -1058,15 +1091,138 @@ void XMS_Init() {
 	AddVMEventFunction(VM_EVENT_DOS_EXIT_BEGIN,AddVMEventFunctionFuncPair(XMS_ShutDown));
 }
 
+#include "xms_service_record.h"
+
 //save state support
 namespace
 {
 class SerializeXMS : public SerializeGlobalPOD
 {
 public:
+    bool activeProfile() const {return machine==MCH_VGA && test && xms_init && xms_callback &&
+        XMS_HANDLES>=XMS_HANDLES_MIN && XMS_HANDLES<=XMS_HANDLES_MAX;}
+    uint32_t fileSchema() const override {return activeProfile()?4:1;}
+    bool activeBytes(std::string &bytes,bool encode,bool admit_native=true) const {
+        if(!activeProfile())return false;
+        bool hma=xms_hma_application_has_control,umb=umb_available,initialized=umb_init;
+        uint32_t callback=xms_callback;uint16_t slot=test->SavedCallbackSlot();std::string parts[4];
+        MEM_CheckpointAllocatorStage allocator;
+        if(encode) {
+            // Capture certifies this owner's current native dispatch too. A
+            // stale/lost binding must not emit a plausible active service.
+            if(!test->RebindSavedCallback(slot,false) ||
+               !MEM_CheckpointCaptureAllocator(parts[2]) ||
+               !MEM_CheckpointPrepareAllocator(parts[2],allocator) ||
+               !XMS_A20LogicalBytes(parts[0],false,true) ||
+               !XMS_HandleLogicalBytes(parts[1],false,true,allocator) ||
+               !DOS_CheckpointMemoryGeometry(parts[3],true))return false;
+            return XMS_ServiceParts(bytes,true,hma,umb,initialized,callback,slot,parts);
+        }
+        // Detached children only: no physical A20, native callback setup or live writes.
+        if(!XMS_ServiceParts(bytes,false,hma,umb,initialized,callback,slot,parts) ||
+           !MEM_CheckpointPrepareAllocator(parts[2],allocator) ||
+           (admit_native && !test->RebindSavedCallback(slot,false)) ||
+           !DOS_CheckpointMemoryGeometry(parts[3],false))return false;
+        bool global=false;int local=0;
+        return XMS_A20Record(parts[0],false,false,global,local) &&
+            XMS_HandleLogicalBytes(parts[1],false,false,allocator);
+    }
+
+    bool inactiveProfile() const {
+        return machine==MCH_VGA && test && !xms_init && !umb_available &&
+            !umb_init && !xms_global_enable && !xms_local_enable_count;
+    }
+    const char *fileStateRejection() const override {
+        if(activeProfile())return "xms_active_callback_reconstruction_unqualified";
+        // Inactive has no service callback/handle mutation. RAM/A20/DOS
+        // ownership remains with the joined machine records.
+        return inactiveProfile()?"":"xms_profile_mismatch";
+    }
+    bool describeFileMachine(SaveState::FileMachineDescription &description) const override {
+        if(!inactiveProfile() && !activeProfile())return false;
+        SaveState::FileMachineOwner owner;
+        owner.instance="xms0";owner.model=activeProfile()?"dosbox-x.active-xms-service":"dosbox-x.inactive-xms-service";
+        owner.model_schema=1;owner.hardware=false;
+        if(activeProfile()) {
+            auto policy=[&](const char *name,bool flag){SaveState::FileMachineValue v;
+                v.name=name;v.type=SaveState::FileMachineValue::Type::boolean;v.number=flag;owner.configuration.push_back(v);};
+            auto number=[&](const char *name,uint64_t value){SaveState::FileMachineValue v;
+                v.name=name;v.type=SaveState::FileMachineValue::Type::unsigned_integer;v.number=value;owner.configuration.push_back(v);};
+            number("handles",XMS_HANDLES);number("hma_minimum_alloc",xms_hma_minimum_alloc);
+            policy("hma_exists",xms_hma_exists);policy("hma_reservation",xms_hma_alloc_non_dos_kernel_control);
+            policy("move_flat_real",xms_memmove_flatrealmode);policy("init_flat_real",xms_init_flatrealmode);
+#if !defined(OSFREE)
+            policy("keep_umb_on_boot",keep_umb_on_boot);policy("dos_umb",dos_umb);
+            policy("enable_a20_windows_init",enable_a20_on_windows_init);
+            policy("zero_alloc",dbg_zero_on_xms_allocmem);
+#endif
+        }
+        description.owners.push_back(std::move(owner));
+        description.links.push_back({"xms0","dos","dos0"});
+        description.links.push_back({"xms0","memory","memory0"});
+        description.bindings.push_back({"xms0","XMS","","xms0",fileSchema()});
+        if(activeProfile())for(const char *path:{"a20_bookkeeping","handles","service"})
+            description.bindings.push_back({"xms0","XMS",path,"xms0",fileSchema()});
+        if(activeProfile())description.bindings.push_back({"memory0","XMS","allocator","memory0",fileSchema()});
+        if(activeProfile())description.bindings.push_back({"dos0","XMS","memory_geometry","dos0",fileSchema()});
+        return true;
+    }
+    void getFileBytes(std::ostream &out) override {
+        if(!out)return;
+        if(activeProfile()) {
+            std::string bytes;
+            if(!activeBytes(bytes,true)){out.setstate(std::ios::failbit);return;}
+            out.write(bytes.data(),std::streamsize(bytes.size()));return;
+        }
+        if(!inactiveProfile()){out.setstate(std::ios::failbit);return;}
+        out.write("XN01",4);
+    }
+    bool validateFileBytes(const std::string &bytes) const override {
+        if(bytes=="XN01")return inactiveProfile();
+        std::string copy=bytes;return activeBytes(copy,false);
+    }
+    bool validateCapturedFiles(const std::map<std::string,std::string> &files) const override {
+        const auto xms=files.find("XMS"),memory=files.find("Memory"),dos=files.find("Dos");
+        if(xms==files.end())return false;
+        if(xms->second=="XN01")return inactiveProfile();
+        if(memory==files.end() || dos==files.end())return false;
+        std::string bytes=xms->second,parts[4];bool hma=false,umb=false,initialized=false;uint32_t callback=0;uint16_t slot=0;
+        return XMS_ServiceParts(bytes,false,hma,umb,initialized,callback,slot,parts) &&
+            MEM_CheckpointMatchAllocatorBytes(memory->second,parts[2]) &&
+            DOS_CheckpointMatchGeometryBytes(dos->second,parts[3]);
+    }
+    bool installFileBytes(const std::string &bytes) override {
+        if(bytes=="XN01")return inactiveProfile();
+        std::string saved=bytes;
+        if(!activeBytes(saved,false))return false;
+        bool hma=false,umb=false,initialized=false;uint32_t callback=0;uint16_t slot=0;
+        std::string parts[4],installed_allocator;
+        MEM_CheckpointAllocatorStage allocator;
+        if(!XMS_ServiceParts(saved,false,hma,umb,initialized,callback,slot,parts) ||
+           !MEM_CheckpointPrepareAllocator(parts[2],allocator) ||
+           !MEM_CheckpointCaptureAllocator(installed_allocator) || installed_allocator!=parts[2])return false;
+        // Memory is the sole allocator/A20/handler installer. Its dependency-
+        // ordered installation must already have completed, not be replayed here.
+        // Handle codec allocates its detached vector before any live assignment.
+        if(!XMS_HandleLogicalBytes(parts[1],true,false,allocator))return false;
+        // No intervening yield/event/guest execution under the stopped lease.
+        // A lost preflight invariant after handles is a fatal post-effect error.
+        if(!test->RebindSavedCallback(slot,true) ||
+           !XMS_A20LogicalBytes(parts[0],true,false))
+            throw std::logic_error("XMS restore invariant lost after handle install");
+        xms_hma_application_has_control=hma;umb_available=umb;umb_init=initialized;
+        xms_callback=callback;
+        return true;
+    }
     SerializeXMS() : SerializeGlobalPOD("XMS")
     {
         registerPOD(xms_handles);
     }
 } dummy;
+}
+
+// Detached semantic admission; the complete native set owns target occupancy.
+bool XMS_CheckpointValidateLogicalBytes(const std::string &bytes) {
+    if(bytes=="XN01")return dummy.inactiveProfile();
+    std::string saved=bytes;return dummy.activeBytes(saved,false,false);
 }

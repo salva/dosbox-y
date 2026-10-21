@@ -1,3 +1,4 @@
+#include <limits>
 /*
  *  Copyright (C) 2002-2021  The DOSBox Team
  *
@@ -897,6 +898,21 @@ bool Virtual_Drive::FindFirst(const char * _dir,DOS_DTA & dta,bool fcb_findfirst
             return false;
         }
     }
+    struct CreationGuard {
+        bool &known;bool completed=false;
+        ~CreationGuard() {if(!completed)known=false;}
+    } creation{checkpoint_history_known};
+    // Successful match lifetime is not iterator non-nullness: the final match
+    // still owns a resumable search until a later FindNext reports exhaustion.
+    if(lfn_filefind_handle>=LFN_FILEFIND_MAX) {
+        if(checkpoint_search_live || checkpoint_search_terminal)checkpoint_history_known=false;
+        checkpoint_search_terminal=false;checkpoint_search_live=true;
+    } else {
+        if(checkpoint_lfn_live[lfn_filefind_handle] || checkpoint_lfn_terminal[lfn_filefind_handle])
+            checkpoint_history_known=false;
+        checkpoint_lfn_terminal[lfn_filefind_handle]=false;
+        checkpoint_lfn_live[lfn_filefind_handle]=true;
+    }
 	uint8_t attr;char pattern[CROSS_LEN];
 	dta.GetSearchParams(attr,pattern,false);
 	if (lfn_filefind_handle>=LFN_FILEFIND_MAX) {
@@ -908,19 +924,24 @@ bool Virtual_Drive::FindFirst(const char * _dir,DOS_DTA & dta,bool fcb_findfirst
 	}
 	if (attr == DOS_ATTR_VOLUME) {
 		dta.SetResult(GetLabel(),GetLabel(),0,0,0,0,DOS_ATTR_VOLUME);
+        creation.completed=true;
 		return true;
 	} else if ((attr & DOS_ATTR_DIRECTORY) && onpos>0) {
 		if (WildFileCmp(".",pattern)) {
 			dta.SetResult(".",".",0,0,DOS_PackDate(2002,10,1),DOS_PackTime(12,34,56),DOS_ATTR_DIRECTORY);
-			return true;
+	        creation.completed=true;
+		return true;
 		}
 	} else if ((attr & DOS_ATTR_VOLUME) && !fcb_findfirst) {
 		if (WildFileCmp(GetLabel(),pattern)) {
 			dta.SetResult(GetLabel(),GetLabel(),0,0,0,0,DOS_ATTR_VOLUME);
-			return true;
+	        creation.completed=true;
+		return true;
 		}
 	}
-	return FindNext(dta);
+    const bool matched=FindNext(dta);
+    creation.completed=true;
+    return matched;
 }
 
 bool Virtual_Drive::FindNext(DOS_DTA & dta) {
@@ -979,6 +1000,13 @@ bool Virtual_Drive::FindNext(DOS_DTA & dta) {
     if(lfn_filefind_handle < LFN_FILEFIND_MAX) {
         lfn_id[lfn_filefind_handle] = 0;
         lfn_search[lfn_filefind_handle] = nullptr;
+    }
+    if(lfn_filefind_handle>=LFN_FILEFIND_MAX) {
+        if(checkpoint_search_live)checkpoint_search_terminal=true;
+        checkpoint_search_live=false;
+    } else {
+        if(checkpoint_lfn_live[lfn_filefind_handle])checkpoint_lfn_terminal[lfn_filefind_handle]=true;
+        checkpoint_lfn_live[lfn_filefind_handle]=false;
     }
     DOS_SetError(DOSERR_NO_MORE_FILES);
     return false;
@@ -1201,4 +1229,90 @@ void Virtual_Drive::EmptyCache(void) {
     vfpos=1;
     PROGRAMS_Shutdown();
     Add_VFiles(true);
+}
+// Native virtual iterators are not represented by terminal-search records.
+// Observation only: never clear a pointer to manufacture checkpoint admission.
+bool DOS_CheckpointVirtualIteratorsIdle() {
+    for(const auto *cursor:lfn_search)if(cursor)return false;
+    return true;
+}
+
+// Host LFN directory bindings used by virtual FindNext and DOS GetFileAttrEx.
+// Explicit u32 values only; VFILE pointers and inventory are separate owners.
+bool DOS_CheckpointInstallLfnBindings(const std::string &bytes,bool apply) {
+    if(bytes.size()!=1028 || bytes.compare(0,4,"LFB1") || !vfpos || vfpos>MAX_VFILES)return false;
+    // unsigned int is the owning index type; fail closed on narrower hosts.
+    for(unsigned slot=0;slot<256;slot++) {
+        uint32_t value=0;
+        for(unsigned i=0;i<4;i++)value|=uint32_t(static_cast<unsigned char>(bytes[4+4*slot+i]))<<(8*i);
+        if(value>std::numeric_limits<unsigned int>::max() || value>=vfpos)return false;
+    }
+    if(!apply)return true;
+    for(unsigned slot=0;slot<256;slot++) {
+        uint32_t value=0;
+        for(unsigned i=0;i<4;i++)value|=uint32_t(static_cast<unsigned char>(bytes[4+4*slot+i]))<<(8*i);
+        lfn_id[slot]=static_cast<unsigned int>(value);
+    }
+    return true;
+}
+
+bool DOS_CheckpointCaptureLfnBindings(std::string &out) {
+    if(!vfpos || vfpos>MAX_VFILES)return false;
+    std::string bytes("LFB1",4);
+    for(unsigned slot=0;slot<256;slot++) {
+        if(uint64_t(lfn_id[slot])>UINT32_MAX || lfn_id[slot]>=vfpos)return false;
+        for(unsigned i=0;i<4;i++)bytes.push_back(char((uint64_t(lfn_id[slot])>>(8*i))&255));
+    }
+    out.swap(bytes);return true;
+}
+
+// Exact immutable virtual inventory compatibility, not native pointer identity.
+// Ordered bytes matter to guest enumeration and internal program execution.
+bool DOS_CheckpointVirtualInventory(std::string *out,const std::string *expected) {
+    size_t at=0;
+    const auto byte=[&](uint8_t v) {
+        if(out)out->push_back(char(v));
+        else if(at>=expected->size() || uint8_t((*expected)[at])!=v)return false;
+        ++at;return true;
+    };
+    const auto word=[&](uint32_t v) {
+        for(unsigned i=0;i<4;i++)if(!byte(uint8_t(v>>(8*i))))return false;
+        return true;
+    };
+    const auto text=[&](const char *v,size_t limit) {
+        if(!v)return false;
+        size_t n=0;while(n<limit && v[n])++n;
+        if(n==limit || !word(uint32_t(n)))return false;
+        for(size_t i=0;i<n;i++)if(!byte(uint8_t(v[i])))return false;
+        return true;
+    };
+    if(!vfpos || vfpos>MAX_VFILES)return false;
+    for(unsigned i=0;i<4;i++)if(!byte(uint8_t("VFI1"[i])))return false;
+    if(!word(vfpos) || !byte(internal_program) || !byte(skipintprog) ||
+       hidefiles.size()>UINT32_MAX || !word(uint32_t(hidefiles.size())))return false;
+    for(char c:hidefiles)if(!byte(uint8_t(c)))return false;
+    for(unsigned i=1;i<vfpos;i++)
+        if(!text(vfnames[i],sizeof(vfnames[i])) || !text(vfsnames[i],sizeof(vfsnames[i])))return false;
+    // Detect malformed cycles without allocating or imposing an inventory cap.
+    const VFILE_Block *slow=first_file,*fast=first_file;
+    while(fast && fast->next) {
+        slow=slow->next;fast=fast->next->next;if(slow==fast)return false;
+    }
+    for(const auto *file=first_file;file;file=file->next) {
+        if(file->onpos>=vfpos || (file->size && !file->data) ||
+           !byte(1) || !text(file->name,DOS_NAMELENGTH_ASCII) ||
+           !text(file->lname,CROSS_LEN) || !word(file->onpos) ||
+           !word(file->size) || !word(file->date) || !word(file->time) ||
+           !byte(file->isdir) || !byte(file->hidden) || !byte(file->intprog))return false;
+        for(uint32_t i=0;i<file->size;i++)if(!byte(file->data[i]))return false;
+    }
+    return byte(0) && (out || at==expected->size());
+}
+bool DOS_CheckpointCaptureVirtualInventory(std::string &out) {
+    std::string bytes;
+    if(!DOS_CheckpointVirtualInventory(&bytes,nullptr))return false;
+    out.swap(bytes);return true;
+}
+bool DOS_CheckpointMatchVirtualInventory(const std::string &bytes) {
+    return DOS_CheckpointVirtualInventory(nullptr,&bytes);
 }

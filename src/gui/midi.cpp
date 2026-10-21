@@ -71,6 +71,15 @@ MidiHandler::MidiHandler(){
 bool roland_gs_sysex = true;
 MidiHandler Midi_none;
 DB_Midi midi;
+// Receipt of the actual MIDI constructor's requested configuration. A fallback
+// to the none handler is not an explicitly selected none sink.
+static bool midi_checkpoint_none_config=false;
+bool MIDI_CheckpointProfileReady() {
+    return midi_checkpoint_none_config && midi.available && midi.handler==&Midi_none &&
+        !(CaptureState & CAPTURE_MIDI) && !midi.sysex.start &&
+        !midi.sysex.delay && !midi.sysex.extra_delay;
+}
+
 std::string sffile="Not available";
 
 static struct {
@@ -609,9 +618,11 @@ bool MIDI_Available(void)  {
 class MIDI:public Module_base{
 public:
 	MIDI(Section* configuration):Module_base(configuration){
+        midi_checkpoint_none_config=false;
 		Section_prop * section = static_cast<Section_prop *>(configuration);
 		const char * dev=section->Get_string("mididevice");
 		std::string fullconf = section->Get_string("midiconfig");
+        const bool requested_checkpoint_none=!strcmp(dev,"none") && fullconf.empty();
 #if C_FLUIDSYNTH || defined(WIN32) && !defined(HX_DOS) && !defined(_WIN32_WINDOWS)
 		synthsamplerate = section->Get_int("samplerate");
 		if (synthsamplerate == 0) synthsamplerate = 44100;
@@ -626,6 +637,7 @@ public:
 
 //		MAPPER_AddHandler(MIDI_SaveRawEvent,MK_f8,MMOD1|MMOD2,"caprawmidi","Cap MIDI");
 		midi.sysex.delay = 0;
+        midi.sysex.extra_delay = false;
 		midi.sysex.start = 0;
 		if (fullconf.find("delaysysex") != std::string::npos) {
 			midi.sysex.start = GetTicks();
@@ -666,6 +678,7 @@ public:
 		}
 
 		midi.available=true;
+        midi_checkpoint_none_config=requested_checkpoint_none && handler==&Midi_none;
 		midi.handler=handler;
 		LOG_MSG("MIDI:Opened device:%s",handler->GetName());
 
@@ -685,6 +698,7 @@ public:
 		}
 		if(midi.available) midi.handler->Close();
 		midi.available = false;
+        midi_checkpoint_none_config=false;
 		midi.handler = nullptr;
 	}
 };
@@ -733,6 +747,91 @@ void MIDI_GUI_OnSectionPropChange(Section *x) {
 namespace {
 class SerializeMidi : public SerializeGlobalPOD {
 public:
+    uint32_t fileSchema() const override {return 1;}
+    const char *fileStateRejection() const override {
+        if(!MIDI_CheckpointProfileReady())return "midi_sink_profile_mismatch";
+        std::string bytes;
+        if(!logicalBytes(bytes,true,false) || !logicalBytes(bytes,false,false))
+            return "midi_sink_logical_state_rejected";
+        return "";
+    }
+    bool describeFileMachine(SaveState::FileMachineDescription &description) const override {
+        if(!MIDI_CheckpointProfileReady())return false;
+        SaveState::FileMachineOwner owner;
+        owner.instance="midi0";owner.model="dosbox-x.none-midi-sink";
+        owner.model_schema=1;owner.hardware=false;
+        SaveState::FileMachineValue flag;
+        flag.name="roland_gs_sysex";flag.type=SaveState::FileMachineValue::Type::boolean;
+        flag.number=roland_gs_sysex;owner.configuration.push_back(flag);
+        description.owners.push_back(std::move(owner));
+        // MPU401 is nested in Mixer, not part of this sink record. Its native
+        // ports/events and logical state must be described by that sole owner.
+        description.bindings.push_back({"midi0","Midi","","midi0",1});
+        return true;
+    }
+    bool logicalBytes(std::string &bytes,bool encode,bool install,DB_Midi *prepared=nullptr) const {
+        if(!MIDI_CheckpointProfileReady())return false;
+        DB_Midi staged=midi;
+        size_t at=4;std::string output="MN01";
+        if(!encode && (bytes.size()<4 || bytes.compare(0,4,"MN01")))return false;
+        auto integer=[&](Bitu &value) {
+            uint64_t n=value;
+            if(encode){for(unsigned j=0;j<8;++j)output.push_back(char(n>>(j*8)));}
+            else {
+                if(at>bytes.size() || bytes.size()-at<8)return false;
+                n=0;for(unsigned j=0;j<8;++j)n|=uint64_t(uint8_t(bytes[at++]))<<(j*8);
+                if(n>uint64_t(~Bitu(0)))return false;value=Bitu(n);
+            }
+            return true;
+        };
+        auto array=[&](uint8_t *data,size_t length) {
+            if(encode)output.append(reinterpret_cast<const char*>(data),length);
+            else {
+                if(at>bytes.size() || length>bytes.size()-at)return false;
+                memcpy(data,bytes.data()+at,length);at+=length;
+            }
+            return true;
+        };
+        Bitu used=staged.sysex.used;
+        if(!integer(staged.status) || !integer(staged.cmd_len) || !integer(staged.cmd_pos) ||
+           !integer(used) || !array(staged.cmd_buf,sizeof(staged.cmd_buf)) ||
+           !array(staged.rt_buf,sizeof(staged.rt_buf)) ||
+           !array(staged.sysex.buf,sizeof(staged.sysex.buf)) ||
+           staged.status>255 || staged.cmd_len>sizeof(staged.cmd_buf) ||
+           staged.cmd_pos>staged.cmd_len || used>sizeof(staged.sysex.buf))return false;
+        staged.sysex.used=used;
+        if(encode){bytes.swap(output);return true;}
+        if(at!=bytes.size())return false;
+        // Only logical parser bytes change. Native sink identity, availability,
+        // clocks and capture ownership are neither imported nor replayed.
+        if(prepared)*prepared=staged;
+        else if(install)midi=staged;
+        return true;
+    }
+    void getFileBytes(std::ostream &out) override {
+        std::string bytes;
+        if(!logicalBytes(bytes,true,false)){out.setstate(std::ios::failbit);return;}
+        out.write(bytes.data(),bytes.size());
+    }
+    bool validateFileBytes(const std::string &bytes) const override {
+        auto copy=bytes;return logicalBytes(copy,false,false);
+    }
+    bool installFileBytes(const std::string &bytes) override {
+        auto copy=bytes;return logicalBytes(copy,false,true);
+    }
+    std::unique_ptr<SaveState::FileInstallStage> prepareFileInstall(const std::string &bytes) override {
+        struct Stage final : SaveState::FileInstallStage {
+            DB_Midi state{};bool used=false;
+            bool commit() noexcept override {
+                if(used)return false;used=true;
+                if(!MIDI_CheckpointProfileReady())return false;
+                midi=state;return true;
+            }
+        };
+        auto stage=std::unique_ptr<Stage>(new Stage);auto copy=bytes;
+        if(!logicalBytes(copy,false,false,&stage->state))return {};
+        return std::unique_ptr<SaveState::FileInstallStage>(stage.release());
+    }
     SerializeMidi() : SerializeGlobalPOD("Midi")
     {}
 

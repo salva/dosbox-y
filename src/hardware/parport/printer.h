@@ -24,6 +24,10 @@
 #if !defined __PRINTER_H
 #define __PRINTER_H
 
+#include <string>
+#include <memory>
+#include <vector>
+
 #ifdef C_LIBPNG
 #include <png.h>
 #endif
@@ -119,6 +123,56 @@ public:
 	// True if the last sent character was received 
 	bool ack();
 
+    // Engine handshake contribution, not a complete engine snapshot. Effective
+    // autofeed is independent from the outer control latch; ACK is read-to-clear.
+    // Logical page pixels/palette, no SDL layout/pitch identity. Partial engine
+    // contribution; parser/font/output state is composed separately.
+    // Logical core composition only; page/font resources, service input history
+    // and output/config must be staged by the complete engine owner separately.
+    bool checkpointLogical(std::string &bytes) const;
+    bool restoreLogical(const std::string &bytes, bool apply);
+    // Joint detached page/font stage, not complete engine config/output state.
+    // Constructed engine core only: logical state plus native page/font.
+    // Output/config and shared service history are not part of this contribution.
+    bool checkpointOutputConfig(std::string &bytes) const;
+    bool restoreOutputConfig(const std::string &bytes, bool apply);
+    // Detached restore destination: FreeType context only, no normal constructor,
+    // reset/font selection/page creation/output or shared-service side effects.
+    bool hasLiveOutput() const { return outputHandle != nullptr; }
+    // Detached imported spools can be discarded without completing host output.
+    // Never discard an unresolved external cleanup effect through replacement.
+    bool canReplaceOutput() const {
+        return postScriptCleanupPath.empty() && (!outputHandle || postScriptJobPrivate);
+    }
+    static std::unique_ptr<CPrinter> StageStateCore(const std::string &bytes);
+    bool checkpointStateCore(std::string &bytes) const;
+    bool restoreStateCore(const std::string &bytes, bool apply);
+    bool checkpointResources(std::string &bytes) const;
+    bool restoreResources(const std::string &bytes, bool apply);
+    bool checkpointFont(std::string &bytes) const;
+    bool checkpointFutureFonts(std::string &bytes) const;
+    bool checkpointOutputJob(std::string &bytes) const;
+    bool materializeOutputJob();
+    int writePostScript(FILE *file,const char *format,...);
+    bool restoreFutureFonts(const std::string &bytes,bool apply);
+    bool restoreFont(const std::string &bytes, bool apply);
+    bool checkpointTypography(std::string &bytes) const;
+    bool restoreTypography(const std::string &bytes, bool apply);
+    bool checkpointMapping(std::string &bytes) const;
+    bool restoreMapping(const std::string &bytes, bool apply);
+    bool checkpointLayout(std::string &bytes) const;
+    bool restoreLayout(const std::string &bytes, bool apply);
+    bool checkpointHead(std::string &bytes) const;
+    bool restoreHead(const std::string &bytes, bool apply);
+    bool checkpointParser(std::string &bytes) const;
+    bool restoreParser(const std::string &bytes, bool apply);
+    bool checkpointBitmap(std::string &bytes) const;
+    bool restoreBitmap(const std::string &bytes, bool apply);
+    bool checkpointPage(std::string &bytes) const;
+    bool restorePage(const std::string &bytes, bool apply);
+    bool checkpointHandshake(std::string &bytes) const;
+    bool restoreHandshake(const std::string &bytes, bool apply);
+
 	// Manual formfeed
 	void formFeed();
 
@@ -126,6 +180,8 @@ public:
 	bool isBlank();
 
 private:
+    struct RestoreDestination {};
+    explicit CPrinter(RestoreDestination);
 
 	// used to fill the color "sub-palettes"
 	void FillPalette(uint8_t redmax, uint8_t greenmax, uint8_t bluemax, uint8_t colorID,
@@ -161,7 +217,7 @@ private:
     void doAction(const char *fname);
 
 	// Output current page 
-	void outputPage();
+	bool outputPage();
 
 	// Prints out a byte using ASCII85 encoding (only outputs something every four bytes). When b>255, closes the ASCII85 string
 	void fprintASCII85(FILE* f, uint16_t b);
@@ -172,9 +228,11 @@ private:
 	// Returns value of the num-th pixel (counting left-right, top-down) in a safe way
 	uint8_t getPixel(uint32_t num);
 
-	FT_Library FTlib;					// FreeType2 library used to render the characters
+    std::shared_ptr<std::vector<unsigned char>> checkpointFontBytes;
+    std::shared_ptr<std::vector<std::string>> checkpointFutureFontBank;
+	FT_Library FTlib = nullptr;					// FreeType2 library used to render the characters
 
-	SDL_Surface* page;					// Surface representing the current page
+	SDL_Surface* page = nullptr;					// Surface representing the current page
 	uint8_t color = 0;
 
 	double curX = 0, curY = 0;					// Position of the print head (in inch)
@@ -245,10 +303,15 @@ private:
 	HDC printerDC = NULL;						// Win32 printer device
 #endif
 
+    std::shared_ptr<std::string> checkpointOutputMethod; // owns restored method bytes
 	char* output = NULL;						// Output method selected by user
 	void* outputHandle = NULL;					// If not null, additional pages will be appended to the given handle
 	bool multipageOutput = false;				// If true, all pages are combined to one file/print job etc. until the "eject page" button is pressed
-	uint16_t multiPageCounter = 0;			// Current page (when printing multipages)
+	std::string postScriptJobBytes;
+    bool postScriptJobTracked=false;
+    bool postScriptJobPrivate=false;
+    std::string postScriptCleanupPath;
+    uint16_t multiPageCounter = 0;			// Current page (when printing multipages)
 
     uint8_t ASCII85Buffer[4] = {};				// Buffer used in ASCII85 encoding
 	uint8_t ASCII85BufferPos = 0;				// Position in ASCII85 encode buffer

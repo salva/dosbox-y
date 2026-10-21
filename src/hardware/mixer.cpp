@@ -51,6 +51,7 @@
 #include "dosbox.h"
 #include "logging.h"
 #include "mixer.h"
+#include "mixer_logical.h"
 #include "timer.h"
 #include "setup.h"
 #include "cross.h"
@@ -437,9 +438,9 @@ inline void MixerChannel::loadCurrentSample(Bitu &len, const Type* &data) {
         const uint8_t xr = signeddata ? 0x00 : 0x80;
 
         len--;
-        current[0] = ((int8_t)((*data++) ^ xr)) << 8;
+        current[0] = int32_t((int8_t)((*data++) ^ xr)) * 256;
         if (stereo)
-            current[1] = ((int8_t)((*data++) ^ xr)) << 8;
+            current[1] = int32_t((int8_t)((*data++) ^ xr)) * 256;
         else
             current[1] = current[0];
     }
@@ -671,6 +672,8 @@ static inline bool Mixer_irq_important(void) {
 
 unsigned long long mixer_sample_counter = 0;
 double mixer_start_pic_time = 0;
+
+#include "mixer_global_logical.h"
 
 /* once a millisecond, render 1ms of audio, up to whole samples */
 static void MIXER_MixData(Bitu fracs/*render up to*/) {
@@ -1143,7 +1146,7 @@ void MIXER_Init() {
     mixer.swapstereo=section->Get_bool("swapstereo");
     mixer.sampleaccurate=section->Get_bool("sample accurate");
     mixer.dc_bias_adj=section->Get_bool("dc bias correction");
-    mixer.mute=false;
+    mixer.mute=section->Get_bool("mute");
     if (control->opt_silent) mixer.nosound = true;
 
     /* Initialize the internal stuff */
@@ -1301,6 +1304,110 @@ void MixerChannel::LoadState( std::istream& stream )
 	mixer.done = 0;
 }
 
+// Channel scheduling/interpolation is guest-time state, not the host audio
+// queue. Keep handler/name/next destination-owned. This payload is deliberately
+// opt-in so restricted checkpoints and GUI slots retain their existing layout.
+static bool PersistentChannelValid(const MixerChannel &channel)
+{
+    return channel.freq_n && channel.freq_d && channel.freq_d_orig &&
+        channel.freq_nslew && channel.lowpass_order <= LOWPASS_ORDER &&
+        channel.msbuffer_i <= channel.msbuffer_o &&
+        channel.msbuffer_o <= 2048 &&
+        channel.rend_n <= 2048 && channel.rendering_to_n <= 2048;
+}
+
+void MixerChannel::SavePersistentState(std::ostream &stream)
+{
+    if (!PersistentChannelValid(*this)) {
+        stream.setstate(std::ios::failbit);
+        return;
+    }
+    SaveState(stream);
+    WRITE_POD(&lowpass, lowpass);
+    WRITE_POD(&lowpass_alpha, lowpass_alpha);
+    WRITE_POD(&lowpass_freq, lowpass_freq);
+    WRITE_POD(&lowpass_order, lowpass_order);
+    WRITE_POD(&lowpass_on_load, lowpass_on_load);
+    WRITE_POD(&lowpass_on_out, lowpass_on_out);
+    WRITE_POD(&freq_f, freq_f);
+    WRITE_POD(&freq_fslew, freq_fslew);
+    WRITE_POD(&freq_nslew, freq_nslew);
+    WRITE_POD(&freq_nslew_want, freq_nslew_want);
+    WRITE_POD(&rendering_to_n, rendering_to_n);
+    WRITE_POD(&rendering_to_d, rendering_to_d);
+    WRITE_POD(&rend_n, rend_n);
+    WRITE_POD(&rend_d, rend_d);
+    WRITE_POD(&freq_n, freq_n);
+    WRITE_POD(&freq_d, freq_d);
+    WRITE_POD(&freq_d_orig, freq_d_orig);
+    WRITE_POD(&current_loaded, current_loaded);
+    WRITE_POD(&current, current);
+    WRITE_POD(&last, last);
+    WRITE_POD(&delta, delta);
+    WRITE_POD(&max_change, max_change);
+    WRITE_POD(&msbuffer, msbuffer);
+    WRITE_POD(&last_sample_write, last_sample_write);
+    WRITE_POD(&msbuffer_o, msbuffer_o);
+    WRITE_POD(&msbuffer_i, msbuffer_i);
+}
+
+// Read a native-ABI bool without ever evaluating an invalid representation.
+// Persistent files are same-build only, but corruption must still fail safely.
+static void ReadPersistentBool(std::istream &stream, bool &value)
+{
+    unsigned char bytes[sizeof(bool)];
+    const bool yes = true, no = false;
+    stream.read(reinterpret_cast<char *>(bytes), sizeof(bytes));
+    if (!stream) return;
+    if (!memcmp(bytes, &yes, sizeof(bytes))) value = true;
+    else if (!memcmp(bytes, &no, sizeof(bytes))) value = false;
+    else stream.setstate(std::ios::failbit);
+}
+
+void MixerChannel::LoadPersistentState(std::istream &stream)
+{
+    // Stage the entire channel payload: malformed input must not install rate
+    // divisors or buffer offsets used by the render loops.
+    MixerChannel next = *this;
+    READ_POD(&next.volmain, next.volmain);
+    READ_POD(&next.scale, next.scale);
+    READ_POD(&next.volmul, next.volmul);
+    ReadPersistentBool(stream, next.enabled);
+    READ_POD(&next.lowpass, next.lowpass);
+    READ_POD(&next.lowpass_alpha, next.lowpass_alpha);
+    READ_POD(&next.lowpass_freq, next.lowpass_freq);
+    READ_POD(&next.lowpass_order, next.lowpass_order);
+    ReadPersistentBool(stream, next.lowpass_on_load);
+    ReadPersistentBool(stream, next.lowpass_on_out);
+    READ_POD(&next.freq_f, next.freq_f);
+    READ_POD(&next.freq_fslew, next.freq_fslew);
+    READ_POD(&next.freq_nslew, next.freq_nslew);
+    READ_POD(&next.freq_nslew_want, next.freq_nslew_want);
+    READ_POD(&next.rendering_to_n, next.rendering_to_n);
+    READ_POD(&next.rendering_to_d, next.rendering_to_d);
+    READ_POD(&next.rend_n, next.rend_n);
+    READ_POD(&next.rend_d, next.rend_d);
+    READ_POD(&next.freq_n, next.freq_n);
+    READ_POD(&next.freq_d, next.freq_d);
+    READ_POD(&next.freq_d_orig, next.freq_d_orig);
+    ReadPersistentBool(stream, next.current_loaded);
+    READ_POD(&next.current, next.current);
+    READ_POD(&next.last, next.last);
+    READ_POD(&next.delta, next.delta);
+    READ_POD(&next.max_change, next.max_change);
+    READ_POD(&next.msbuffer, next.msbuffer);
+    READ_POD(&next.last_sample_write, next.last_sample_write);
+    READ_POD(&next.msbuffer_o, next.msbuffer_o);
+    READ_POD(&next.msbuffer_i, next.msbuffer_i);
+    if (!stream || !PersistentChannelValid(next)) {
+        stream.setstate(std::ios::failbit);
+        return;
+    }
+    *this = next;
+    // Do not reset scheduling phase. Host SDL queues and global mixer output
+    // have separate ownership; this method does not restore or clear them.
+}
+
 extern void POD_Save_Adlib(std::ostream& stream);
 extern void POD_Save_Disney(std::ostream& stream);
 extern void POD_Save_Gameblaster(std::ostream& stream);
@@ -1318,6 +1425,20 @@ extern void POD_Load_PCSpeaker(std::istream& stream);
 extern void POD_Load_Sblaster(std::istream& stream);
 extern void POD_Load_Tandy_Sound(std::istream& stream);
 
+extern bool OPL_FileRecord(std::string &,bool,bool);
+extern bool OPL_PrepareFileRecord(const std::string &,std::function<bool()> &);
+extern bool MPU401_FileRecord(std::string &,bool,bool);
+extern bool MPU401_PrepareFileRecord(const std::string &,std::function<bool()> &);
+extern bool PCSPEAKER_ChannelLogicalBytes(std::string &,bool,bool);
+extern bool PCSPEAKER_PrepareChannelLogicalBytes(const std::string &,std::function<bool()> &);
+extern bool SB_FileRecord(std::string &,bool,bool);
+extern bool SB_PrepareFileRecord(const std::string &,std::function<bool()> &);
+bool OPL_DescribeFileMachine(SaveState::FileMachineDescription &);
+bool MPU401_DescribeFileMachine(SaveState::FileMachineDescription &);
+bool PCSPEAKER_DescribeFileMachine(SaveState::FileMachineDescription &);
+bool SB_DescribeFileMachine(SaveState::FileMachineDescription &);
+#include "mixer_file_logical.h"
+
 namespace
 {
 class SerializeMixer : public SerializeGlobalPOD
@@ -1325,6 +1446,76 @@ class SerializeMixer : public SerializeGlobalPOD
 public:
 	SerializeMixer() : SerializeGlobalPOD("Mixer")
 	{}
+    bool describeFileMachine(SaveState::FileMachineDescription &description) const override {
+        // Aggregate supplements are composed locally so no partial inventory
+        // escapes if a nested native device/configuration cannot describe itself.
+        SaveState::FileMachineDescription staged;
+        if(machine!=MCH_VGA || mixer.freq!=44100 || !mixer.mute ||
+           !OPL_DescribeFileMachine(staged) ||
+           !MPU401_DescribeFileMachine(staged) ||
+           !PCSPEAKER_DescribeFileMachine(staged) ||
+           !SB_DescribeFileMachine(staged))return false;
+        SaveState::FileMachineOwner owner;
+        owner.instance="mixer0";owner.model="dosbox-x.logical-mixer";
+        owner.model_schema=1;owner.hardware=false;
+        auto number=[&](const char *name,uint64_t value) {
+            SaveState::FileMachineValue v;v.name=name;
+            v.type=SaveState::FileMachineValue::Type::unsigned_integer;
+            v.number=value;owner.configuration.push_back(v);
+        };
+        number("rate",mixer.freq);number("blocksize",mixer.blocksize);
+        number("work_wrap",mixer.work_wrap);number("nosound",mixer.nosound);
+        number("mute",mixer.mute);number("swapstereo",mixer.swapstereo);
+        number("sampleaccurate",mixer.sampleaccurate);
+        number("dc_bias_adj",mixer.dc_bias_adj);
+        number("prebuffer_samples",mixer.prebuffer_samples);
+        for(unsigned i=0;i<2;++i) {
+            uint32_t master=0,record=0;
+            memcpy(&master,&mixer.mastervol[i],4);memcpy(&record,&mixer.recordvol[i],4);
+            number(i?"master_right_bits":"master_left_bits",master);
+            number(i?"record_right_bits":"record_left_bits",record);
+        }
+        staged.owners.push_back(std::move(owner));
+        staged.bindings.push_back({"mixer0","Mixer","","mixer0",1});
+        staged.bindings.push_back({"mixer0","Mixer","global","mixer0",1});
+        staged.links.push_back({"mixer0","clock","pic0"});
+        description.owners.insert(description.owners.end(),staged.owners.begin(),staged.owners.end());
+        description.bindings.insert(description.bindings.end(),staged.bindings.begin(),staged.bindings.end());
+        description.links.insert(description.links.end(),staged.links.begin(),staged.links.end());
+        description.resources.insert(description.resources.end(),staged.resources.begin(),staged.resources.end());
+        return true;
+    }
+    uint32_t fileSchema() const override {return 1;}
+    void getFileBytes(std::ostream &out) override {
+        std::string bytes;
+        if(!MIXER_FileLogicalBytes(bytes,false,true)){out.setstate(std::ios::failbit);return;}
+        out.write(bytes.data(),bytes.size());
+    }
+    bool validateFileBytes(const std::string &bytes) const override {
+        std::string copy=bytes;return MIXER_FileLogicalBytes(copy,false,false);
+    }
+    bool installFileBytes(const std::string &bytes) override {
+        std::string copy=bytes;return MIXER_FileLogicalBytes(copy,true,false);
+    }
+    std::unique_ptr<SaveState::FileInstallStage> prepareFileInstall(const std::string &bytes) override {
+        return MIXER_PrepareFileInstall(bytes);
+    }
+    const char *fileCaptureRetentionRejection() const override {
+        return (machine!=MCH_VGA || mixer.freq!=44100 || !mixer.mute || !mixer.nosound)?"mixer_runtime_profile_mismatch":"";
+    }
+    const char *fileStateRejection() const override {
+        // Qualified guest-time continuation with no host audio transport.
+        // Devices/channels are retained; this is not an audio-removal profile.
+        if(machine!=MCH_VGA || mixer.freq!=44100 || !mixer.mute || !mixer.nosound)
+            return "mixer_runtime_profile_mismatch";
+        std::string bytes;
+        const char *reason=nullptr;
+        if(!MIXER_FileLogicalBytes(bytes,false,true,&reason))
+            return reason?reason:"mixer_logical_capture_preflight_failed";
+        if(!MIXER_FileLogicalBytes(bytes,false,false,&reason))
+            return reason?reason:"mixer_logical_import_preflight_failed";
+        return "";
+    }
 
 private:
 	void getBytes(std::ostream& stream) override

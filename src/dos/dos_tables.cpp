@@ -58,6 +58,8 @@ RealPt DOS_DriveDataListHead=0;       // INT 2Fh AX=0803h DRIVER.SYS drive data 
 RealPt DOS_TableUpCase;
 RealPt DOS_TableLowCase;
 uint16_t cmd_line_seg;
+// Initial table allocation extent survives later private-pool relocation.
+static uint16_t checkpoint_tables_begin=0,checkpoint_tables_end=0;
 
 static Bitu call_casemap = 0;
 
@@ -543,6 +545,8 @@ void DOS_SetupTables(void) {
     DOS_DriveDataListHead = RealMake(DOS_GetMemory(1/*paragraph*/,"driver.sys.data.list"),0);
     mem_writew(Real2Phys(DOS_DriveDataListHead)+0x00,0xFFFF); /* list termination */
     mem_writew(Real2Phys(DOS_DriveDataListHead)+0x02,0xFFFF);
+    checkpoint_tables_begin=DOS_PRIVATE_SEGMENT;
+    checkpoint_tables_end=dos_memseg;
     mem_writew(Real2Phys(DOS_DriveDataListHead)+0x04,0x0000);
 }
 
@@ -563,4 +567,143 @@ void POD_Load_DOS_Tables( std::istream& stream )
 	READ_POD( &DOS_TableLowCase, DOS_TableLowCase );
 
 	READ_POD( &dos_memseg, dos_memseg );
+}
+
+// Logical table/private allocator record, never the host allocation log.
+// Callback ownership is destination reconstruction: require matching native ID,
+// never install a serialized callback into the destination callback registry.
+bool DOS_CheckpointInstallTables(const std::string &bytes,bool apply) {
+    if(bytes.size()!=32 || bytes.compare(0,4,"DTB2"))return false;
+    size_t at=4;
+    auto word=[&](unsigned count){uint32_t v=0;for(unsigned i=0;i<count;i++)
+        v|=uint32_t(static_cast<unsigned char>(bytes[at++]))<<(8*i);return v;};
+    const uint16_t begin=word(2),end=word(2),next=word(2),cmd=word(2);
+    const uint32_t upper=word(4),lower=word(4),drive=word(4),callback=word(4);
+    const uint16_t initial=word(2),initial_end=word(2);
+    if(!initial || initial>=initial_end || initial!=checkpoint_tables_begin ||
+       initial_end!=checkpoint_tables_end)return false;
+    const auto owns=[&](uint32_t first,uint32_t size){
+        return (first>=uint32_t(begin)*16u && first+size<=uint32_t(next)*16u) ||
+               (initial!=begin && first>=uint32_t(initial)*16u && first+size<=uint32_t(initial_end)*16u);
+    };
+    if(DOS_GetMemory_unmapped || !begin || begin>=end || next<begin || next>end ||
+       begin!=DOS_PRIVATE_SEGMENT || end!=DOS_PRIVATE_SEGMENT_END || callback!=call_casemap)return false;
+    // These two owners are allocated from the private table segment. Zero is
+    // retained for an uninitialized optional record; no guessed relocation.
+    if(cmd && !owns(uint32_t(cmd)*16u,256u))return false;
+    const uint32_t drive_phys=(drive>>16)*16u+(drive&65535u);
+    if(drive && !owns(drive_phys,6u))return false;
+    if(cmd && drive && drive_phys<uint32_t(cmd)*16u+256u &&
+       uint32_t(cmd)*16u<drive_phys+6u)return false;
+    if(!apply)return true;
+    DOS_TableUpCase=upper;DOS_TableLowCase=lower;DOS_DriveDataListHead=drive;
+    cmd_line_seg=cmd;dos_memseg=next;return true;
+}
+
+bool DOS_CheckpointCaptureTables(std::string &out) {
+    if(call_casemap>UINT32_MAX)return false;
+    std::string bytes("DTB2",4);
+    auto word=[&](uint32_t v,unsigned count){for(unsigned i=0;i<count;i++)
+        bytes.push_back(char((v>>(8*i))&255));};
+    word(DOS_PRIVATE_SEGMENT,2);word(DOS_PRIVATE_SEGMENT_END,2);
+    word(dos_memseg,2);word(cmd_line_seg,2);
+    word(DOS_TableUpCase,4);word(DOS_TableLowCase,4);
+    word(DOS_DriveDataListHead,4);word(static_cast<uint32_t>(call_casemap),4);
+    word(checkpoint_tables_begin,2);word(checkpoint_tables_end,2);
+    if(!DOS_CheckpointInstallTables(bytes,false))return false;
+    out.swap(bytes);return true;
+}
+
+// Cross-owner guest allocations must fit the SAVED allocation cursor, not merely
+// the destination's larger reserved private region. Observation only.
+bool DOS_CheckpointTablesOwnBytes(const std::string &bytes,uint16_t segment,unsigned offset,unsigned size) {
+    if(!DOS_CheckpointInstallTables(bytes,false))return false;
+    if(!segment || !size)return false;
+    const auto word=[&](size_t at){return unsigned(static_cast<unsigned char>(bytes[at])) |
+        (unsigned(static_cast<unsigned char>(bytes[at+1]))<<8);};
+    const unsigned begin=word(4),next=word(8);
+    const uint64_t start=uint64_t(segment)*16u+offset;
+    const auto within=[&](unsigned first,unsigned end){
+        return start>=uint64_t(first)*16u && start<=uint64_t(end)*16u &&
+               uint64_t(size)<=uint64_t(end)*16u-start;
+    };
+    if(!within(begin,next) && !(word(28)!=begin && within(word(28),word(30))))return false;
+    // The independently allocated MSCDEX buffer must not alias known table
+    // owners. Byte ranges preserve nonzero far offsets in the DRIVER.SYS head.
+    const uint64_t first=start,last=first+size;
+    const unsigned cmd=word(10)*16u;
+    const uint32_t list=uint32_t(word(20)) | (uint32_t(word(22))<<16);
+    const unsigned head=(list>>16)*16u+(list&65535u);
+    const auto overlaps=[&](unsigned owner,unsigned size) {
+        return first<owner+size && owner<last;
+    };
+    return (!cmd || !overlaps(cmd,256)) && (!list || !overlaps(head,6));
+}
+
+// Optional MSCDEX buffer uses paragraph allocation; SDA uses exact far bytes.
+bool DOS_CheckpointTablesOwnRange(const std::string &bytes,uint16_t segment,unsigned paragraphs) {
+    if(!segment)return DOS_CheckpointInstallTables(bytes,false);
+    if(paragraphs>UINT32_MAX/16u)return false;
+    return DOS_CheckpointTablesOwnBytes(bytes,segment,0,paragraphs*16u);
+}
+
+// Host country data is mutable DOS state, not guest RAM. Callback bytes are
+// destination-owned and must never be imported as a serialized address.
+bool DOS_CheckpointCountry(std::string &bytes,bool capture,bool apply) {
+    uint8_t *owner=dos.tables.country;
+    const unsigned kind=owner==country_info?1:owner==country_info_pc98?2:0;
+    if(!kind)return false;
+    if(capture) {
+        std::string value(35,0);value[0]=char(kind);
+        for(unsigned i=0;i<34;i++)if(i<0x12 || i>=0x16)value[i+1]=char(owner[i]);
+        bytes.swap(value);return true;
+    }
+    if(bytes.size()!=35 || static_cast<unsigned char>(bytes[0])!=kind)return false;
+    for(unsigned i=0x12;i<0x16;i++)if(bytes[i+1])return false;
+    if(apply)for(unsigned i=0;i<34;i++)if(i<0x12 || i>=0x16)owner[i]=static_cast<unsigned char>(bytes[i+1]);
+    return true;
+}
+
+// Logical DOS_Block table coordinates. Contents belong to the RAM component;
+// the native pointers/geometry must be restored with that component, not left
+// at the fresh process's allocations. Caller holds the stopped-state lease.
+bool DOS_CheckpointTablePointers(std::string &bytes,const std::string &tables,bool capture,bool apply) {
+    if(tables.size()!=32 || tables.compare(0,4,"DTB2"))return false;
+    const auto table_word=[&](size_t at) {
+        return unsigned(static_cast<unsigned char>(tables[at])) |
+            (unsigned(static_cast<unsigned char>(tables[at+1]))<<8);
+    };
+    const uint32_t begin=table_word(4)*16u,end=table_word(8)*16u;
+    if(!begin || begin>end)return false;
+    if(capture) {
+        std::string value("DTP1",4);
+        auto put=[&](uint32_t v,unsigned count){for(unsigned i=0;i<count;i++)value.push_back(char(v>>(8*i)));};
+        put(dos.tables.mediaid,4);put(dos.tables.tempdta,4);put(dos.tables.tempdta_fcbdelete,4);
+        put(dos.tables.dbcs,4);put(dos.tables.filenamechar,4);put(dos.tables.collatingseq,4);put(dos.tables.upcase,4);
+        put(dos.tables.dpb,2);put(dos.tables.dpb_size,2);put(dos.tables.mediaid_offset,2);
+        if(!DOS_CheckpointTablePointers(value,tables,false,false))return false;
+        bytes.swap(value);return true;
+    }
+    if(bytes.size()!=38 || bytes.compare(0,4,"DTP1"))return false;
+    size_t at=4;
+    auto get=[&](unsigned count){uint32_t v=0;for(unsigned i=0;i<count;i++)v|=uint32_t(static_cast<unsigned char>(bytes[at++]))<<(8*i);return v;};
+    const uint32_t media=get(4),temp=get(4),fcb=get(4),dbcs=get(4),filename=get(4),collating=get(4),upper=get(4);
+    const uint32_t dpb=get(2),stride=get(2),offset=get(2);
+    // Match the destination's configured DPB layout, not an arbitrary serialized
+    // stride used by later guest DOS calls. Coordinates may differ from fresh boot.
+    if(stride!=dos.tables.dpb_size || offset!=dos.tables.mediaid_offset || stride<offset+2u ||
+       !dpb || (media>>16)!=dpb || (media&65535u)!=offset ||
+       (!collating)!=(!upper) || (collating && (uint64_t(collating)+258u>UINT32_MAX || upper!=collating+258u)))return false;
+    const auto phys=[](uint32_t ptr){return (ptr>>16)*16u+(ptr&65535u);};
+    const uint32_t starts[]={phys(temp),phys(fcb),phys(dbcs),phys(filename),phys(collating),dpb*16u};
+    const uint32_t sizes[]={64,64,dbcs?192u:0u,filename?32u:0u,collating?400u:0u,DOS_DRIVES*stride};
+    if(!temp || !fcb)return false;
+    for(unsigned i=0;i<6;i++)if(sizes[i]) {
+        if(!DOS_CheckpointTablesOwnBytes(tables,uint16_t(starts[i]>>4),starts[i]&15u,sizes[i]))return false;
+        for(unsigned j=0;j<i;j++)if(sizes[j] && starts[i]<starts[j]+sizes[j] && starts[j]<starts[i]+sizes[i])return false;
+    }
+    if(!apply)return true;
+    dos.tables.mediaid=media;dos.tables.tempdta=temp;dos.tables.tempdta_fcbdelete=fcb;
+    dos.tables.dbcs=dbcs;dos.tables.filenamechar=filename;dos.tables.collatingseq=collating;dos.tables.upcase=upper;
+    dos.tables.dpb=static_cast<uint16_t>(dpb);return true;
 }

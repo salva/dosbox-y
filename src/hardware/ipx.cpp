@@ -1214,7 +1214,7 @@ public:
 		isIpxConnected = false;
 		IPX_NetworkInit();
 
-		DOS_AddMultiplexHandler(IPX_Multiplex);
+		DOS_AddMultiplexHandler(IPX_Multiplex,"ipx");
 
 		callback_ipx.Install(&IPX_Handler,CB_RETF,"IPX Handler");
 		ipx_callback = callback_ipx.Get_RealPointer();

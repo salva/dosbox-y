@@ -28,6 +28,28 @@
 uint8_t *Scaler_Aspect = NULL;
 uint16_t *Scaler_ChangedLines = NULL;
 Bitu Scaler_ChangedLineIndex;
+static unsigned Scaler_AspectCount=0,Scaler_ChangedCount=0;
+static RenderAspectRecipe scaler_aspect_recipe;
+bool Scaler_ResolveAspect(const RenderAspectRecipe &recipe,uint64_t &output) {
+    if(!RENDER_AspectPrepare(recipe,Scaler_Aspect,Scaler_AspectCount,output,
+        [](size_t n){return malloc(n);},[](void *p){free(p);}))return false;
+    scaler_aspect_recipe=recipe;return true;
+}
+bool Scaler_RebuildAspect(uint64_t &output) {
+    return RENDER_AspectPrepare(scaler_aspect_recipe,Scaler_Aspect,Scaler_AspectCount,
+        output,[](size_t n){return malloc(n);},[](void *p){free(p);});
+}
+#include "render_lines_rebuild.h"
+bool RENDER_LinesLogicalBytes(std::string &bytes,bool install,bool encode) {
+    return RENDER_LinesRebuild(bytes,install,encode,scaler_aspect_recipe,Scaler_Aspect,Scaler_AspectCount,
+        Scaler_ChangedLines,Scaler_ChangedCount,Scaler_ChangedLineIndex,
+        [](size_t n){return malloc(n);},[](void *p){free(p);});
+}
+
+bool RENDER_PrepareLinesLogicalBytes(const std::string &bytes,std::function<bool()> &prepared) {
+    return RENDER_PrepareLinesRebuild(bytes,scaler_aspect_recipe,Scaler_Aspect,Scaler_AspectCount,
+        Scaler_ChangedLines,Scaler_ChangedCount,Scaler_ChangedLineIndex,prepared);
+}
 
 static union {
 	// NTS: A pointer is a pointer is a pointer, no matter the data type.
@@ -93,18 +115,23 @@ void scalerWriteCacheAlloc(unsigned int p) {
 }
 
 void Scaler_AspectChangedLinesFree(void) {
+    scaler_aspect_recipe=RenderAspectRecipe{};
 	if (Scaler_Aspect) free(Scaler_Aspect);
 	Scaler_Aspect = NULL;
+	Scaler_AspectCount = 0;
 
 	if (Scaler_ChangedLines) free(Scaler_ChangedLines);
 	Scaler_ChangedLines = NULL;
+	Scaler_ChangedCount = 0;
 }
 
 void Scaler_AspectChangedLinesAlloc(unsigned int h) {
+	if (h > (~0u) - 16u || uint64_t(h)+16u > SIZE_MAX / sizeof(uint16_t)) return;
 	if (!Scaler_Aspect && h != 0u) {
 		if ((Scaler_Aspect=(uint8_t*)malloc((h+16)*sizeof(uint8_t))) == NULL)
 			return;
 
+		Scaler_AspectCount = h + 16;
 		/* pre-initialize to make sure outputs STOP at the end of the array, else there will be a
 		 * potential segfault (however unlikely) when the output changed line array scan reads up
 		 * to 2 array elements past the end of the buffer */
@@ -116,13 +143,12 @@ void Scaler_AspectChangedLinesAlloc(unsigned int h) {
 		if ((Scaler_ChangedLines=(uint16_t*)malloc((h+16)*sizeof(uint16_t))) == NULL)
 			return;
 
+		Scaler_ChangedCount = h + 16;
 		/* pre-initialize to make sure outputs STOP at the end of the array, else there will be a
 		 * potential segfault (however unlikely) when the output changed line array scan reads up
 		 * to 2 array elements past the end of the buffer */
-		for (unsigned int i=0;i+1 < (h+16);i += 2) {
-			Scaler_ChangedLines[i+0] = 8192; /* skip a large amount to force it to quit */
-			Scaler_ChangedLines[i+1] = 0; /* draw 0 lines */
-		}
+		for (unsigned int i=0;i < (h+16);i++)
+			Scaler_ChangedLines[i] = (i & 1u) ? 0 : 8192;
 	}
 }
 
@@ -153,7 +179,8 @@ static INLINE void ScalerAddLines( Bitu changed, Bitu count ) {
 	} else {
 		Scaler_ChangedLines[++Scaler_ChangedLineIndex] = (uint16_t)count;
 	}
-	render.scale.outWrite += render.scale.outPitch * count;
+	render.scale.completedOutputRows += count;
+    render.scale.outWrite += render.scale.outPitch * count;
 }
 
 

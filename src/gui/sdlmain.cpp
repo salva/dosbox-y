@@ -1,3 +1,5 @@
+#include "config.h"
+#include "mouse_route_receipt.h"
 /** \mainpage DOSBox-X emulation
  *
  * \section i Introduction
@@ -135,6 +137,7 @@ char* revert_escape_newlines(const char* aMessage);
 #include "control.h"
 #include "dos_inc.h"
 #include "dosbox.h"
+#include "machine_service.h"
 #include "menudef.h"
 #include "pic.h"
 #include "timer.h"
@@ -148,6 +151,18 @@ char* revert_escape_newlines(const char* aMessage);
 #include "ptrop.h"
 #include "mapper.h"
 #include "sdlmain.h"
+#include "native_profile.h"
+#if defined(C_SDL2) && !defined(WIN32)
+#include "../hardware/live_tasks.h"
+#include "live_control.h"
+#include "native_startup.h"
+#if C_DEBUG
+#include "native_control_owner.h"
+#endif
+#include <signal.h>
+#include <chrono>
+#include <memory>
+#endif
 #include "zipfile.h"
 #include "glidedef.h"
 #include "bios_disk.h"
@@ -2684,7 +2699,8 @@ void GFX_CaptureMouse(bool capture) {
     sdl.mouse.locked=capture;
     if (sdl.mouse.locked) {
 #if defined(C_SDL2)
-        SDL_SetRelativeMouseMode(SDL_TRUE);
+        const int receipt_result = SDL_SetRelativeMouseMode(SDL_TRUE);
+        MouseRoute::record("capture", "relative-mode", -1, -1, 0, 0, sdl.mouse.locked, SDL_GetRelativeMouseMode(), receipt_result);
 #else
         SDL_WM_GrabInput(SDL_GRAB_ON);
 #endif
@@ -2693,7 +2709,8 @@ void GFX_CaptureMouse(bool capture) {
     } else {
         DoExtendedKeyboardHook(false);
 #if defined(C_SDL2)
-        SDL_SetRelativeMouseMode(SDL_FALSE);
+        const int receipt_result = SDL_SetRelativeMouseMode(SDL_FALSE);
+        MouseRoute::record("capture", "relative-mode", -1, -1, 0, 0, sdl.mouse.locked, SDL_GetRelativeMouseMode(), receipt_result);
 #else
         SDL_WM_GrabInput(SDL_GRAB_OFF);
 #endif
@@ -3248,6 +3265,12 @@ void GFX_ReleaseSurfacePtr(void) {
 
         GFX_GetSurfacePtrLock = false;
     }
+}
+
+bool GFX_IsUpdating(void) { return sdl.updating; }
+bool GFX_SurfaceLogicalBytes(std::string &bytes,bool install,bool encode,uint8_t *&cursor,Bitu &pitch,size_t record_offset,bool acquisition,Bitu *completed_rows) {
+    if(sdl.desktop.type!=SCREEN_SURFACE)return false;
+    return OUTPUT_SURFACE_LogicalBytes(bytes,install,encode,cursor,pitch,record_offset,acquisition,completed_rows);
 }
 
 bool GFX_StartUpdate(uint8_t* &pixels,Bitu &pitch)
@@ -4774,6 +4797,253 @@ void UpdateUserCursorScreenDimensions(void) {
 	}
 }
 
+// Shared accepted-motion primitive. Caller owns profile/eligibility validation.
+// Native callers must not route through host menu/focus/selection handling.
+NativeInput::Profile GFX_NativeInputProfile() {
+    NativeInput::Profile profile;
+#if defined(C_SDL2)
+    profile.windowed=sdl.window && !sdl.desktop.fullscreen;
+#endif
+    profile.machine_id=static_cast<uint32_t>(machine);
+    profile.keyboard_tuple=KEYBOARD_NativeInputTuple();
+    Mouse_NativeProfileTuple(profile);
+#if defined(C_SDL2)
+    // Mouse events use logical coordinates; clip uses output pixels. Admit
+    // only validated surface pixels with unit scale; other backends fail closed.
+    if(sdl.window && sdl.desktop.type==SCREEN_SURFACE && sdl.surface) {
+        int logical_w=0,logical_h=0;
+        SDL_GetWindowSize(sdl.window,&logical_w,&logical_h);
+        profile.drawable_width=sdl.surface->w;profile.drawable_height=sdl.surface->h;
+        profile.pixel_geometry=logical_w==profile.drawable_width && logical_h==profile.drawable_height;
+    }
+#endif
+    profile.lock=sdl.mouse.locked;profile.emulation=static_cast<int32_t>(sdl.mouse.emulation);
+    profile.xsensitivity=sdl.mouse.xsensitivity;profile.ysensitivity=sdl.mouse.ysensitivity;
+    profile.notify=mouse_notify_mode;profile.user_emulation=static_cast<int32_t>(user_cursor_emulation);
+    profile.route_geometry=!user_cursor_locked && user_cursor_emulation==MOUSE_EMULATION_NEVER;
+    profile.ibm_vga=machine==MCH_VGA && !IS_PC98_ARCH;
+    profile.unlocked_never=!sdl.mouse.locked && sdl.mouse.emulation==MOUSE_EMULATION_NEVER;
+    profile.keyboard=KEYBOARD_NativeInputProfile();
+    profile.mouse=Mouse_NativeInputProfile();
+    profile.sensitivity=sdl.mouse.xsensitivity==100 && sdl.mouse.ysensitivity==100;
+    profile.notify_off=mouse_notify_mode==0;
+    profile.viewport={sdl.clip.x,sdl.clip.y,static_cast<uint32_t>(sdl.clip.w),static_cast<uint32_t>(sdl.clip.h)};
+    UpdateUserCursorScreenDimensions();
+    profile.user_width=user_cursor_sw;profile.user_height=user_cursor_sh;
+    return profile;
+}
+
+#if defined(C_SDL2) && !defined(WIN32)
+namespace {
+std::unique_ptr<NativeInput::Tasks> lua_tasks;
+NativeInput::ProfileClock native_profile_clock;
+NativeInput::Cursor native_cursor;
+uint64_t native_cursor_generation=0,native_cursor_epoch=0;
+LiveGeometry live_geometry;
+uint64_t native_host(void *) {
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+void native_check() {
+    auto p=GFX_NativeInputProfile();
+    if(!native_profile_clock.observe(p) || !p.supported()) throw 1;
+    if(native_profile_clock.generation()!=native_cursor_generation) {
+        native_cursor.invalidate();native_cursor_generation=native_profile_clock.generation();
+        // Context refresh at pump invalidates queue first; change within dispatch
+        // fails conservatively instead of dispatching on a changed route.
+        throw 1;
+    }
+}
+bool native_profile_matches(uint64_t expected,void *) {
+    auto p=GFX_NativeInputProfile();
+    if(!native_profile_clock.observe(p))return false;
+    if(native_profile_clock.generation()!=native_cursor_generation) {
+        native_cursor.invalidate();native_cursor_generation=native_profile_clock.generation();
+    }
+    return p.supported() && native_profile_clock.generation()==expected;
+}
+static uint64_t native_dispatch_sequence=0;
+void native_key(KBD_KEYS key,bool down,void *) {
+    native_check();
+    KEYBOARD_AddKey(key,down);++native_dispatch_sequence;
+}
+void native_button(unsigned button,bool down,void *) {
+    native_check();
+    if(down)Mouse_ButtonPressed(static_cast<uint8_t>(button));
+    else Mouse_ButtonReleased(static_cast<uint8_t>(button));
+    ++native_dispatch_sequence;
+}
+void native_submitted_motion(const char *id,void *) {Mouse_SubmittedMotion(id);}
+bool native_motion(uint32_t x,uint32_t y,void *) {
+    native_check();auto p=GFX_NativeInputProfile();NativeInput::Point point;
+    if(!native_cursor.map(x,y,p.viewport.x,p.viewport.y,p.viewport.width,p.viewport.height,point))return false;
+    GFX_DispatchMappedMouseMotion(point.x,point.y,point.dx,point.dy);
+    native_cursor.dispatched(point,p.viewport.x,p.viewport.y);++native_dispatch_sequence;
+    live_geometry.requested_x=x;live_geometry.requested_y=y;live_geometry.host=point;
+    live_geometry.motion=true;live_geometry.dispatch_tick=PIC_Ticks;return true;
+}
+NativeInput::EndpointContext native_context() {
+    auto p=GFX_NativeInputProfile();bool valid=native_profile_clock.observe(p);
+    if(native_cursor_generation!=native_profile_clock.generation()) {
+        native_cursor.invalidate();native_cursor_generation=native_profile_clock.generation();
+    }
+    NativeInput::EndpointContext c;c.host=native_host(nullptr);c.tick=PIC_Ticks;
+    c.profile=native_profile_clock.generation();c.supported=valid&&p.supported();
+    c.running=!IsDebuggerActive();c.frame_exhausted=RENDER_CompletedFrameExhausted();
+    c.dispatch.edges={native_key,native_button,nullptr};c.dispatch.motion=native_motion;c.dispatch.submitted_motion=native_submitted_motion;
+    c.dispatch.profile=native_profile_matches;
+    return c;
+}
+void native_frame(const CaptureFrame::View &view,void *) {
+    if(lua_tasks)lua_tasks->completed_frame(view,native_context(),native_host,nullptr);
+}
+}
+#endif
+bool GFX_CheckpointProfileReady() {
+#if defined(C_SDL2) && !defined(WIN32)
+    if(!sdl.window || !sdl.surface || sdl.desktop.fullscreen ||
+       sdl.desktop.type!=SCREEN_SURFACE)return false;
+    // Check actual SDL window flags too, not only requested/configured state.
+    const Uint32 flags=SDL_GetWindowFlags(sdl.window);
+    return !(flags & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_FULLSCREEN_DESKTOP));
+#else
+    return false;
+#endif
+}
+bool GFX_CheckpointReady() {
+#if defined(C_SDL2) && !defined(WIN32)
+    return !lua_tasks || lua_tasks->checkpoint_ready();
+#else
+    return false;
+#endif
+}
+bool GFX_CheckpointRebase(uint64_t host,uint32_t tick) {
+#if defined(C_SDL2) && !defined(WIN32)
+    native_cursor.invalidate();
+    live_geometry=LiveGeometry();
+    Mouse_CheckpointInvalidateObservations();
+    return !lua_tasks || lua_tasks->checkpoint_rebase(host,tick);
+#else
+    return false;
+#endif
+}
+LiveTaskStatus GFX_LuaTaskStatus() {
+#if defined(C_SDL2) && !defined(WIN32)
+    if(lua_tasks) {auto status=lua_tasks->status();status.dispatch_sequence=native_dispatch_sequence;return status;}
+#endif
+    return LiveTaskStatus();
+}
+LiveGeometry GFX_LuaGeometry() {
+    LiveGeometry result;
+#if defined(C_SDL2) && !defined(WIN32)
+    result=live_geometry;result.profile=GFX_NativeInputProfile();
+    result.mouse=Mouse_GetDiagnostic();result.generation=native_profile_clock.generation();
+#endif
+    return result;
+}
+bool GFX_InstallLuaTasks(int root,size_t limit) {
+#if defined(C_SDL2) && !defined(WIN32)
+    if(lua_tasks || !limit || limit>16u*1024u*1024u)return false;
+    if(!RENDER_SetCompletedFrameObserver(native_frame,nullptr))return false;
+    lua_tasks.reset(new NativeInput::Tasks(root,limit));return true;
+#else
+    (void)root;(void)limit;return false;
+#endif
+}
+void GFX_PumpLuaTasks(bool running, bool stopped_cleanup) {
+#if C_DEBUG
+    if (!NativeControl::rawEffectAllowed()) return;
+#endif
+#if defined(C_SDL2) && !defined(WIN32)
+    if(lua_tasks) {
+        auto context=native_context();context.running=running;lua_tasks->pump(context,true,stopped_cleanup);
+        if(native_cursor_epoch!=lua_tasks->epoch()) {native_cursor.invalidate();native_cursor_epoch=lua_tasks->epoch();}
+    }
+#else
+    (void)running;(void)stopped_cleanup;
+#endif
+}
+void GFX_FaultLuaTasks() {
+#if defined(C_SDL2) && !defined(WIN32)
+    if(lua_tasks)lua_tasks->channel_fault();
+#endif
+}
+std::string GFX_ExecuteLuaTask(const NativeInput::Request &request,bool running) {
+#if C_DEBUG
+    if (!NativeControl::diagnosticEffectAllowed()) return "";
+#endif
+#if defined(C_SDL2) && !defined(WIN32)
+    if(!lua_tasks)return "";
+    auto context=native_context();context.running=running;
+    extern bool Debugger_PredicateHeld();
+    // A held predicate poll is observation only: no clock/task/edge settlement.
+    if(!(request.op==NativeInput::Operation::Poll && Debugger_PredicateHeld()))
+        lua_tasks->pump(context,false);
+    auto result=lua_tasks->execute(request);
+    NativeInput::Response response;response.begin("lua",request.id,request.op,result.error);
+    lua_tasks->format(response,request,result);
+    if(response.end())return std::string(response.data(),response.size());
+#else
+    (void)request;(void)running;
+#endif
+    return "";
+}
+
+void GFX_DispatchMappedMouseMotion(int32_t host_x, int32_t host_y,
+                                 int32_t relative_x, int32_t relative_y) {
+    user_cursor_x      = host_x - sdl.clip.x;
+    user_cursor_y      = host_y - sdl.clip.y;
+    user_cursor_locked = sdl.mouse.locked;
+    user_cursor_emulation = sdl.mouse.emulation;
+
+    UpdateUserCursorScreenDimensions();
+
+    auto xrel = static_cast<float>(relative_x) * sdl.mouse.xsensitivity / 100.0f;
+    auto yrel = static_cast<float>(relative_y) * sdl.mouse.ysensitivity / 100.0f;
+    auto x    = static_cast<float>(host_x - sdl.clip.x) / (sdl.clip.w - 1) * sdl.mouse.xsensitivity / 100.0f;
+    auto y    = static_cast<float>(host_y - sdl.clip.y) / (sdl.clip.h - 1) * sdl.mouse.ysensitivity / 100.0f;
+    auto emu  = sdl.mouse.locked;
+
+    const auto inside =
+        host_x >= sdl.clip.x && host_x < sdl.clip.x + sdl.clip.w &&
+        host_y >= sdl.clip.y && host_y < sdl.clip.y + sdl.clip.h;
+
+    if (mouse_notify_mode != 0)
+    {
+        /* for mouse integration driver */
+        if (!sdl.mouse.locked)
+            xrel = yrel = x = y = 0.0f;
+
+        emu               = sdl.mouse.locked;
+        const auto isdown = Mouse_GetButtonState() != 0;
+
+#if defined(C_SDL2)
+        if (!vmware_mouse && !sdl.mouse.locked)
+#else
+        /* SDL1 has some sort of weird mouse warping bug in fullscreen mode no matter whether the mouse is captured or not (Windows, Linux/X11) */
+        if (!vmware_mouse && !sdl.mouse.locked && !sdl.desktop.fullscreen)
+#endif
+            SDL_ShowCursor((isdown || inside) ? SDL_DISABLE : SDL_ENABLE);
+    }
+    else if (!user_cursor_locked)
+    {
+        extern bool MOUSE_HasInterruptSub();
+        extern bool MOUSE_IsBeingPolled();
+        extern bool MOUSE_IsHidden();
+        /* Show only when DOS app is not using mouse */
+
+#if defined(C_SDL2)
+        if (!vmware_mouse && !sdl.mouse.locked)
+#else
+        /* SDL1 has some sort of weird mouse warping bug in fullscreen mode no matter whether the mouse is captured or not (Windows, Linux/X11) */
+        if (!vmware_mouse && !sdl.mouse.locked && !sdl.desktop.fullscreen)
+#endif
+            SDL_ShowCursor(((!inside) || ((MOUSE_IsHidden()) && !(MOUSE_IsBeingPolled() || MOUSE_HasInterruptSub()))) ? SDL_ENABLE : SDL_DISABLE);
+    }
+    Mouse_CursorMoved(xrel, yrel, x, y, emu);
+    VMWARE_MousePosition(host_x, host_y);
+}
+
 static void HandleMouseMotion(SDL_MouseMotionEvent * motion) {
     bool inputToScreen = false;
 
@@ -4852,57 +5122,7 @@ static void HandleMouseMotion(SDL_MouseMotionEvent * motion) {
         return;
     }
 
-    user_cursor_x      = motion->x - sdl.clip.x;
-    user_cursor_y      = motion->y - sdl.clip.y;
-    user_cursor_locked = sdl.mouse.locked;
-    user_cursor_emulation = sdl.mouse.emulation;
-
-    UpdateUserCursorScreenDimensions();
-
-    auto xrel = static_cast<float>(motion->xrel) * sdl.mouse.xsensitivity / 100.0f;
-    auto yrel = static_cast<float>(motion->yrel) * sdl.mouse.ysensitivity / 100.0f;
-    auto x    = static_cast<float>(motion->x - sdl.clip.x) / (sdl.clip.w - 1) * sdl.mouse.xsensitivity / 100.0f;
-    auto y    = static_cast<float>(motion->y - sdl.clip.y) / (sdl.clip.h - 1) * sdl.mouse.ysensitivity / 100.0f;
-    auto emu  = sdl.mouse.locked;
-
-    const auto inside =
-        motion->x >= sdl.clip.x && motion->x < sdl.clip.x + sdl.clip.w &&
-        motion->y >= sdl.clip.y && motion->y < sdl.clip.y + sdl.clip.h;
-
-    if (mouse_notify_mode != 0)
-    {
-        /* for mouse integration driver */
-        if (!sdl.mouse.locked)
-            xrel = yrel = x = y = 0.0f;
-
-        emu               = sdl.mouse.locked;
-        const auto isdown = Mouse_GetButtonState() != 0;
-
-#if defined(C_SDL2)
-        if (!vmware_mouse && !sdl.mouse.locked)
-#else
-        /* SDL1 has some sort of weird mouse warping bug in fullscreen mode no matter whether the mouse is captured or not (Windows, Linux/X11) */
-        if (!vmware_mouse && !sdl.mouse.locked && !sdl.desktop.fullscreen)
-#endif
-            SDL_ShowCursor((isdown || inside) ? SDL_DISABLE : SDL_ENABLE);
-    }
-    else if (!user_cursor_locked)
-    {
-        extern bool MOUSE_HasInterruptSub();
-        extern bool MOUSE_IsBeingPolled();
-        extern bool MOUSE_IsHidden();
-        /* Show only when DOS app is not using mouse */
-
-#if defined(C_SDL2)
-        if (!vmware_mouse && !sdl.mouse.locked)
-#else
-        /* SDL1 has some sort of weird mouse warping bug in fullscreen mode no matter whether the mouse is captured or not (Windows, Linux/X11) */
-        if (!vmware_mouse && !sdl.mouse.locked && !sdl.desktop.fullscreen)
-#endif
-            SDL_ShowCursor(((!inside) || ((MOUSE_IsHidden()) && !(MOUSE_IsBeingPolled() || MOUSE_HasInterruptSub()))) ? SDL_ENABLE : SDL_DISABLE);
-    }
-    Mouse_CursorMoved(xrel, yrel, x, y, emu);
-    VMWARE_MousePosition(motion->x, motion->y);
+    GFX_DispatchMappedMouseMotion(motion->x, motion->y, motion->xrel, motion->yrel);
 }
 
 #if DOSBOXMENU_TYPE == DOSBOXMENU_SDLDRAW /* SDL drawn menus */
@@ -5458,6 +5678,7 @@ static void HandleMouseButton(SDL_MouseButtonEvent * button, SDL_MouseMotionEven
                         mainMenu.dispatchItemCommand(item);
                 }
 
+                MouseRoute::record("sdl", "menu-consumed");
                 return;
             }
         }
@@ -5475,9 +5696,13 @@ static void HandleMouseButton(SDL_MouseButtonEvent * button, SDL_MouseMotionEven
     else if (!inMenu)
         inputToScreen = GFX_CursorInOrNearScreen(button->x, button->y);
 
+    MouseRoute::record("sdl", "handler-routing");
     switch (button->state) {
     case SDL_PRESSED:
-        if (inMenu || !inputToScreen) return;
+        if (inMenu || !inputToScreen) {
+            MouseRoute::record("sdl", inMenu ? "menu-rejected" : (is_paused ? "paused-rejected" : "outside-rejected"));
+            return;
+        }
 #if defined(WIN32) || defined(MACOSX) || defined(C_SDL2)
 		if (!sdl.mouse.locked && button->button == SDL_BUTTON_LEFT && isModifierApplied()) {
             if (mbutton==4 && selsrow>-1 && selscol>-1) {
@@ -5494,20 +5719,25 @@ static void HandleMouseButton(SDL_MouseButtonEvent * button, SDL_MouseMotionEven
 		if (!sdl.mouse.locked && ((mbutton==2 && button->button == SDL_BUTTON_MIDDLE) || (mbutton==3 && button->button == SDL_BUTTON_RIGHT)) && isModifierApplied()) {
 			mouse_start_x=motion->x;
 			mouse_start_y=motion->y;
+            MouseRoute::record("sdl", "modifier-selection-consumed");
 			break;
 		} else
 #endif
         if (sdl.mouse.requestlock && !vmware_mouse && !sdl.mouse.locked && mouse_notify_mode == 0) {
             CaptureMouseNotify();
             GFX_CaptureMouse();
+            MouseRoute::record("sdl", "lock-consumed");
             // Don't pass click to mouse handler
             break;
         }
         munlock = section->Get_string("middle_unlock");
         if (((munlock == "manual" && !sdl.mouse.autoenable) || (munlock == "auto" && sdl.mouse.autoenable) || munlock == "both") && mouse_notify_mode == 0 && button->button == SDL_BUTTON_MIDDLE) {
             GFX_CaptureMouse();
+            MouseRoute::record("sdl", "middle-unlock-consumed");
             break;
         }
+        if (button->button != SDL_BUTTON_LEFT && button->button != SDL_BUTTON_RIGHT && button->button != SDL_BUTTON_MIDDLE)
+            MouseRoute::record("sdl", "other-button-route-not-certified");
         switch (button->button) {
         case SDL_BUTTON_LEFT:
             Mouse_ButtonPressed(0);
@@ -5618,9 +5848,12 @@ static void HandleMouseButton(SDL_MouseButtonEvent * button, SDL_MouseMotionEven
 			mouse_end_y = -1;
 			fx = -1;
 			fy = -1;
+            MouseRoute::record("sdl", "modifier-release-consumed");
 			break;
 		}
 #endif
+        if (button->button != SDL_BUTTON_LEFT && button->button != SDL_BUTTON_RIGHT && button->button != SDL_BUTTON_MIDDLE)
+            MouseRoute::record("sdl", "other-button-route-not-certified");
         switch (button->button) {
         case SDL_BUTTON_LEFT:
             Mouse_ButtonReleased(0);
@@ -5906,6 +6139,17 @@ bool gfx_in_mapper = false;
 #endif
 
 void GFX_Events() {
+#if C_DEBUG
+    // Host health remains serviceable, but mapper/focus/joystick/mouse handling
+    // can inject guest input even without a decoder tick. Drain without replay.
+    if (!NativeControl::rawEffectAllowed()) {
+        SDL_Event event;
+        while (SDL_PollEvent(&event)) {
+            if (event.type == SDL_QUIT && CheckQuit()) throw(0);
+        }
+        return;
+    }
+#endif
     CheckMapperKeyboardLayout();
 #if defined(C_SDL2) /* SDL 2.x---------------------------------- */
     //Don't poll too often. This can be heavy on the OS, especially Macs.
@@ -6169,12 +6413,19 @@ void GFX_Events() {
             break;
         case SDL_MOUSEBUTTONDOWN:
         case SDL_MOUSEBUTTONUP:
-            if (sdl.desktop.type == SCREEN_GAMELINK) break;
+#if defined(C_SDL2)
+            MouseRoute::begin(event.button.button, event.button.state, event.button.x, event.button.y, sdl.mouse.locked, SDL_GetRelativeMouseMode());
+#else
+            MouseRoute::begin(event.button.button, event.button.state, event.button.x, event.button.y, sdl.mouse.locked, -1);
+#endif
+            if (sdl.desktop.type == SCREEN_GAMELINK) { MouseRoute::record("sdl", "gamelink-rejected"); break; }
 #if defined(C_SDL2)
             if (touchscreen_finger_lock == no_finger_id &&
                 touchscreen_touch_lock == no_touch_id &&
                 event.button.which != SDL_TOUCH_MOUSEID) { /* don't handle mouse events faked by touchscreen */
                 HandleMouseButton(&event.button,&event.motion);
+            } else {
+                MouseRoute::record("sdl", "touch-filter-rejected");
             }
 #else
             HandleMouseButton(&event.button,&event.motion);
@@ -7487,6 +7738,10 @@ bool DOSBOX_parse_argv() {
             fprintf(stderr,"  -early-debug                            Log early initialization messages in DOSBox-X (implies -console)\n");
             fprintf(stderr,"  -keydbg                                 Log all SDL key events\n");
             fprintf(stderr,"  -break-start                            Break into debugger at startup\n");
+#if C_DEBUG_LUA
+            fprintf(stderr,"  -debug-lua-script <script.lua>          Run Lua debugger script at startup stopped state\n");
+            fprintf(stderr,"  -debug-lua-validation-exit             Exit after successful -debug-lua-script validation run\n");
+#endif
             fprintf(stderr,"  -console                                Show logging console (Windows builds only)\n");
             fprintf(stderr,"  -noconsole                              Do not show logging console (Windows debug builds only)\n");
             fprintf(stderr,"  -log-con                                Log CON output to a log file\n");
@@ -7544,6 +7799,14 @@ bool DOSBOX_parse_argv() {
         else if (optname == "break-start") {
             control->opt_break_start = true;
         }
+#if C_DEBUG_LUA
+        else if (optname == "debug-lua-script") {
+            if (!control->cmdline->NextOptArgv(control->opt_debug_lua_script)) return false;
+        }
+        else if (optname == "debug-lua-validation-exit") {
+            control->opt_debug_lua_validation_exit = true;
+        }
+#endif
         else if (optname == "force-gfx-hardware") {
             control->opt_force_gfx_hardware = true;
         }
@@ -8446,6 +8709,9 @@ void DISP2_Init(uint8_t color), DISP2_Shut();
 //extern void UI_Init(void);
 void grGlideShutdown(void);
 int main(int argc, char* argv[]) SDL_MAIN_NOEXCEPT {
+#if C_DEBUG_LUA
+    Debugger_LeanStartup();
+#endif
 #if (defined __i386__ || defined __x86_64__) && (!defined IS_OLDMACOS && (defined BSD || defined LINUX))
     dropPrivilegesTemp();
 #endif
@@ -10303,9 +10569,20 @@ fresh_boot:
         /* FIXME: throwing int() is a stupid and nondescriptive way to signal shutdown/reset. */
         try {
 #if C_DEBUG
+#if C_DEBUG_LUA
+            if (!control->opt_debug_lua_script.empty()) {
+                if (!DEBUG_RunStartupLuaScriptInStoppedState(control->opt_debug_lua_script.c_str()))
+                    E_Exit("Lua debugger: startup script failed: %s", control->opt_debug_lua_script.c_str());
+                if (control->opt_debug_lua_validation_exit)
+                    LOG_MSG("Lua debugger: validation exit requested after successful startup script");
+            } else
+#endif
             if (control->opt_break_start) DEBUG_EnableDebugger();
 #endif
-            DOSBOX_RunMachine();
+#if C_DEBUG_LUA
+            if (!control->opt_debug_lua_validation_exit || control->opt_debug_lua_script.empty())
+#endif
+            DOSBOX_RunMachine(MachineService::Kind::RootGuest);
         } catch (int x) {
             if (x == 2) { /* booting a guest OS. "boot" has already done the work to load the image and setup CPU registers */
                 LOG(LOG_MISC,LOG_DEBUG)("Emulation threw a signal to boot guest OS");

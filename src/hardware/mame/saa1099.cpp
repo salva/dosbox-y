@@ -69,6 +69,9 @@
 
 #include "emu.h"
 #include "saa1099.h"
+#include <limits>
+#include <type_traits>
+#include <cmath>
 
 #define LEFT    0x00
 #define RIGHT   0x01
@@ -519,3 +522,5 @@ void saa1099_device::LoadState( std::istream& stream )
 	READ_POD( &m_sample_rate, m_sample_rate );
 	READ_POD( &m_master_clock, m_master_clock );
 }
+
+#include "saa1099_logical.h"

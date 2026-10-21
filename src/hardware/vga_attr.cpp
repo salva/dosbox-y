@@ -1,3 +1,5 @@
+#include <vector>
+#include <utility>
 /*
  *  Copyright (C) 2002-2021  The DOSBox Team
  *
@@ -475,9 +477,25 @@ void POD_Save_VGA_Attr( std::ostream& stream )
 
 void POD_Load_VGA_Attr( std::istream& stream )
 {
+    auto staged_attr=vga.attr;
 	// - pure struct data
-	READ_POD( &vga.attr, vga.attr );
+	READ_POD( &staged_attr, staged_attr );
 
 
 	// no static globals found
+    if (!stream) return;
+    vga.attr=staged_attr;
+}
+
+#include "vga_attr_record.h"
+bool VGA_AttrLogicalBytes(std::string &bytes,bool install,bool encode) {
+    return VGA_AttrRecord(bytes,install,encode,vga.attr,vga.internal.attrindex);
+}
+
+// Stable strict IO02 handler identities; no native pointers enter archive.
+void IO_CheckpointRegistry_src_hardware_vga_attr_cpp(std::vector<std::pair<IO_ReadHandler*,uint16_t>> &reads,
+        std::vector<std::pair<IO_WriteHandler*,uint16_t>> &writes) {
+    reads.push_back({read_p3c0,23});
+    reads.push_back({read_p3c1,24});
+    writes.push_back({write_p3c0,26});
 }

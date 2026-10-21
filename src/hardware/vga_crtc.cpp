@@ -1,3 +1,6 @@
+#include <functional>
+#include <vector>
+#include <utility>
 /*
  *  Copyright (C) 2002-2021  The DOSBox Team
  *
@@ -43,6 +46,15 @@ void VGA_RenderOnDemandUpTo(void);
 void VGA_MapMMIO(void);
 void VGA_UnmapMMIO(void);
 void page_flip_debug_notify();
+
+// CRTC mode-control owns these VGA/CGA-compatible producer interleave
+// latches even on vgaonly. Reconstruct without port replay or scan setup.
+void VGA_RebuildCrtcInterleave() {
+    vga.tandy.line_mask = (~vga.crtc.mode_control) & 3u;
+    vga.tandy.line_shift = vga.tandy.line_mask ? 13u : 0u;
+    vga.tandy.addr_mask = ~0u;
+    vga.tandy.addr_mask &= ~(vga.tandy.line_mask << 13u);
+}
 
 void VGA_CheckAddrShift() {
     //Byte,word,dword mode
@@ -372,10 +384,7 @@ void vga_write_p3d5(Bitu port,Bitu val,Bitu iolen) {
 	case 0x17:	/* Mode Control Register */
 		if (vga_render_on_demand) VGA_RenderOnDemandUpTo();
 		crtc(mode_control)=(uint8_t)val;
-		vga.tandy.line_mask = (~val) & 3u;
-		vga.tandy.line_shift = vga.tandy.line_mask ? 13u : 0u;
-		vga.tandy.addr_mask = ~0u;
-		vga.tandy.addr_mask &= ~(vga.tandy.line_mask << 13u);
+		VGA_RebuildCrtcInterleave();
 
 		VGA_CheckAddrShift();
 		VGA_CheckScanLength();
@@ -504,9 +513,40 @@ void POD_Save_VGA_Crtc( std::ostream& stream )
 
 void POD_Load_VGA_Crtc( std::istream& stream )
 {
+    auto staged_crtc=vga.crtc;
 	// - pure struct data
-	READ_POD( &vga.crtc, vga.crtc );
+	READ_POD( &staged_crtc, staged_crtc );
 
 
 	// no static globals found
+    if (!stream) return;
+    vga.crtc=staged_crtc;
+}
+
+#include "vga_crtc_record.h"
+bool VGA_CrtcLogicalBytes(std::string &bytes,bool install,bool encode){
+    if(!VGA_CrtcRecord(bytes,install,encode,vga.crtc))return false;
+    // Current decoder geometry follows these logical CRTC registers. Applied
+    // scanline addressing/history is a distinct owner; do not run setup here.
+    if(install && !encode){VGA_CheckAddrShift();VGA_RebuildCrtcInterleave();}
+    return true;
+}
+
+bool VGA_PrepareCrtcLogicalBytes(const std::string &bytes,std::function<bool()> &prepared){
+    auto copy=bytes;auto next=vga.crtc;
+    if(!VGA_CrtcRecord(copy,true,false,next))return false;
+    const auto profile=machine;
+    prepared=[next,profile](){
+        if(machine!=profile)return false;
+        vga.crtc=next;VGA_CheckAddrShift();VGA_RebuildCrtcInterleave();return true;
+    };return true;
+}
+
+// Stable strict IO02 handler identities; no native pointers enter archive.
+void IO_CheckpointRegistry_src_hardware_vga_crtc_cpp(std::vector<std::pair<IO_ReadHandler*,uint16_t>> &reads,
+        std::vector<std::pair<IO_WriteHandler*,uint16_t>> &writes) {
+    reads.push_back({vga_read_p3d4,25});
+    reads.push_back({vga_read_p3d5,26});
+    writes.push_back({vga_write_p3d4,27});
+    writes.push_back({vga_write_p3d5,28});
 }

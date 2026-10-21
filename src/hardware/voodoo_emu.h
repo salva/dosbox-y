@@ -56,3 +56,11 @@ extern void CPU_Core_Dyn_X86_SaveDHFPUState(void);
 extern void CPU_Core_Dyn_X86_RestoreDHFPUState(void);
 
 #endif
+
+// Dormant backing-store contribution only. Not a file-owner admission predicate:
+// outer routing, initialized latches and local resources must also be qualified.
+#include <string>
+#include <functional>
+bool VOODOO_CaptureDormantMemory(std::string &bytes);
+bool VOODOO_PrepareDormantMemory(const std::string &bytes,std::function<bool()> &commit);
+void VOODOO_MarkMemoryAccessed();

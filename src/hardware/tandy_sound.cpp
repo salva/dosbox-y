@@ -24,6 +24,7 @@
 #include "inout.h"
 #include "logging.h"
 #include "mixer.h"
+#include "mixer_logical.h"
 #include "mem.h"
 #include "setup.h"
 #include "pic.h"
@@ -103,6 +104,46 @@ static void SN76496Update(Bitu length) {
 	device_sound_interface::sound_stream stream;
 	static_cast<device_sound_interface&>(device).sound_stream_update(stream, nullptr, &outputs, (int)length);
 	tandy.chan->AddSamples_m16(length, buffer);
+}
+
+// PSG and its owned mixer channel only. DAC/DMA, installed-route lifecycle
+// and global scheduling are separate owners; this cannot qualify the file.
+bool TANDY_PSGChannelLogicalBytes(std::string &bytes,bool install,bool encode) {
+    if(!tandy.chan||!activeDevice)return false;
+    if(encode){std::string chip,channel;
+        if(!device.LogicalBytes(chip,false,true)||
+           !MIXER_ChannelLogicalBytes(*tandy.chan,channel,false,true))return false;
+        bytes="TC01";uint64_t length=chip.size();
+        for(unsigned j=0;j<4;++j)bytes.push_back(char(length>>(8*j)));
+        bytes+=chip;bytes+=channel;return true;
+    }
+    if(bytes.size()<8||bytes.compare(0,4,"TC01"))return false;
+    uint64_t length=0;for(unsigned j=0;j<4;++j)length|=uint64_t(static_cast<unsigned char>(bytes[4+j]))<<(8*j);
+    if(length>bytes.size()-8)return false;
+    auto chip=bytes.substr(8,length),channel=bytes.substr(8+length);
+    MixerChannel staged=*tandy.chan;
+    if(!device.LogicalBytes(chip,false,false)||!MIXER_ChannelLogicalBytes(staged,channel,true,false))return false;
+    if(install){if(!device.LogicalBytes(chip,true,false))return false;*tandy.chan=staged;}
+    return true;
+}
+
+// PSG control history includes the callback's inactivity cutoff. DAC and
+// installed I/O lifecycle remain separate and cannot be qualified by TP01.
+bool TANDY_PSGLogicalBytes(std::string &bytes,bool install,bool encode) {
+    if(encode){std::string payload;
+        if(!TANDY_PSGChannelLogicalBytes(payload,false,true))return false;
+        bytes="TP01";bytes.push_back(tandy.enabled?1:0);
+        uint64_t last=tandy.last_write;
+        for(unsigned j=0;j<8;++j)bytes.push_back(char(last>>(8*j)));
+        bytes+=payload;return true;
+    }
+    if(bytes.size()<13||bytes.compare(0,4,"TP01")||static_cast<unsigned char>(bytes[4])>1)return false;
+    uint64_t last=0;for(unsigned j=0;j<8;++j)last|=uint64_t(static_cast<unsigned char>(bytes[5+j]))<<(8*j);
+    if(uint64_t(Bitu(last))!=last)return false;
+    auto payload=bytes.substr(13);
+    if(!TANDY_PSGChannelLogicalBytes(payload,install,false))return false;
+    if(install){tandy.enabled=bytes[4]!=0;tandy.last_write=Bitu(last);}
+    return true;
 }
 
 bool TS_Get_Address(Bitu& tsaddr, Bitu& tsirq, Bitu& tsdma) {
@@ -239,19 +280,22 @@ static Bitu TandyDACRead(Bitu port,Bitu /*iolen*/) {
 }
 
 static void TandyDACGenerateDMASound(Bitu length) {
-	if (length) {
-		Bitu read = tandy.dac.dma.chan->Read(length,tandy.dac.dma.buf);
+	while (length) {
+        const Bitu chunk = std::min(length, Bitu(TDAC_DMA_BUFSIZE));
+		Bitu read = tandy.dac.dma.transfer_done ? 0 :
+            tandy.dac.dma.chan->Read(chunk,tandy.dac.dma.buf);
 		if (read > 0) {
 			tandy.dac.chan->AddSamples_m8(read,tandy.dac.dma.buf);
 			tandy.dac.dma.last_sample = tandy.dac.dma.buf[read - 1u];
 		}
 
 		/* repeat the last sample to fill output if not enough */
-		if (read < length) {
-			for (Bitu ct=read; ct < length; ct++) {
+		if (read < chunk) {
+			for (Bitu ct=read; ct < chunk; ct++) {
 				tandy.dac.chan->AddSamples_m8(1,&tandy.dac.dma.last_sample);
 			}
 		}
+        length -= chunk;
 	}
 }
 
@@ -285,6 +329,51 @@ static void TandyDACUpdate(Bitu length) {
 	} else {
 		tandy.dac.chan->AddSilence();
 	}
+}
+
+// DAC-local state and channel, not the DMA controller or installed lifecycle.
+// Never registers callbacks or invokes guest ports during preflight/import.
+bool TANDY_DACLogicalBytes(std::string &bytes,bool install,bool encode) {
+    if(!tandy.dac.chan)return false;
+    auto next=tandy.dac;size_t at=4;bool ok=true;
+    auto field=[&](auto &value,unsigned width,uint64_t maximum){
+        uint64_t n=encode?uint64_t(value):0;
+        if(encode){for(unsigned j=0;j<width;++j)bytes.push_back(char(n>>(8*j)));}
+        else {if(at+width>bytes.size()){ok=false;return;}
+            for(unsigned j=0;j<width;++j)n|=uint64_t(static_cast<unsigned char>(bytes[at+j]))<<(8*j);at+=width;}
+        if(n>maximum)ok=false;
+        if(!encode)value=static_cast<typename std::remove_reference<decltype(value)>::type>(n);
+    };
+    if(encode)bytes="TD01";
+    else if(bytes.size()<4||bytes.compare(0,4,"TD01"))return false;
+    field(next.enabled,1,1);field(next.hw.base,2,65535);field(next.hw.irq,1,15);field(next.hw.dma,1,7);
+    if(next.enabled!=tandy.dac.enabled||next.hw.base!=tandy.dac.hw.base||
+       next.hw.irq!=tandy.dac.hw.irq||next.hw.dma!=tandy.dac.hw.dma)return false;
+    // Resolve identity to the existing destination controller, never a source pointer.
+    uint8_t index=255;
+    for(unsigned j=0;j<8;++j)if(tandy.dac.dma.chan&&tandy.dac.dma.chan==GetDMAChannel(j))index=j;
+    if(tandy.dac.dma.chan&&index==255)return false;
+    auto selected=index;field(selected,1,255);
+    if(!ok||selected!=index)return false;
+    // A DAC byte sample is one 8-bit DMA transfer, never a word. The
+    // destination link must also belong to its configured hardware channel.
+    if(next.dma.chan&&(next.dma.chan->DMA16!=0||index!=next.hw.dma||
+                       next.dma.chan->channum!=index))return false;
+    field(next.dma.rate,8,UINT32_MAX);
+    for(auto &v:next.dma.buf)field(v,1,255);
+    field(next.dma.last_sample,1,255);field(next.dma.transfer_done,1,1);
+    field(next.mode,1,255);field(next.control,1,255);field(next.frequency,2,4095);
+    field(next.amplitude,1,7);field(next.irq_activated,1,1);
+    // The actual callback unconditionally dereferences DMA in this branch.
+    // Completed/disabled playback legitimately holds/decays without a channel.
+    if(!ok||(next.enabled&&(next.mode&12)==12&&!next.dma.transfer_done&&!next.dma.chan))return false;
+    if(encode){std::string channel;
+        if(!MIXER_ChannelLogicalBytes(*next.chan,channel,false,true))return false;
+        bytes+=channel;return true;}
+    auto channel=bytes.substr(at);MixerChannel staged=*next.chan;
+    if(!MIXER_ChannelLogicalBytes(staged,channel,true,false))return false;
+    if(install){tandy.dac=next;*tandy.dac.chan=staged;}
+    return true;
 }
 
 uint8_t BIOS_tandy_D4_flag = 0;
@@ -382,6 +471,10 @@ public:
 
 
 static TANDYSOUND* test = NULL;
+
+// Observational installed-device inventory; no payload qualification.
+bool TANDYSOUND_CheckpointAbsent() { return !test || !tandy.chan; }
+
 
 void TANDYSOUND_ShutDown(Section* /*sec*/) {
     if (test) {

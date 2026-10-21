@@ -72,6 +72,9 @@ iterated W    = 18.32 [48 bits]
 
 
 #include <stdlib.h>
+#include <vector>
+#include <type_traits>
+extern bool VOODOO_DormantInterfaceReady();
 #include <string.h>
 #include <math.h>
 
@@ -86,6 +89,17 @@ iterated W    = 18.32 [48 bits]
 
 
 voodoo_state *v;
+static bool voodoo_memory_untouched=false;
+// Native lifetime coordinate, never serialized. Prevent a prepared contribution
+// surviving an access or shutdown/reinitialization even if malloc reuses banks.
+static uint64_t voodoo_memory_generation=0;
+static bool voodoo_memory_generation_exhausted=false;
+void VOODOO_MarkMemoryAccessed(){
+    voodoo_memory_untouched=false;
+    if(voodoo_memory_generation==UINT64_MAX)voodoo_memory_generation_exhausted=true;
+    else ++voodoo_memory_generation;
+}
+
 
 
 #define LOG_VBLANK_SWAP		(0)
@@ -684,6 +698,7 @@ void init_tmu(voodoo_state *v, tmu_state *t, voodoo_reg *reg, int tmem)
 
 void voodoo_swap_buffers(voodoo_state *v)
 {
+    VOODOO_MarkMemoryAccessed();
 //	if (LOG_VBLANK_SWAP) LOG(LOG_VOODOO,LOG_WARN)("--- swap_buffers @ %d\n", video_screen_get_vpos(v->screen));
 
 	if (v->ogl && v->active) {
@@ -1295,6 +1310,7 @@ static void update_statistics(voodoo_state *v, bool accumulate)
  *************************************/
 
 void register_w(UINT32 offset, UINT32 data) {
+    VOODOO_MarkMemoryAccessed();
 	//voodoo_reg reg; UNUSED
 	UINT32 regnum  = (offset) & 0xff;
 	UINT32 chips   = (offset>>8) & 0xf;
@@ -1947,6 +1963,7 @@ default_case:
  *************************************/
 
 void lfb_w(UINT32 offset, UINT32 data, UINT32 mem_mask) {
+    VOODOO_MarkMemoryAccessed();
 	LOG(LOG_VOODOO,LOG_WARN)("V3D:WR LFB offset %X value %08X", offset, data);
 	UINT16 *dest, *depth;
 	UINT32 destmax, depthmax;
@@ -2690,6 +2707,7 @@ INT32 texture_w(UINT32 offset, UINT32 data) {
 
 UINT32 register_r(UINT32 offset)
 {
+    VOODOO_MarkMemoryAccessed();
 	UINT32 regnum  = (offset) & 0xff;
 
 //	LOG(LOG_VOODOO,LOG_WARN)("Voodoo:read chip %x reg %x (%s)", chips, regnum<<2, voodoo_reg_name[regnum]);
@@ -2807,6 +2825,7 @@ UINT32 register_r(UINT32 offset)
  *************************************/
 UINT32 lfb_r(UINT32 offset)
 {
+    VOODOO_MarkMemoryAccessed();
 	LOG(LOG_VOODOO,LOG_WARN)("Voodoo:read LFB offset %X", offset);
 	UINT16 *buffer;
 	UINT32 bufmax;
@@ -2875,6 +2894,7 @@ UINT32 lfb_r(UINT32 offset)
 
 
 void voodoo_w(UINT32 offset, UINT32 data, UINT32 mask) {
+    VOODOO_MarkMemoryAccessed();
 	if ((offset & (0xc00000/4)) == 0)
 		register_w(offset, data);
 	else if ((offset & (0x800000/4)) == 0)
@@ -2884,6 +2904,7 @@ void voodoo_w(UINT32 offset, UINT32 data, UINT32 mask) {
 }
 
 UINT32 voodoo_r(UINT32 offset) {
+    VOODOO_MarkMemoryAccessed();
 	if ((offset & (0xc00000/4)) == 0)
 		return register_r(offset);
 	else if ((offset & (0x800000/4)) == 0)
@@ -2903,6 +2924,7 @@ UINT32 voodoo_r(UINT32 offset) {
 -------------------------------------------------*/
 
 void voodoo_init(int type) {
+    VOODOO_MarkMemoryAccessed();
 	v->active = false;
 
 	v->type = VOODOO_1;
@@ -3069,9 +3091,11 @@ void voodoo_init(int type) {
 	soft_reset(v);
 
 	recompute_video_memory(v);
+    voodoo_memory_untouched=true;
 }
 
 void voodoo_shutdown() {
+    VOODOO_MarkMemoryAccessed();
 	if (v->ogl)
 		voodoo_ogl_shutdown(v);
 
@@ -3725,18 +3749,21 @@ static void raster_fastfill(void *destbase, INT32 y, const poly_extent *extent, 
 
 
 void voodoo_vblank_flush(void) {
+    VOODOO_MarkMemoryAccessed();
 	if (v->ogl)
 		voodoo_ogl_vblank_flush();
 	v->fbi.vblank_flush_pending=false;
 }
 
 void voodoo_set_window(void) {
+    VOODOO_MarkMemoryAccessed();
 	if (v->ogl && v->active) {
 		voodoo_ogl_set_window(v);
 	}
 }
 
 void voodoo_leave(void) {
+    VOODOO_MarkMemoryAccessed();
 	if (v->ogl) {
 #if C_OPENGL
 		voodoo_ogl_leave(true);
@@ -3746,6 +3773,7 @@ void voodoo_leave(void) {
 }
 
 void voodoo_activate(void) {
+    VOODOO_MarkMemoryAccessed();
 	v->active = true;
 
 	if (v->ogl) {
@@ -3759,6 +3787,7 @@ void voodoo_activate(void) {
 }
 
 void voodoo_update_dimensions(void) {
+    VOODOO_MarkMemoryAccessed();
 	v->ogl_dimchange = false;
 
 	if (v->ogl) {
@@ -3766,4 +3795,125 @@ void voodoo_update_dimensions(void) {
 		voodoo_ogl_update_dimensions();
 #endif
 	}
+}
+
+// Narrow memory contribution: guest-accessible uninitialized power-on bytes
+// must survive even when no accelerator rendering has occurred. No native
+// pointers, struct padding, registers or renderer state enter this payload.
+static bool VOODOO_DormantMemoryGeometry() {
+    return v && !voodoo_memory_generation_exhausted && voodoo_memory_untouched && !v->active && !v->clock_enabled &&
+           !v->output_on && v->type==VOODOO_1_DTMU && v->chipmask==7 &&
+           v->fbi.ram && v->tmu[0].ram && v->tmu[1].ram &&
+           v->fbi.mask==0x3fffff && v->tmu[0].mask==0x3fffff && v->tmu[1].mask==0x3fffff;
+}
+bool VOODOO_CaptureDormantMemory(std::string &bytes) {
+    if(!VOODOO_DormantMemoryGeometry())return false;
+    std::string out("VDM2",4);
+    out.reserve(4+3*0x400000u+2048);
+    out.append(reinterpret_cast<const char*>(v->fbi.ram),0x400000);
+    out.append(reinterpret_cast<const char*>(v->tmu[0].ram),0x400000);
+    out.append(reinterpret_cast<const char*>(v->tmu[1].ram),0x400000);
+    // Paletted texels are power-on storage too: dirty NCC recomputation does
+    // not rebuild these palettes, and formats 5/14 select them after first use.
+    for(unsigned t=0;t<2;++t)for(unsigned i=0;i<256;++i)
+        for(unsigned shift=0;shift<32;shift+=8)out.push_back(char(v->tmu[t].palette[i]>>shift));
+    bytes.swap(out);return true;
+}
+bool VOODOO_PrepareDormantMemory(const std::string &bytes,std::function<bool()> &commit) {
+    if(!VOODOO_DormantMemoryGeometry() || bytes.size()!=4+3*0x400000u+2048 ||
+       bytes.compare(0,4,"VDM2"))return false;
+    const auto generation=voodoo_memory_generation;
+    auto *owner=v;
+    auto *fbi=v->fbi.ram,*tmu0=v->tmu[0].ram,*tmu1=v->tmu[1].ram;
+    // Own source bytes before effects. Commit performs only checked fixed RAM
+    // copies, no allocation, callback, host resource or guest instruction replay.
+    commit=[bytes,owner,fbi,tmu0,tmu1,generation,used=false]() mutable {
+        if(used)return false;used=true;
+        if(!VOODOO_DormantMemoryGeometry() || voodoo_memory_generation!=generation || v!=owner || v->fbi.ram!=fbi ||
+           v->tmu[0].ram!=tmu0 || v->tmu[1].ram!=tmu1)return false;
+        memcpy(fbi,bytes.data()+4,0x400000);
+        memcpy(tmu0,bytes.data()+4+0x400000,0x400000);
+        memcpy(tmu1,bytes.data()+4+2*0x400000,0x400000);
+        size_t at=4+3*0x400000u;
+        for(unsigned t=0;t<2;++t)for(unsigned i=0;i<256;++i){
+            uint32_t value=0;
+            for(unsigned shift=0;shift<32;shift+=8)value|=uint32_t(uint8_t(bytes[at++]))<<shift;
+            v->tmu[t].palette[i]=value;
+        }
+        return true;
+    };
+    return true;
+}
+
+// VDO1 contains named scalar object representations, never native structures,
+// padding or pointers. Archives already pin build/ABI/endian. memcpy preserves
+// indeterminate power-on integer/float storage without evaluating it. Fresh
+// local pointers/tables remain native; used devices are deliberately refused.
+struct VoodooScalarSlot {void *address;size_t size;bool boolean;};
+static bool VOODOO_DormantSlots(std::vector<VoodooScalarSlot> &slots) {
+    if(!VOODOO_DormantMemoryGeometry() || !VOODOO_DormantInterfaceReady())return false;
+    auto field=[&](auto &x){slots.push_back({&x,sizeof(x),std::is_same<typename std::remove_reference<decltype(x)>::type,bool>::value});};
+    for(auto &r:v->reg)field(r.u);
+    field(v->alt_regmap);field(v->pci.fifo.size);field(v->pci.init_enable);field(v->pci.op_pending);
+    for(auto &r:v->dac.reg)field(r);field(v->dac.read_result);
+    auto &f=v->fbi;
+    for(auto &x:f.rgboffs)field(x);
+    field(f.auxoffs);field(f.frontbuf);field(f.backbuf);field(f.yorigin);
+    field(f.width);field(f.height);field(f.rowpixels);field(f.tile_width);field(f.tile_height);field(f.x_tiles);
+    field(f.vblank);field(f.vblank_flush_pending);
+    field(f.ax);field(f.ay);field(f.bx);field(f.by);field(f.cx);field(f.cy);
+    field(f.startr);field(f.startg);field(f.startb);field(f.starta);field(f.startz);field(f.startw);
+    field(f.drdx);field(f.dgdx);field(f.dbdx);field(f.dadx);field(f.dzdx);field(f.dwdx);
+    field(f.drdy);field(f.dgdy);field(f.dbdy);field(f.dady);field(f.dzdy);field(f.dwdy);
+    field(f.sverts);
+    for(auto &sv:f.svert){field(sv.x);field(sv.y);field(sv.a);field(sv.r);field(sv.g);field(sv.b);
+        field(sv.z);field(sv.wb);field(sv.w0);field(sv.s0);field(sv.t0);field(sv.w1);field(sv.s1);field(sv.t1);}
+    field(f.fifo.size);
+    for(auto &x:f.fogblend)field(x);for(auto &x:f.fogdelta)field(x);field(f.fogdelta_mask);
+    // Voodoo1 never reads vblank_dont_swap (type short circuit), and raster
+    // statistics/cache entries are initialized local derived instrumentation.
+    for(unsigned i=0;i<2;++i){auto &t=v->tmu[i];
+        field(t.regdirty);field(t.texaddr_mask);field(t.texaddr_shift);
+        field(t.starts);field(t.startt);field(t.startw);field(t.dsdx);field(t.dtdx);field(t.dwdx);
+        field(t.dsdy);field(t.dtdy);field(t.dwdy);
+        field(t.lodmin);field(t.lodmax);field(t.lodbias);field(t.lodmask);
+        for(auto &x:t.lodoffset)field(x);
+        field(t.detailmax);field(t.detailbias);field(t.detailscale);field(t.wmask);field(t.hmask);field(t.bilinear_mask);
+        for(auto &n:t.ncc){
+            if(!n.dirty)return false; // fresh lookup will be recomputed
+            for(auto &x:n.ir)field(x);for(auto &x:n.ig)field(x);for(auto &x:n.ib)field(x);
+            for(auto &x:n.qr)field(x);for(auto &x:n.qg)field(x);for(auto &x:n.qb)field(x);
+            for(auto &x:n.y)field(x);
+        }
+    }
+    field(v->send_config);field(v->tmu_config);field(v->ogl);field(v->ogl_dimchange);
+    return true;
+}
+bool VOODOO_CaptureDormantOwner(std::string &out) {
+    std::vector<VoodooScalarSlot> slots;std::string memory;
+    if(!VOODOO_DormantSlots(slots) || !VOODOO_CaptureDormantMemory(memory))return false;
+    std::string bytes("VDO1",4);bytes+=memory;
+    for(const auto &slot:slots)bytes.append(static_cast<const char*>(slot.address),slot.size);
+    out.swap(bytes);return true;
+}
+bool VOODOO_PrepareDormantOwner(const std::string &bytes,std::function<bool()> &commit) {
+    std::vector<VoodooScalarSlot> slots;
+    if(!VOODOO_DormantSlots(slots))return false;
+    const size_t memory_size=4+3*0x400000u+2048;
+    size_t expected=4+memory_size;for(const auto &slot:slots)expected+=slot.size;
+    if(bytes.size()!=expected || bytes.compare(0,4,"VDO1"))return false;
+    size_t offset=4+memory_size;
+    for(const auto &slot:slots){
+        if(slot.boolean && (slot.size!=1 || uint8_t(bytes[offset])>1))return false;
+        offset+=slot.size;
+    }
+    std::function<bool()> memory;
+    if(!VOODOO_PrepareDormantMemory(bytes.substr(4,memory_size),memory))return false;
+    commit=[slots,bytes,memory,memory_size,used=false]() mutable {
+        if(used)return false;used=true;
+        if(!VOODOO_DormantInterfaceReady() || !memory())return false;
+        size_t at=4+memory_size;
+        for(const auto &slot:slots){memcpy(slot.address,bytes.data()+at,slot.size);at+=slot.size;}
+        return true;
+    };return true;
 }

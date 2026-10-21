@@ -37,6 +37,7 @@ public:
 	bool Close() override;
 	uint16_t GetInformation(void) override;
 private:
+    friend bool PARALLEL_CheckpointDeviceIdentity(const DOS_Device *,unsigned &);
 	CParallel* pportclass;
 	uint8_t num; // This device is LPTnum
 };
@@ -111,5 +112,12 @@ public:
 
 extern CParallel* parallelPortObjects[];
 extern uint16_t parallel_baseaddr[9];
+
+bool PARALLEL_CheckpointEventValue(Bitu);
+// PRN forwards to the first installed port; -1 denotes no output backend.
+bool PARALLEL_CheckpointPrinterTarget(int &);
+
+// Native wrapper/backend join only; not backend state qualification.
+bool PARALLEL_CheckpointDeviceIdentity(const DOS_Device *,unsigned &);
 
 #endif

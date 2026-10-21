@@ -1,3 +1,5 @@
+#include <vector>
+#include <utility>
 /*
  *  Copyright (C) 2002-2021  The DOSBox Team
  *
@@ -30,6 +32,8 @@
 #include "regs.h"
 #include "../ints/int10.h"
 #include "voodoo.h"
+#include <functional>
+#include <string>
 #include "control.h"
 
 bool pcibus_enable = false;
@@ -584,3 +588,49 @@ void PCIBUS_Init() {
      *      I/O ports for PCI bus control are the SAME on both platforms (0xCF8-0xCFF). */
 }
 
+
+// Stable strict IO02 handler identities; no native pointers enter archive.
+void IO_CheckpointRegistry_src_hardware_pci_bus_cpp(std::vector<std::pair<IO_ReadHandler*,uint16_t>> &reads,
+        std::vector<std::pair<IO_WriteHandler*,uint16_t>> &writes) {
+    reads.push_back({read_pci,16});
+    reads.push_back({read_pci_addr,17});
+    writes.push_back({write_pci,18});
+    writes.push_back({write_pci_addr,19});
+}
+
+// Bounded native PCI contribution for the single Voodoo1 device. Do not call
+// config_read/config_write: reads may advance counters, writes route devices.
+bool PCI_CaptureDormantSST(std::string &out) {
+    if(!pcibus_enable || !initialized || !SST_PCI || S3_PCI || DOSBoxIG_PCI ||
+       SST_PCI->getDeviceID()!=1)return false;
+    unsigned count=0,coordinate=0;
+    for(unsigned b=0;b<PCI_MAX_PCIBUSSES;++b)for(unsigned d=0;d<PCI_MAX_PCIDEVICES;++d)
+        if(pci_devices[b][d]){if(pci_devices[b][d]!=SST_PCI)return false;++count;coordinate=b*32+d;}
+    if(count!=1)return false;
+    std::string bytes("PCS1",4);
+    for(uint32_t value:{uint32_t(coordinate),pci_caddress})
+        for(unsigned shift=0;shift<32;shift+=8)bytes.push_back(char(value>>shift));
+    bytes.append(reinterpret_cast<const char*>(SST_PCI->config),256);
+    bytes.append(reinterpret_cast<const char*>(SST_PCI->config_writemask),256);
+    out.swap(bytes);return true;
+}
+bool PCI_PrepareDormantSST(const std::string &bytes,std::function<bool()> &commit) {
+    std::string local;if(!PCI_CaptureDormantSST(local) || bytes.size()!=local.size() ||
+        bytes.compare(0,8,local,0,8) || bytes.compare(12,512,local,12,512))return false;
+    // Device routing/config remain fresh/unchanged; only the CF8 latch is
+    // mutable independently of accelerator ingress in this dormant subset.
+    auto *owner=SST_PCI;
+    commit=[bytes,local,owner,used=false]() mutable {
+        if(used)return false;used=true;
+        if(SST_PCI!=owner || !pcibus_enable || !initialized || S3_PCI || DOSBoxIG_PCI)return false;
+        unsigned count=0,coordinate=0;
+        for(unsigned b=0;b<PCI_MAX_PCIBUSSES;++b)for(unsigned d=0;d<PCI_MAX_PCIDEVICES;++d)
+            if(pci_devices[b][d]){if(pci_devices[b][d]!=owner)return false;++count;coordinate=b*32+d;}
+        uint32_t expected=0;for(unsigned i=0;i<4;++i)expected|=uint32_t(uint8_t(local[4+i]))<<(8*i);
+        if(count!=1 || coordinate!=expected)return false;
+        if(memcmp(owner->config,local.data()+12,256) ||
+           memcmp(owner->config_writemask,local.data()+268,256))return false;
+        uint32_t address=0;for(unsigned i=0;i<4;++i)address|=uint32_t(uint8_t(bytes[8+i]))<<(8*i);
+        pci_caddress=address;return true;
+    };return true;
+}

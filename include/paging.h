@@ -20,7 +20,10 @@
 #ifndef DOSBOX_PAGING_H
 #define DOSBOX_PAGING_H
 
+#include <array>
+#include <functional>
 #include <exception>
+#include <string>
 
 #include "mem.h"
 #include "bitop.h"
@@ -193,6 +196,9 @@ void PAGING_SwitchCPL(bool isUser);
 Bitu PAGING_GetDirBase(void);
 void PAGING_SetDirBase(Bitu cr3);
 void PAGING_InitTLB(void);
+// Logical low-memory translation map only, not full CPU paging state.
+bool PAGING_LogicalBytes(std::string &bytes, bool install, bool encode, std::function<bool()> *prepared=nullptr);
+bool PAGING_FirstMBLogicalBytes(std::string &bytes, bool install, bool encode);
 void PAGING_ClearTLB(void);
 
 void PAGING_LinkPage(PageNum lin_page,PageNum phys_page);
@@ -202,6 +208,9 @@ void PAGING_MapPage(PageNum lin_page,PageNum phys_page);
 bool PAGING_MakePhysPage(PageNum &page);
 
 void MEM_SetLFB(Bitu page, Bitu pages, PageHandler *handler, PageHandler *mmiohandler);
+// Logical LFB/MMIO route; import never allocates callout slots.
+bool MEM_LFBLogicalBytes(std::string &bytes,bool install,bool encode,
+                         PageHandler *linear,PageHandler *slow,PageHandler *mmio,size_t offset=0);
 void MEM_SetPageHandler(Bitu phys_page, Bitu pages, PageHandler * handler);
 
 

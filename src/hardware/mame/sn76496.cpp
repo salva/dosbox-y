@@ -564,3 +564,36 @@ DEFINE_DEVICE_TYPE(PSSJ3,    pssj3_device,     "pssj3",        "PSSJ-3")
 DEFINE_DEVICE_TYPE(GAMEGEAR, gamegear_device,  "gamegear_psg", "Game Gear PSG")
 DEFINE_DEVICE_TYPE(SEGAPSG,  segapsg_device,   "segapsg",      "Sega VDP PSG")
 
+
+// Explicit logical PSG record. Destination configuration/tables stay owned by
+// the constructed chip; decode stages every mutable field before assignment.
+bool sn76496_base_device::LogicalBytes(std::string &bytes,bool install,bool encode) {
+    size_t at=4;bool ok=true;
+    if(encode)bytes="SN01";
+    else if(bytes.size()<4||bytes.compare(0,4,"SN01"))return false;
+    auto word=[&](int32_t &v){uint32_t n=encode?uint32_t(v):0;
+        if(encode){for(unsigned j=0;j<4;++j)bytes.push_back(char(n>>(8*j)));}
+        else {if(at+4>bytes.size()){ok=false;return;}
+            for(unsigned j=0;j<4;++j)n|=uint32_t(static_cast<unsigned char>(bytes[at+j]))<<(8*j);
+            v=n<=INT32_MAX?int32_t(n):-1-int32_t(~n);at+=4;}};
+    auto policy=[&](int32_t value){auto next=value;word(next);if(next!=value)ok=false;};
+    for(auto v:{m_feedback_mask,m_whitenoise_tap1,m_whitenoise_tap2,int32_t(m_negate),
+            int32_t(m_stereo),m_clock_divider,int32_t(m_ncr_style_psg),int32_t(m_sega_style_psg),sample_rate,rate_add})policy(v);
+    for(auto v:m_vol_table)policy(v);
+    int32_t regs[8],volume[4],period[4],count[4],output[4];
+    for(unsigned j=0;j<8;++j){regs[j]=m_register[j];word(regs[j]);if(regs[j]<0||regs[j]>1023)ok=false;}
+    for(unsigned j=0;j<4;++j){volume[j]=m_volume[j];period[j]=m_period[j];count[j]=m_count[j];output[j]=m_output[j];
+        word(volume[j]);word(period[j]);word(count[j]);word(output[j]);
+        if(volume[j]<0||volume[j]>8191||period[j]<0||period[j]>2048||count[j]<0||count[j]>2048||output[j]<0||output[j]>1)ok=false;}
+    int32_t last=m_last_register,current=m_current_clock,mask=m_stereo_mask,ready=m_ready_state?1:0,
+            cycles=m_cycles_to_ready,phase=rate_counter,rng=int32_t(m_RNG);
+    word(last);word(current);word(mask);word(ready);word(cycles);word(phase);word(rng);
+    if(last<0||last>7||current<0||current>=m_clock_divider||mask<0||mask>255||ready<0||ready>1||
+       cycles<0||cycles>2||phase<0||phase>=RATE_MAX||rng<0||rng>0x1ffff||rate_add<=0||rate_add>RATE_MAX)ok=false;
+    if(!ok||(!encode&&at!=bytes.size()))return false;
+    if(install&&!encode){for(unsigned j=0;j<8;++j)m_register[j]=regs[j];
+        for(unsigned j=0;j<4;++j){m_volume[j]=volume[j];m_period[j]=period[j];m_count[j]=count[j];m_output[j]=output[j];}
+        m_last_register=last;m_current_clock=current;m_stereo_mask=mask;m_ready_state=ready!=0;
+        m_cycles_to_ready=cycles;rate_counter=phase;m_RNG=uint32_t(rng);}
+    return true;
+}

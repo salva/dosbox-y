@@ -1,3 +1,5 @@
+#include <functional>
+#include <memory>
 /*
  *  Copyright (C) 2002-2021  The DOSBox Team
  *
@@ -25,9 +27,14 @@
  
 //#define SPKR_DEBUGGING
 #include <math.h>
+#include <cmath>
+#include <limits>
+#include <type_traits>
+#include <string>
 #include "dosbox.h"
 #include "logging.h"
 #include "mixer.h"
+#include "mixer_logical.h"
 #include "timer.h"
 #include "setup.h"
 #include "pic.h"
@@ -96,6 +103,9 @@ static struct {
 	Bitu minimum_counter;
 	DelayEntry entries[SPKR_ENTRIES];
 	Bitu used;
+	// Edge-filter history belongs to the same continuation as queued output.
+	bool previous_output_level;
+	bool raw_clock_gate_enabled;
 } spkr;
 
 inline static void AddDelayEntry(pic_tickindex_t index, bool new_output_level) {
@@ -104,11 +114,10 @@ inline static void AddDelayEntry(pic_tickindex_t index, bool new_output_level) {
 		LOG_MSG("AddDelayEntry: index out of range %f at %f", index, PIC_FullIndex());
 	}
 #endif
-	static bool previous_output_level = 0;
-	if (new_output_level == previous_output_level) {
+	if (new_output_level == spkr.previous_output_level) {
 		return;
 	}
-	previous_output_level = new_output_level;
+	spkr.previous_output_level = new_output_level;
 	if (spkr.used == SPKR_ENTRIES) {
         LOG(LOG_MISC,LOG_WARN)("PC speaker delay entry queue overrun");
 		return;
@@ -372,12 +381,19 @@ void PCSPEAKER_SetCounter_NoNewMode(Bitu cntr) {
 	}
 }
 
-static bool pit_raw_clock_gate_enabled = false;
 
 bool TIMER2_ClockGateEnabled(void);
+// Read actual owner fields; never forward PIT time, enable mixer or trigger an edge.
+bool PCSPEAKER_CheckpointGatesMatch(bool clock_gate,bool output_gate) {
+    return machine==MCH_VGA && spkr.chan &&
+        spkr.raw_clock_gate_enabled==clock_gate &&
+        spkr.pit_clock_gate_enabled==(clock_gate && TIMER2_ClockGateEnabled()) &&
+        spkr.pit_output_enabled==output_gate;
+}
+
 
 void PCSPEAKER_UpdateType(void) {
-    PCSPEAKER_SetType(pit_raw_clock_gate_enabled,spkr.pit_output_enabled);
+    PCSPEAKER_SetType(spkr.raw_clock_gate_enabled,spkr.pit_output_enabled);
 }
 
 void PCSPEAKER_SetCounter(Bitu cntr, Bitu mode) {
@@ -477,7 +493,7 @@ void PCSPEAKER_SetType(bool pit_clock_gate_enabled, bool pit_output_enabled) {
     if (spkr.chan == NULL)
         return;
 
-    pit_raw_clock_gate_enabled = pit_clock_gate_enabled;
+    spkr.raw_clock_gate_enabled = pit_clock_gate_enabled;
 
 #ifdef SPKR_DEBUGGING
 	fprintf(
@@ -731,6 +747,8 @@ public:
 		spkr.minimum_counter = PIT_TICK_RATE/(spkr.rate*10);
 		SPKR_SPEED = (pic_tickindex_t)((SPKR_VOLUME*2*44100)/(0.010*spkr.rate));
 		spkr.used=0;
+		spkr.previous_output_level=false;
+		spkr.raw_clock_gate_enabled=false;
 		/* Register the sound channel */
 		spkr.chan=MixerChan.Install(&PCSPEAKER_CallBack,spkr.rate,"SPKR");
 		if (!spkr.chan) {
@@ -761,9 +779,29 @@ public:
 
 static PCSPEAKER* test;
 
+// Installed speaker/channel presence, independent of guest output gate/activity.
+// Muting output must not disable the emulated device or its timing.
+bool PCSPEAKER_CheckpointProfileReady() {
+    return test && spkr.chan && spkr.chan->handler==PCSPEAKER_CallBack;
+}
+
+bool PCSPEAKER_DescribeFileMachine(SaveState::FileMachineDescription &description) {
+    if(!PCSPEAKER_CheckpointProfileReady())return false;
+    SaveState::FileMachineOwner owner;
+    owner.instance="speaker0";owner.model="dosbox-x.pc-speaker";
+    owner.model_schema=1;owner.hardware=true;
+    description.owners.push_back(std::move(owner));
+    description.links.push_back({"speaker0","output","mixer0"});
+    description.links.push_back({"speaker0","timer","pit0"});
+    description.bindings.push_back({"speaker0","Mixer","speaker","mixer0",1});
+    return true;
+}
+
 void PCSPEAKER_ShutDown(Section* sec){
     (void)sec;//UNUSED
 	delete test;
+	test = nullptr;
+	spkr.chan = nullptr;
 }
 
 void PCSPEAKER_OnReset(Section* sec) {
@@ -782,6 +820,160 @@ void PCSPEAKER_Init() {
 }
 
 // save state support
+static bool SpeakerLogicalClock(std::string &bytes,size_t &at,pic_tickindex_t &value,bool encode) {
+    bool ok=true;
+    auto integer=[&](uint64_t &v,unsigned width){
+        if(encode)for(unsigned j=0;j<width;++j)bytes.push_back(char(v>>(8*j)));
+        else {if(at+width>bytes.size()){ok=false;return;}v=0;
+            for(unsigned j=0;j<width;++j)v|=uint64_t(static_cast<unsigned char>(bytes[at+j]))<<(8*j);at+=width;}
+    };
+        constexpr int digits=std::numeric_limits<pic_tickindex_t>::digits;
+        static_assert(std::numeric_limits<pic_tickindex_t>::radix==2 && digits<=64,"Speaker binary clock");
+        uint64_t significand=0,exponent=0;
+        if(encode) {
+            if(!std::isfinite(value)||value<0){return false;}
+            if(value!=0){int e=0;auto fraction=std::frexp(value,&e);
+                if(e<=-32768||e>32767){return false;}
+                significand=uint64_t(std::ldexp(fraction,digits));exponent=uint64_t(e+32768);}
+        }
+        integer(significand,8);integer(exponent,2);
+        if(!encode) {
+            if(!significand){if(exponent)ok=false;value=0;}
+            else {
+                if(!(significand&(uint64_t(1)<<(digits-1)))||!exponent)ok=false;
+                value=std::ldexp(pic_tickindex_t(significand),int(exponent)-32768-digits);
+                if(value==0||!std::isfinite(value))ok=false;
+                else {int e=0;auto fraction=std::frexp(value,&e);
+                    if(uint64_t(std::ldexp(fraction,digits))!=significand||e!=int(exponent)-32768)ok=false;}
+            }
+        }
+    return ok;
+}
+
+
+// Logical speaker-owned continuation only. The enclosing mixer owns channel
+// sample/filter/scheduling state and must preflight it before coordinated restore.
+static bool PCSPEAKER_PrepareLogicalBytes(std::string &bytes,bool install,bool encode,std::function<bool()> *prepared) {
+    if(machine!=MCH_VGA || !spkr.chan)return false;
+    auto next=spkr;size_t at=0;bool ok=true;
+    auto integer=[&](uint64_t &value,unsigned width){
+        if(encode)for(unsigned j=0;j<width;++j)bytes.push_back(char(value>>(8*j)));
+        else {if(at+width>bytes.size()){ok=false;return;}value=0;
+            for(unsigned j=0;j<width;++j)value|=uint64_t(static_cast<unsigned char>(bytes[at+j]))<<(8*j);at+=width;}
+    };
+    auto field=[&](auto &value,unsigned width,uint64_t max){
+        uint64_t v=encode?uint64_t(value):0;integer(v,width);
+        if(v>max)ok=false;
+        if(!encode)value=static_cast<typename std::remove_reference<decltype(value)>::type>(v);
+    };
+    if(encode)bytes="PS01";
+    else {if(bytes.size()<4||bytes.compare(0,4,"PS01"))return false;at=4;}
+    // Channel rate, minimum count and slew speed are destination configuration,
+    // never overwritten silently by a captured profile.
+    field(next.rate,4,std::numeric_limits<uint32_t>::max());
+    field(next.minimum_counter,4,std::numeric_limits<uint32_t>::max());
+    auto speed=SPKR_SPEED;
+    if(!SpeakerLogicalClock(bytes,at,speed,encode)||speed!=SPKR_SPEED||
+       next.rate!=spkr.rate||next.minimum_counter!=spkr.minimum_counter||!next.rate)return false;
+    field(next.pit_mode,1,5);
+    field(next.pit_output_enabled,1,1);field(next.pit_clock_gate_enabled,1,1);
+    field(next.pit_output_level,1,1);field(next.raw_clock_gate_enabled,1,1);
+    field(next.previous_output_level,1,1);
+    field(next.pit_mode1_waiting_for_counter,1,1);field(next.pit_mode1_waiting_for_trigger,1,1);
+    field(next.pit_mode3_counting,1,1);
+    pic_tickindex_t *clocks[]={&next.pit_new_max,&next.pit_new_half,&next.pit_max,&next.pit_half,
+        &next.pit_index,&next.pit_mode1_pending_max,&next.last_index};
+    for(auto value:clocks)if(!SpeakerLogicalClock(bytes,at,*value,encode))return false;
+    // Speaker amplitudes are signed; clock wire codec handles nonnegative
+    // magnitude and a separate canonical sign bit, without float narrowing.
+    for(auto value:{&next.volwant,&next.volcur}){
+        bool negative=encode?(*value<0):false;field(negative,1,1);
+        auto magnitude=encode?std::fabs(*value):pic_tickindex_t(0);
+        if(!SpeakerLogicalClock(bytes,at,magnitude,encode)||magnitude>SPKR_VOLUME)return false;
+        if(!encode){if(negative&&magnitude==0)return false;*value=negative?-magnitude:magnitude;}
+    }
+    field(next.last_ticks,8,std::numeric_limits<Bitu>::max());
+    field(next.used,2,SPKR_ENTRIES);
+    if(!ok)return false;
+    pic_tickindex_t previous=0;
+    for(Bitu i=0;i<next.used;++i){
+        auto &entry=next.entries[i];
+        if(!SpeakerLogicalClock(bytes,at,entry.index,encode))return false;
+        field(entry.output_level,1,1);
+        if(i&&entry.index<previous)return false;previous=entry.index;
+    }
+    // ForwardPIT mode3 reloads the half-period on each edge. A zero active
+    // or reload half leaves passed unchanged forever; reject before mutation.
+    if(next.pit_mode==3 && next.pit_mode3_counting &&
+       (!(next.pit_half>0) || !(next.pit_new_half>0)))return false;
+    // Mode2 cycles between half and max. Both intervals must make progress.
+    if(next.pit_mode==2 && (!(next.pit_half>0) || !(next.pit_max>next.pit_half)))return false;
+    if(!ok||(!encode&&at!=bytes.size()))return false;
+    if(!encode && (install || prepared)){
+        for(Bitu i=next.used;i<SPKR_ENTRIES;++i)next.entries[i]={};
+        auto staged=std::make_shared<decltype(next)>(next);
+        auto commit=[staged,speed](){
+            if(machine!=MCH_VGA || spkr.chan!=staged->chan ||
+               spkr.rate!=staged->rate || spkr.minimum_counter!=staged->minimum_counter ||
+               SPKR_SPEED!=speed)return false;
+            spkr=*staged;return true;
+        };
+        if(prepared)*prepared=std::move(commit);else return commit();
+    }
+    return true;
+}
+bool PCSPEAKER_LogicalBytes(std::string &bytes,bool install,bool encode) {
+    return PCSPEAKER_PrepareLogicalBytes(bytes,install,encode,nullptr);
+}
+// Speaker logical record end
+
+// Speaker plus its owned channel continuation. Global mixer accumulation/host
+// audio state still require the enclosing SerializeMixer preflight.
+bool PCSPEAKER_ChannelLogicalBytes(std::string &bytes,bool install,bool encode) {
+    if(!spkr.chan)return false;
+    if(encode){
+        std::string speaker,channel;
+        if(!PCSPEAKER_LogicalBytes(speaker,false,true)||
+           !MIXER_ChannelLogicalBytes(*spkr.chan,channel,false,true))return false;
+        bytes="SC01";uint64_t length=speaker.size();
+        for(unsigned j=0;j<4;++j)bytes.push_back(char(length>>(8*j)));
+        bytes+=speaker;bytes+=channel;return true;
+    }
+    if(bytes.size()<8||bytes.compare(0,4,"SC01"))return false;
+    uint64_t length=0;for(unsigned j=0;j<4;++j)length|=uint64_t(static_cast<unsigned char>(bytes[4+j]))<<(8*j);
+    if(length>bytes.size()-8)return false;
+    auto speaker=bytes.substr(8,length);auto channel_bytes=bytes.substr(8+length);
+    MixerChannel staged=*spkr.chan;
+    if(!PCSPEAKER_LogicalBytes(speaker,false,false)||
+       !MIXER_ChannelLogicalBytes(staged,channel_bytes,true,false))return false;
+    if(install){
+        if(!PCSPEAKER_LogicalBytes(speaker,true,false))return false;
+        *spkr.chan=staged;
+    }
+    return true;
+}
+
+bool PCSPEAKER_PrepareChannelLogicalBytes(const std::string &bytes,std::function<bool()> &prepared) {
+    auto copy=bytes;if(!PCSPEAKER_ChannelLogicalBytes(copy,false,false))return false;
+    uint32_t length=0;for(unsigned j=0;j<4;++j)length|=uint32_t(uint8_t(bytes[4+j]))<<(8*j);
+    auto speaker=bytes.substr(8,length),channel_bytes=bytes.substr(8+length);
+    std::function<bool()> logical;
+    if(!PCSPEAKER_PrepareLogicalBytes(speaker,false,false,&logical))return false;
+    auto *binding=spkr.chan;
+    auto channel=std::make_shared<MixerChannel>(*binding);
+    if(!MIXER_ChannelLogicalBytes(*channel,channel_bytes,true,false))return false;
+    // Preserve destination-native channel identity. Never import callbacks/list.
+    const auto handler=binding->handler;const auto next=binding->next;const auto name=binding->name;
+    prepared=[binding,handler,next,name,channel,logical](){
+        if(spkr.chan!=binding || binding->handler!=handler ||
+           binding->next!=next || binding->name!=name)return false;
+        if(!logical())return false;
+        *binding=*channel;return true;
+    };
+    return true;
+}
+
+
 void POD_Save_PCSpeaker( std::ostream& stream )
 {
 	const char pod_name[32] = "PCSpeaker";

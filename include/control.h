@@ -25,6 +25,7 @@
 //#pragma warning ( disable : 4290 )
 #endif
 
+#include "config.h"
 #include "programs.h"
 #include "setup.h"
 
@@ -85,6 +86,10 @@ public:
     bool opt_fastbioslogo = false;
     bool opt_print_ticks = false;
     bool opt_break_start = false;
+#if C_DEBUG_LUA
+    std::string opt_debug_lua_script = "";
+    bool opt_debug_lua_validation_exit = false;
+#endif
     bool opt_erasemapper = false;
     bool opt_resetmapper = false;
     bool opt_startmapper = false;

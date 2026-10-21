@@ -840,11 +840,14 @@ void POD_Save_VGA_S3( std::ostream& stream )
 
 void POD_Load_VGA_S3( std::istream& stream )
 {
+    auto staged_s3=vga.s3;
 	// - pure struct data
-	READ_POD( &vga.s3, vga.s3 );
+	READ_POD( &staged_s3, staged_s3 );
 
 	//*****************************************
 	//*****************************************
 
 	// static globals
+    if (!stream) return;
+    vga.s3=staged_s3;
 }

@@ -63,6 +63,8 @@ void CALLBACK_Idle(void);
 
 
 void CALLBACK_RunRealInt(uint8_t intnum);
+// Only ordinary DOS_Shell::Execute AX=4b00 launch may use this designation.
+void CALLBACK_RunShellExec();
 void CALLBACK_RunRealFar(uint16_t seg,uint16_t off);
 void CALLBACK_RunRealFarInt(uint16_t seg,uint16_t off);
 
@@ -78,6 +80,12 @@ void CALLBACK_SIF(bool val);
 
 extern Bitu call_priv_io;
 
+
+// Stopped native owner of a raw allocated slot. Caller supplies the known
+// handler and owns current_slot; never decodes a native address from bytes.
+// Refuses occupied destinations and never writes guest stubs/vectors.
+bool CALLBACK_RebindRestoredRaw(Bitu &current_slot,uint16_t saved_slot,
+                                CallBack_Handler handler,bool apply);
 
 class CALLBACK_HandlerObject{
 private:
@@ -101,6 +109,34 @@ public:
 
 	void Uninstall();
 
+    // Stopped-owner reconstruction only. Restore guest RAM separately; never
+    // emit callback opcodes or clear source/destination stubs here. Refuses slot
+    // collisions and vector ownership; false is effect-free. Handler is supplied
+    // by the native owner, not decoded from archive bytes.
+    bool RebindRestored(uint16_t slot,CallBack_Handler handler,bool apply);
+    // Vector-owner restore changes native teardown bookkeeping only. Memory
+    // installs the current guest IVT; neither Set_RealVec nor Setup is replayed.
+    bool VectorBindingRestored(uint16_t &slot,uint8_t vector,RealPt &previous,
+                               CallBack_Handler handler,bool capture,bool apply);
+
+    struct RestoredBinding {
+        CALLBACK_HandlerObject *owner;
+        uint16_t slot;
+        CallBack_Handler handler;
+        // Exactly one owner form. A raw coordinate is supplied by its native
+        // service, never deserialized as a pointer. Vector metadata is admitted
+        // only for an explicitly participating vector owner.
+        Bitu *raw_slot = nullptr;
+        bool vector_owned = false;
+        uint8_t vector = 0;
+        RealPt previous_vector = 0;
+    };
+    // Atomic native-only transfer among participating stopped owners. Allows
+    // permutations, never evicts a nonparticipant or writes guest RAM.
+    static bool RebindRestoredSet(const RestoredBinding *,size_t count,bool apply);
+
+
+
 	//Only allocate a callback number
 	void Allocate(CallBack_Handler handler,const char* description=nullptr);
 	uint16_t Get_callback() {
@@ -111,4 +147,16 @@ public:
 	}
 	void Set_RealVec(uint8_t vec,bool reinstall=false);
 };
+// XMS supplies native owner identity, never archived function/object pointers.
+bool XMS_CheckpointNativeBinding(uint16_t slot,CALLBACK_HandlerObject::RestoredBinding &out);
+// Detached XMS child admission, excluding only native target occupancy.
+bool XMS_CheckpointValidateLogicalBytes(const std::string &bytes);
+// Stopped ordered-load primitive: admits both saved inventories before native
+// occupancy checks, then atomically transfers EMS+XMS dispatch identities only.
+// Does not install guest/logical state or qualify readiness. Call before local
+// EMS/XMS installers; after any earlier mutation failure is fatal to the owner.
+bool EMS_CheckpointInstallNativeBindings(const std::string &ems,
+                                         const std::string &xms,bool apply);
+
+
 #endif

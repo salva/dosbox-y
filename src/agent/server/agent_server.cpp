@@ -1,3 +1,4 @@
+#include "config.h"
 #if defined(C_DEBUG) && defined(C_DOSBOX_AGENT)
 #include "agent/agent_server.h"
 
@@ -578,6 +579,9 @@ public:
     AgentConfig config;
     std::unique_ptr<IRpcTransport> transport;
     std::unique_ptr<Session> session;
+    // Launch effects survive failed projections and transport Stop/Start.
+    // Clear only after confirmed shell return, not on launch/terminate failure.
+    bool target_may_exist = false;
     std::mutex mutex;
     std::condition_variable state_changed;
     std::condition_variable lifecycle_changed;
@@ -598,6 +602,7 @@ public:
     virtual ~AgentRuntime() {}
     virtual bool RequireAvailable(std::string* error) const = 0;
     virtual std::uint64_t Submit(Command command) = 0;
+    virtual std::uint64_t SubmitStop(Command command) { return Submit(std::move(command)); }
     virtual std::uint64_t SubmitAfter(std::uint32_t delay_ms, Command command) = 0;
     virtual bool IsReadyForTargetStart() const = 0;
     virtual std::uint64_t EntryBreakpointSequence() const = 0;
@@ -626,7 +631,7 @@ public:
                                   MemoryAccessError* access_error,
                                   std::string* error) const = 0;
     virtual bool DeleteBreakpoint(const NativeBreakpoint& breakpoint, std::string* error) const = 0;
-    virtual std::uintptr_t ConsumeLastBreakpointHandle() const = 0;
+    virtual std::uint64_t ConsumeLastBreakpointHandle() const = 0;
     virtual bool ExecuteDiagnosticCommand(const std::string& command,
                                           std::string* raw_output,
                                           std::string* error) const = 0;
@@ -649,6 +654,11 @@ public:
         return AGENT_EmulationQueue().Submit(std::move(command));
     }
 
+    std::uint64_t SubmitStop(Command command) override
+    {
+        return AGENT_EmulationQueue().SubmitStop(std::move(command));
+    }
+
     std::uint64_t SubmitAfter(const std::uint32_t delay_ms, Command command) override
     {
         return AGENT_EmulationQueue().SubmitAfter(delay_ms, std::move(command));
@@ -667,7 +677,7 @@ public:
     AGENT_RUNTIME_FORWARD(WriteMemory, bool WriteMemory(const MemoryAddress& address, const std::vector<std::uint8_t>& data, std::vector<std::uint8_t>* after, MemoryAccessError* access_error, std::string* error) const, (address, data, after, access_error, error))
     AGENT_RUNTIME_FORWARD(CreateBreakpoint, bool CreateBreakpoint(BreakpointKind kind, const MemoryAddress& address, bool once, NativeBreakpoint* breakpoint, MemoryAccessError* access_error, std::string* error) const, (kind, address, once, breakpoint, access_error, error))
     AGENT_RUNTIME_FORWARD(DeleteBreakpoint, bool DeleteBreakpoint(const NativeBreakpoint& breakpoint, std::string* error) const, (breakpoint, error))
-    AGENT_RUNTIME_FORWARD(ConsumeLastBreakpointHandle, std::uintptr_t ConsumeLastBreakpointHandle() const, ())
+    AGENT_RUNTIME_FORWARD(ConsumeLastBreakpointHandle, std::uint64_t ConsumeLastBreakpointHandle() const, ())
     AGENT_RUNTIME_FORWARD(ExecuteDiagnosticCommand, bool ExecuteDiagnosticCommand(const std::string& command, std::string* raw_output, std::string* error) const, (command, raw_output, error))
     AGENT_RUNTIME_FORWARD(StartTrace, bool StartTrace(const std::string& detail, std::uint32_t instruction_count, std::string* error) const, (detail, instruction_count, error))
     AGENT_RUNTIME_FORWARD(ReadTrace, bool ReadTrace(std::vector<TraceSample>* samples, bool* active, std::string* error) const, (samples, active, error))
@@ -720,7 +730,7 @@ public:
     AGENT_RUNTIME_UNAVAILABLE(WriteMemory, bool WriteMemory(const MemoryAddress&, const std::vector<std::uint8_t>&, std::vector<std::uint8_t>*, MemoryAccessError*, std::string* error) const)
     AGENT_RUNTIME_UNAVAILABLE(CreateBreakpoint, bool CreateBreakpoint(BreakpointKind, const MemoryAddress&, bool, NativeBreakpoint*, MemoryAccessError*, std::string* error) const)
     AGENT_RUNTIME_UNAVAILABLE(DeleteBreakpoint, bool DeleteBreakpoint(const NativeBreakpoint&, std::string* error) const)
-    std::uintptr_t ConsumeLastBreakpointHandle() const override { return 0; }
+    std::uint64_t ConsumeLastBreakpointHandle() const override { return 0; }
     AGENT_RUNTIME_UNAVAILABLE(ExecuteDiagnosticCommand, bool ExecuteDiagnosticCommand(const std::string&, std::string*, std::string* error) const)
     AGENT_RUNTIME_UNAVAILABLE(StartTrace, bool StartTrace(const std::string&, std::uint32_t, std::string* error) const)
     AGENT_RUNTIME_UNAVAILABLE(ReadTrace, bool ReadTrace(std::vector<TraceSample>*, bool*, std::string* error) const)
@@ -811,24 +821,27 @@ private:
 static std::uint64_t SubmitEmulationCommandWithState(const std::shared_ptr<AgentServer::Impl>& impl,
                                                       const std::shared_ptr<AgentRuntime>& runtime,
                                                       const std::uint64_t generation,
-                                                      EmulationThreadQueue::Command command)
+                                                      EmulationThreadQueue::Command command,
+                                                      bool stop_only = false)
 {
-    return runtime->Submit([impl, runtime, generation, command](const std::uint64_t sequence) {
+    EmulationThreadQueue::Command guarded=[impl, runtime, generation, command](const std::uint64_t sequence) {
         EmulationLease lease(impl, generation);
         if (!lease.IsActive())
             return;
         command(sequence);
-    });
+    };
+    return stop_only ? runtime->SubmitStop(std::move(guarded)) : runtime->Submit(std::move(guarded));
 }
 
 static std::uint64_t SubmitEmulationCommandLocked(const std::shared_ptr<AgentServer::Impl>& impl,
-                                                   EmulationThreadQueue::Command command)
+                                                   EmulationThreadQueue::Command command,
+                                                   bool stop_only = false)
 {
     if (!impl->started || impl->stopping || !impl->runtime)
         return 0;
     return SubmitEmulationCommandWithState(impl, impl->runtime,
                                             impl->lifecycle_generation.load(),
-                                            std::move(command));
+                                            std::move(command), stop_only);
 }
 
 static std::uint64_t SubmitEmulationCommand(const std::shared_ptr<AgentServer::Impl>& impl,
@@ -1476,9 +1489,13 @@ std::string AgentServer::HandleJsonRpcImpl(const std::shared_ptr<Impl>& impl, co
                     return completed_response;
                 }
             }
-            if (existing->state != Impl::SessionState::Exited && existing->state != Impl::SessionState::Failed)
+            if (impl->target_may_exist ||
+                (existing->state != Impl::SessionState::Exited && existing->state != Impl::SessionState::Failed))
                 return SessionError(parsed.id, kErrorSessionBusy, "Only one session may be active", "SESSION_BUSY", existing);
         }
+        if (impl->target_may_exist)
+            return Error(parsed.id, kErrorSessionBusy,
+                         "Prior target exit is unconfirmed", "SESSION_BUSY");
         if (!ValidateStartParams(parsed.params, impl->config, impl->request_path_base,
                                  &target_command, &target_arguments, &validation_error))
             return InvalidParams(parsed.id, validation_error);
@@ -1701,7 +1718,7 @@ std::string AgentServer::HandleJsonRpcImpl(const std::shared_ptr<Impl>& impl, co
                         impl->session->pending_stop_kind.clear();
                         impl->session->failure_message = command_error;
                         impl->state_changed.notify_all();
-                    }) == 0) {
+                    }, true) == 0) {
                     session->operations.erase(operation_id);
                     session->pending_stop_kind.clear();
                     response = SessionError(parsed.id, kErrorCapabilityUnavailable,
@@ -1869,18 +1886,19 @@ std::string AgentServer::HandleJsonRpcImpl(const std::shared_ptr<Impl>& impl, co
             JsonValue result = SessionResult(*session);
             Add(&result, "operation_id", String("op-stop-complete"));
             response = AGENT_MakeJsonRpcResult(parsed.id, result);
-        } else if (session->state == Impl::SessionState::Starting ||
-                   session->state == Impl::SessionState::Failed) {
+        } else if (!impl->target_may_exist &&
+                   (session->state == Impl::SessionState::Starting ||
+                    session->state == Impl::SessionState::Failed)) {
             const std::string operation_id = "op-" + std::to_string(session->next_operation++);
             Impl::Operation operation_state;
             operation_state.id = operation_id;
             operation_state.terminal_state = Impl::SessionState::Exited;
-            operation_state.stop_kind = "program_exit";
+            operation_state.stop_kind = "cancelled";
             operation_state.complete = true;
             session->operations[operation_id] = operation_state;
             session->state = Impl::SessionState::Exited;
             session->trace.Stop();
-            session->last_stop_kind = "program_exit";
+            session->last_stop_kind = "cancelled";
             session->last_stop_breakpoint_id.clear();
             session->has_last_stop_breakpoint_address = false;
             ++session->state_revision;
@@ -2902,6 +2920,9 @@ void AgentServer::StartTargetOnEmulationThread(const std::shared_ptr<Impl>& impl
         impl->session->startup_phase = "launching";
         impl->session->startup_entry_breakpoint_baseline = adapter.EntryBreakpointSequence();
         impl->session->startup_entry_breakpoint_created = false;
+        // Before the adapter: false return, timeout or concurrent stop is not
+        // evidence that native launch had no effects.
+        impl->target_may_exist = true;
     }
 
     std::string launch_error;
@@ -2982,6 +3003,7 @@ void AgentServer::CompleteTargetTerminationOnEmulationThread(const std::shared_p
     if (active.operations.find(operation_id) == active.operations.end())
         return;
 
+    impl->target_may_exist = false;
     active.state = Impl::SessionState::Exited;
     active.trace.Stop();
     active.last_stop_kind = "program_exit";
@@ -3007,7 +3029,7 @@ void AgentServer::OnDebuggerStopped(const std::shared_ptr<Impl>& impl,
     if (!lease.IsActive())
         return;
     AgentRuntime& adapter = *impl->runtime;
-    const std::uintptr_t native_breakpoint = adapter.ConsumeLastBreakpointHandle();
+    const std::uint64_t native_breakpoint = adapter.ConsumeLastBreakpointHandle();
     std::vector<TraceSample> trace_samples;
     bool native_trace_active = false;
     std::string trace_error;

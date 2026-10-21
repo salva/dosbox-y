@@ -1,3 +1,5 @@
+#include <vector>
+#include <utility>
 /*
  *  Copyright (C) 2002-2021  The DOSBox Team
  *
@@ -608,6 +610,12 @@ void CMOS_Init() {
     AddVMEventFunction(VM_EVENT_RESET,AddVMEventFunctionFuncPair(CMOS_Reset));
 }
 
+#include "cmos_record.h"
+static bool CMOS_LogicalBytes(std::string &bytes,bool install,bool encode) {
+    return CMOS_LogicalRecord<decltype(cmos),time_t>(bytes,install,encode,cmos,
+        cmos_sync_flag,cmos_sync_sec,cmos_sync_min,cmos_sync_hour);
+}
+
 // save state support
 void *cmos_timerevent_PIC_Event = (void*)((uintptr_t)cmos_timerevent);
 
@@ -616,6 +624,59 @@ namespace
 class SerializeCmos : public SerializeGlobalPOD
 {
 public:
+    uint32_t fileSchema() const override {return 2;} // CM02
+    bool describeFileMachine(SaveState::FileMachineDescription &machine_description) const override {
+        SaveState::FileMachineOwner owner;
+        owner.instance="rtc0";owner.model="dosbox-x.mc146818";owner.model_schema=1;owner.hardware=true;
+        SaveState::FileMachineValue sync;
+        sync.name="host_clock_sync";sync.type=SaveState::FileMachineValue::Type::boolean;sync.number=sync_time;
+        owner.configuration.push_back(sync);
+        machine_description.owners.push_back(std::move(owner));
+        machine_description.resources.push_back({"rtc0","port",0x70,2});
+        machine_description.links.push_back({"rtc0","irq8","pic0"});
+        machine_description.bindings.push_back({"rtc0","CMOS","","rtc0",2});
+        return true;
+    }
+
+    void getFileBytes(std::ostream &stream) override {
+        std::string bytes;
+        if(!CMOS_LogicalBytes(bytes,false,true)){stream.setstate(std::ios::failbit);return;}
+        stream.write(bytes.data(),bytes.size());
+    }
+    bool validateFileBytes(const std::string &bytes) const override {
+        auto copy=bytes;return CMOS_LogicalBytes(copy,false,false);
+    }
+    bool installFileBytes(const std::string &bytes) override {
+        auto copy=bytes;return CMOS_LogicalBytes(copy,true,false);
+    }
+    std::unique_ptr<SaveState::FileInstallStage> prepareFileInstall(const std::string &bytes) override {
+        struct Stage final : SaveState::FileInstallStage {
+            decltype(cmos) state;bool pending=false,used=false;
+            uint8_t sec=0,min=0,hour=0;
+            bool commit() noexcept override {
+                if(used)return false;used=true;
+                if(machine!=MCH_VGA || sync_time)return false;
+                cmos=state;cmos_sync_flag=pending;cmos_sync_sec=sec;
+                cmos_sync_min=min;cmos_sync_hour=hour;
+                return true;
+            }
+        };
+        if(machine!=MCH_VGA || sync_time)return {};
+        auto stage=std::unique_ptr<Stage>(new Stage);
+        stage->state=cmos;stage->pending=cmos_sync_flag;
+        stage->sec=cmos_sync_sec;stage->min=cmos_sync_min;stage->hour=cmos_sync_hour;
+        auto copy=bytes;
+        if(!CMOS_LogicalRecord<decltype(cmos),time_t>(copy,true,false,stage->state,
+                stage->pending,stage->sec,stage->min,stage->hour))return {};
+        return std::unique_ptr<SaveState::FileInstallStage>(stage.release());
+    }
+    const char *fileStateRejection() const override {
+        if(machine!=MCH_VGA || sync_time)return "cmos_runtime_profile_mismatch";
+        std::string bytes;
+        if(!CMOS_LogicalBytes(bytes,false,true) || !CMOS_LogicalBytes(bytes,false,false))
+            return "cmos_logical_state_rejected";
+        return "";
+    }
     SerializeCmos() : SerializeGlobalPOD("CMOS")
     {
         registerPOD(cmos.regs);
@@ -627,4 +688,12 @@ public:
         registerPOD(cmos.last.ended);
     }
 } dummy;
+}
+
+// Stable strict IO02 handler identities; no native pointers enter archive.
+void IO_CheckpointRegistry_src_hardware_cmos_cpp(std::vector<std::pair<IO_ReadHandler*,uint16_t>> &reads,
+        std::vector<std::pair<IO_WriteHandler*,uint16_t>> &writes) {
+    reads.push_back({cmos_readreg,2});
+    writes.push_back({cmos_selreg,2});
+    writes.push_back({cmos_writereg,3});
 }

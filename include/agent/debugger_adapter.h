@@ -67,7 +67,7 @@ enum class BreakpointKind {
 };
 
 struct NativeBreakpoint {
-    std::uintptr_t handle = 0;
+    std::uint64_t handle = 0;
     BreakpointKind kind = BreakpointKind::Execution;
     MemoryAddress address;
     bool once = false;
@@ -105,7 +105,7 @@ public:
                           MemoryAccessError* access_error,
                           std::string* error) const;
     bool DeleteBreakpoint(const NativeBreakpoint& breakpoint, std::string* error) const;
-    std::uintptr_t ConsumeLastBreakpointHandle() const;
+    std::uint64_t ConsumeLastBreakpointHandle() const;
     bool ExecuteDiagnosticCommand(const std::string& command,
                                   std::string* raw_output,
                                   std::string* error) const;

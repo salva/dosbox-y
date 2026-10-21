@@ -20,6 +20,7 @@
 #ifndef DOSBOX_CPU_H
 #define DOSBOX_CPU_H
 
+#include <functional>
 #include "regs.h"
 
 #define CPU_AUTODETERMINE_NONE		0x00
@@ -73,6 +74,7 @@ extern bool CPU_SkipCycleAutoAdjust;
 extern bool enable_weitek;
 
 extern unsigned char CPU_ArchitectureType;
+extern bool enable_fpu;
 extern unsigned char FPU_ArchitectureType;
 
 extern unsigned int CPU_PrefetchQueueSize;
@@ -497,6 +499,8 @@ protected:
 
 class GDTDescriptorTable : public DescriptorTable {
 public:
+    bool LogicalBytes(std::string &bytes, bool install, bool encode,
+                      std::function<bool()> *prepared=nullptr);
 	bool GetDescriptor(Bitu selector, Descriptor& desc) {
 		Bitu address=selector & ~7U;
 		if (selector & 4U) {

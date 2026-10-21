@@ -41,225 +41,290 @@ static uint32_t assigned_lfb = 0;
 static uint32_t voodoo_current_lfb=(VOODOO_INITIAL_LFB&0xffff0000);
 
 static bool voodoo_pci_enabled = false;
+// Resolved device presence, separate from the PCI command enable bit.
+static bool voodoo_device_enabled = false;
 static MEM_Callout_t voodoo_lfb_cb = MEM_Callout_t_none;
 
 PageHandler* voodoo_lfb_memio_cb(MEM_CalloutObject &co,Bitu phys_page) {
-	(void)phys_page;//UNUSED
-	(void)co;//UNUSED
-	if (voodoo_current_lfb == 0)
-		return NULL;
+    (void)phys_page;//UNUSED
+    (void)co;//UNUSED
+    if (voodoo_current_lfb == 0)
+        return NULL;
 
-	return VOODOO_GetPageHandler();
+    return VOODOO_GetPageHandler();
 }
 
 void voodoo_lfb_cb_free(void) {
-	if (voodoo_lfb_cb != MEM_Callout_t_none) {
-		MEM_FreeCallout(voodoo_lfb_cb);
-		voodoo_lfb_cb = MEM_Callout_t_none;
-	}
+    if (voodoo_lfb_cb != MEM_Callout_t_none) {
+        MEM_FreeCallout(voodoo_lfb_cb);
+        voodoo_lfb_cb = MEM_Callout_t_none;
+    }
 }
 
 void voodoo_lfb_cb_init() {
-	if (voodoo_lfb_cb == MEM_Callout_t_none) {
-		voodoo_lfb_cb = MEM_AllocateCallout(MEM_TYPE_PCI);
-		if (voodoo_lfb_cb == MEM_Callout_t_none) E_Exit("Unable to allocate voodoo cb for LFB");
-	}
+    // Power-on also constructs a disabled VOODOO owner. A disabled device has
+    // no BAR/callout, not an installed callback that happens to return null.
+    if (!voodoo_device_enabled) {
+        voodoo_lfb_cb_free();
+        return;
+    }
 
-	{
-		MEM_CalloutObject *cb = MEM_GetCallout(voodoo_lfb_cb);
+    if (voodoo_lfb_cb == MEM_Callout_t_none) {
+        voodoo_lfb_cb = MEM_AllocateCallout(MEM_TYPE_PCI);
+        if (voodoo_lfb_cb == MEM_Callout_t_none) E_Exit("Unable to allocate voodoo cb for LFB");
+    }
 
-		assert(cb != NULL);
+    {
+        MEM_CalloutObject *cb = MEM_GetCallout(voodoo_lfb_cb);
 
-		cb->Uninstall();
+        assert(cb != NULL);
 
-		if (voodoo_current_lfb != 0 && voodoo_pci_enabled) {
-			/* VOODOO_PAGES is a power of two already */
-			LOG_MSG("VOODOO LFB now at %x",voodoo_current_lfb);
-			cb->Install(voodoo_current_lfb>>12UL,MEMMASK_Combine(MEMMASK_FULL,MEMMASK_Range(VOODOO_PAGES)),voodoo_lfb_memio_cb);
-		}
-		else {
-			LOG_MSG("VOODOO LFB disabled");
-		}
+        cb->Uninstall();
 
-		MEM_PutCallout(cb);
-	}
+        if (voodoo_current_lfb != 0 && voodoo_pci_enabled) {
+            /* VOODOO_PAGES is a power of two already */
+            LOG_MSG("VOODOO LFB now at %x",voodoo_current_lfb);
+            cb->Install(voodoo_current_lfb>>12UL,MEMMASK_Combine(MEMMASK_FULL,MEMMASK_Range(VOODOO_PAGES)),voodoo_lfb_memio_cb);
+        }
+        else {
+            LOG_MSG("VOODOO LFB disabled");
+        }
+
+        MEM_PutCallout(cb);
+    }
 }
 
 class VOODOO:public Module_base{
-	private:
-		Bits emulation_type;
-	public:
-		VOODOO(Section* configuration):Module_base(configuration){
-			emulation_type=-1;
+private:
+    Bits emulation_type;
+public:
+    VOODOO(Section* configuration):Module_base(configuration){
+        emulation_type=-1;
 
-			Section_prop * section=static_cast<Section_prop *>(configuration);
-			std::string voodoo_type_str(section->Get_string("voodoo_card"));
-			if (voodoo_type_str=="false") {
-				emulation_type=0;
-			} else if (voodoo_type_str=="software") {
-				emulation_type=1;
+        Section_prop * section=static_cast<Section_prop *>(configuration);
+        std::string voodoo_type_str(section->Get_string("voodoo_card"));
+        if (voodoo_type_str=="false") {
+            emulation_type=0;
+        } else if (voodoo_type_str=="software") {
+            emulation_type=1;
 #if C_OPENGL
-			} else if ((voodoo_type_str=="opengl") || (voodoo_type_str=="auto")) {
-				emulation_type=2;
+        } else if ((voodoo_type_str=="opengl") || (voodoo_type_str=="auto")) {
+            emulation_type=2;
 #else
-			} else if (voodoo_type_str=="auto") {
-				emulation_type=1;
+        } else if (voodoo_type_str=="auto") {
+            emulation_type=1;
 #endif
-			} else {
-				emulation_type=0;
-			}
+        } else {
+            emulation_type=0;
+        }
 
-			Bits card_type = 1;
-			bool max_voodoomem = true;
-			if (section->Get_bool("voodoo_maxmem"))
-				max_voodoomem = true;
-			else
-				max_voodoomem = false;
+        Bits card_type = 1;
+        bool max_voodoomem = true;
+		if (section->Get_bool("voodoo_maxmem"))
+			max_voodoomem = true;
+		else
+			max_voodoomem = false;
 
-			bool needs_pci_device = false;
+        voodoo_device_enabled = emulation_type > 0;
 
-			switch (emulation_type) {
-				case 1:
-				case 2:
-					Voodoo_Initialize(emulation_type, card_type, max_voodoomem);
-					needs_pci_device = true;
-					break;
-				default:
-					break;
-			}
+        bool needs_pci_device = false;
 
-			if (needs_pci_device) {
-				LOG(LOG_MISC,LOG_DEBUG)("Voodoo 3Dfx LFB at 0x%lx",(unsigned long)voodoo_current_lfb);
-				PCI_AddSST_Device((Bitu)card_type);
-			}
-		}
+        switch (emulation_type) {
+            case 1:
+            case 2:
+                Voodoo_Initialize(emulation_type, card_type, max_voodoomem);
+                needs_pci_device = true;
+                break;
+            default:
+                break;
+        }
 
-		~VOODOO(){
-			PCI_RemoveSST_Device();
+        if (needs_pci_device) {
+            LOG(LOG_MISC,LOG_DEBUG)("Voodoo 3Dfx LFB at 0x%lx",(unsigned long)voodoo_current_lfb);
+            PCI_AddSST_Device((Bitu)card_type);
+        }
+    }
 
-			if (emulation_type<=0) return;
+    ~VOODOO(){
+        voodoo_device_enabled = false;
+        voodoo_lfb_cb_free();
+        PCI_RemoveSST_Device();
 
-			switch (emulation_type) {
-				case 1:
-				case 2:
-					Voodoo_Shut_Down();
-					break;
-				default:
-					break;
-			}
+        if (emulation_type<=0) return;
 
-			emulation_type=-1;
-		}
+        switch (emulation_type) {
+            case 1:
+            case 2:
+                Voodoo_Shut_Down();
+                break;
+            default:
+                break;
+        }
 
-		void PCI_InitEnable(Bitu val) {
-			switch (emulation_type) {
-				case 1:
-				case 2:
-					Voodoo_PCI_InitEnable(val);
-					break;
-				default:
-					break;
-			}
-		}
+        emulation_type=-1;
+    }
 
-		void PCI_Enable(bool enable) {
-			switch (emulation_type) {
-				case 1:
-				case 2:
-					Voodoo_PCI_Enable(enable);
-					break;
-				default:
-					break;
-			}
-		}
+    void PCI_InitEnable(Bitu val) {
+        switch (emulation_type) {
+            case 1:
+            case 2:
+                Voodoo_PCI_InitEnable(val);
+                break;
+            default:
+                break;
+        }
+    }
 
-		PageHandler* GetPageHandler() {
-			switch (emulation_type) {
-				case 1:
-				case 2:
-					return Voodoo_GetPageHandler();
-				default:
-					break;
-			}
-			return NULL;
-		}
+    void PCI_Enable(bool enable) {
+        switch (emulation_type) {
+            case 1:
+            case 2:
+                Voodoo_PCI_Enable(enable);
+                break;
+            default:
+                break;
+        }
+    }
+
+    PageHandler* GetPageHandler() {
+        switch (emulation_type) {
+            case 1:
+            case 2:
+                return Voodoo_GetPageHandler();
+            default:
+                break;
+        }
+        return NULL;
+    }
 
 };
 
 
 void VOODOO_PCI_InitEnable(Bitu val) {
-	if (voodoo_dev!=NULL) {
-		voodoo_dev->PCI_InitEnable(val);
-	}
+    if (voodoo_dev!=NULL) {
+        voodoo_dev->PCI_InitEnable(val);
+    }
 }
 
 void VOODOO_PCI_Enable(bool enable) {
-	if (voodoo_dev!=NULL) {
-		voodoo_dev->PCI_Enable(enable);
-	}
+    if (voodoo_dev!=NULL) {
+        voodoo_dev->PCI_Enable(enable);
+    }
 }
 
 
 void VOODOO_PCI_SetLFB(uint32_t lfbaddr) {
-	lfbaddr &= VOODOO_LFB_ALIGNMASK;
+    lfbaddr &= VOODOO_LFB_ALIGNMASK;
 
-	if (lfbaddr == voodoo_current_lfb)
-		return;
+    if (lfbaddr == voodoo_current_lfb)
+        return;
 
-	voodoo_current_lfb = lfbaddr;
-	voodoo_lfb_cb_init();
+    voodoo_current_lfb = lfbaddr;
+    voodoo_lfb_cb_init();
 }
 
 bool VOODOO_PCI_CheckLFBPage(Bitu page) {
-	if (voodoo_current_lfb != 0 &&
-		(page>=(voodoo_current_lfb>>12)) &&
-		(page<(voodoo_current_lfb>>12)+VOODOO_PAGES))
-		return true;
-	return false;
+    if (voodoo_current_lfb != 0 &&
+        (page>=(voodoo_current_lfb>>12)) &&
+        (page<(voodoo_current_lfb>>12)+VOODOO_PAGES))
+        return true;
+    return false;
 }
 
 PageHandler* VOODOO_GetPageHandler() {
-	if (voodoo_dev!=NULL) {
-		return voodoo_dev->GetPageHandler();
-	}
-	return NULL;
+    if (voodoo_dev!=NULL) {
+        return voodoo_dev->GetPageHandler();
+    }
+    return NULL;
 }
 
 
 void VOODOO_Destroy(Section* /*sec*/) {
-	if (voodoo_dev!=NULL) {
-		delete voodoo_dev;
-		voodoo_dev=NULL;
-	}
+    if (voodoo_dev!=NULL) {
+        delete voodoo_dev;
+        voodoo_dev=NULL;
+    }
 }
 
 void VOODOO_OnPowerOn(Section* /*sec*/) {
-	if (voodoo_dev == NULL) {
-		voodoo_pci_enabled = true;
+    if (voodoo_dev == NULL) {
+        voodoo_pci_enabled = true;
 
-		voodoo_current_lfb = VOODOO_INITIAL_LFB & VOODOO_LFB_ALIGNMASK;
+        voodoo_current_lfb = VOODOO_INITIAL_LFB & VOODOO_LFB_ALIGNMASK;
 
-		/* must not overlap system RAM */
-		if (voodoo_current_lfb < (MEM_TotalPages()*4096))
-			voodoo_current_lfb = (MEM_TotalPages()*4096);
-		if (voodoo_current_lfb < assigned_lfb)
-			voodoo_current_lfb = assigned_lfb;
+        /* must not overlap system RAM */
+        if (voodoo_current_lfb < (MEM_TotalPages()*4096))
+            voodoo_current_lfb = (MEM_TotalPages()*4096);
+        if (voodoo_current_lfb < assigned_lfb)
+            voodoo_current_lfb = assigned_lfb;
 
-		voodoo_current_lfb += ~VOODOO_LFB_ALIGNMASK; /* round up */
-		voodoo_current_lfb &= VOODOO_LFB_ALIGNMASK;
+        voodoo_current_lfb += ~VOODOO_LFB_ALIGNMASK; /* round up */
+        voodoo_current_lfb &= VOODOO_LFB_ALIGNMASK;
 
-		voodoo_dev = new VOODOO(control->GetSection("voodoo"));
+        voodoo_dev = new VOODOO(control->GetSection("voodoo"));
 
-		voodoo_lfb_cb_init();
-	}
+        voodoo_lfb_cb_init();
+    }
 }
 
 void VOODOO_Init() {
-	LOG(LOG_MISC,LOG_DEBUG)("Initializing Voodoo/3DFX emulation");
+    LOG(LOG_MISC,LOG_DEBUG)("Initializing Voodoo/3DFX emulation");
 
-	/* the purpose of this is so that, if everything is crammed up at the top to make room for system RAM, the S3 and 3Dfx do not conflict */
-	assigned_lfb = MEM_HardwareAllocate("Voodoo 3Dfx",16ul << 20ul/*16MB*/);
+    /* the purpose of this is so that, if everything is crammed up at the top to make room for system RAM, the S3 and 3Dfx do not conflict */
+    assigned_lfb = MEM_HardwareAllocate("Voodoo 3Dfx",16ul << 20ul/*16MB*/);
 
-	AddExitFunction(AddExitFunctionFuncPair(VOODOO_Destroy),true);
-	AddVMEventFunction(VM_EVENT_POWERON,AddVMEventFunctionFuncPair(VOODOO_OnPowerOn));
+    AddExitFunction(AddExitFunctionFuncPair(VOODOO_Destroy),true);
+    AddVMEventFunction(VM_EVENT_POWERON,AddVMEventFunctionFuncPair(VOODOO_OnPowerOn));
+}
+
+bool VOODOO_CheckpointEnabled(){return voodoo_device_enabled;}
+bool VOODOO_CheckpointRoute(MEM_Callout_t handle){return voodoo_device_enabled && handle==voodoo_lfb_cb;}
+namespace {
+class SerializeDormantVoodoo final : public SerializeGlobalPOD {
+    bool capture(std::string &bytes) const {
+        if(!voodoo_device_enabled){bytes="VDX0";return true;}
+        std::string owner,pci;
+        if(!VOODOO_CaptureDormantOwner(owner)){LOG_MSG("Voodoo checkpoint: native owner refused");return false;}
+        if(!PCI_CaptureDormantSST(pci)){LOG_MSG("Voodoo checkpoint: native PCI refused");return false;}
+        bytes="VDX1";bytes+=pci;bytes+=owner;return true;
+    }
+public:
+    SerializeDormantVoodoo():SerializeGlobalPOD("Voodoo"){}
+    uint32_t fileSchema() const override{return 1;}
+    bool describeFileMachine(SaveState::FileMachineDescription &d) const override {
+        SaveState::FileMachineOwner o;o.instance="voodoo0";
+        o.model=voodoo_device_enabled?"dosbox-x.dormant-voodoo1-dual4":"dosbox-x.disabled-voodoo";
+        o.model_schema=1;o.hardware=true;d.owners.push_back(o);
+        d.bindings.push_back({"voodoo0","Voodoo","","voodoo0",1});return true;
+    }
+    const char *fileStateRejection() const override {
+        std::string bytes;return capture(bytes)?"":"voodoo_dormant_owner_rejected";
+    }
+    void getFileBytes(std::ostream &out) override {
+        std::string bytes;if(!capture(bytes)){out.setstate(std::ios::failbit);return;}
+        out.write(bytes.data(),std::streamsize(bytes.size()));
+    }
+    bool validateFileBytes(const std::string &bytes) const override {
+        return bool(const_cast<SerializeDormantVoodoo*>(this)->prepareFileInstall(bytes));
+    }
+    std::unique_ptr<SaveState::FileInstallStage> prepareFileInstall(const std::string &bytes) override {
+        struct Stage:SaveState::FileInstallStage {
+            std::function<bool()> owner,pci;bool enabled=false,used=false;
+            bool commit() override {
+                if(used)return false;used=true;
+                if(voodoo_device_enabled!=enabled)return false;
+                return !enabled || (pci() && owner());
+            }
+        };
+        std::unique_ptr<Stage> stage(new Stage);stage->enabled=voodoo_device_enabled;
+        if(!stage->enabled){if(bytes!="VDX0")return {};}
+        else if(bytes.size()<528 || bytes.compare(0,4,"VDX1") ||
+           !PCI_PrepareDormantSST(bytes.substr(4,524),stage->pci) ||
+           !VOODOO_PrepareDormantOwner(bytes.substr(528),stage->owner))return {};
+        return std::unique_ptr<SaveState::FileInstallStage>(stage.release());
+    }
+    bool installFileBytes(const std::string &bytes) override {
+        auto stage=prepareFileInstall(bytes);return stage && stage->commit();
+    }
+} serialize_dormant_voodoo;
 }

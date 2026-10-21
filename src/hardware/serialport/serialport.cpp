@@ -1,3 +1,5 @@
+#include <vector>
+#include <utility>
 /*
  *  Copyright (C) 2002-2021  The DOSBox Team
  *
@@ -109,6 +111,27 @@ CSerial * serialports[9] = {
 };
 uint16_t serial_baseaddr[9] = {0,0,0,0,0,0,0,0,0};
 bool serialMouseEmulated = false;
+
+// Names alone are not native identity. This query is effect-free and does not
+// certify UART state/backends or enable strict DOS registry capture.
+bool SERIAL_CheckpointDeviceIdentity(const DOS_Device *device,unsigned &port) {
+#if defined(OSFREE)
+    (void)device;(void)port;return false;
+#else
+    if(!device || typeid(*device)!=typeid(device_COM))return false;
+    const auto *wrapper=static_cast<const device_COM *>(device);
+    const auto *owner=wrapper->sclass;
+    unsigned found=9;
+    for(unsigned i=0;i<9;++i)if(serialports[i]==owner && owner) {
+        if(found!=9)return false;
+        found=i;
+    }
+    if(found==9 || owner->idnumber!=found || owner->mydosdevice!=device ||
+       !device->name || strcmp(device->name,serial_comname[found]))return false;
+    port=found;return true;
+#endif
+}
+
 
 static Bitu SERIAL_Read (Bitu port, Bitu iolen) {
     (void)iolen;//UNUSED
@@ -249,9 +272,19 @@ void CSerial::changeLineProperties() {
 	updatePortConfig(baudrate, LCR);
 }
 
+// The event ABI is a 16-bit backend event and a low-nibble port index.
+// Event-type policy belongs to each backend; do not truncate unknown high bits
+// or permit an absent/out-of-range port to alias another owner on restore.
+bool SERIAL_CheckpointEventValue(Bitu value) {
+    const Bitu port=value&0xf;
+    return value<=0xfffff && port<9 && serialports[port] &&
+        serialports[port]->idnumber==port &&
+        serialports[port]->checkpointEvent(uint16_t(value>>4));
+}
+
 static void Serial_EventHandler(Bitu val) {
 	Bitu serclassid=val&0xf;
-	if(serialports[serclassid])
+	if(serclassid<9 && serialports[serclassid])
 		serialports[serclassid]->handleEvent((uint16_t)(val>>4));
 }
 
@@ -1723,3 +1756,138 @@ void SERIAL_Init () {
 
 // save state support
 void *Serial_EventHandler_PIC_Event = (void*)((uintptr_t)Serial_EventHandler);
+
+// One ordered serial aggregate owns logical UART/backend installation. PIC owns
+// scheduled callbacks; DOS owns wrappers; neither replays UART setup on load.
+namespace {
+static bool SERIAL_PortInventory() {
+    for(unsigned i=0;i<9;++i)if(auto *port=serialports[i]){
+        if(port->idnumber!=i || !port->InstallationSuccessful ||
+           typeid(*port)!=typeid(CSerialDummy) || port->serialType!=SERIAL_TYPE_DUMMY ||
+           serial_baseaddr[i]>0xfff8 || port->irq>15)return false;
+        std::string backend;if(!port->checkpointBackend(backend))return false;
+    }
+    return true;
+}
+static bool SERIAL_LogicalPorts(std::string &bytes,bool capture,bool apply) {
+    if(!SERIAL_PortInventory())return false;
+    std::string output="SR01";size_t at=4;
+    if(!capture && (bytes.size()<4 || bytes.compare(0,4,"SR01")))return false;
+    std::string parts[9];
+    for(unsigned i=0;i<9;++i){
+        uint32_t length=0;
+        if(capture){
+            if(serialports[i] && !serialports[i]->checkpointPort(parts[i]))return false;
+            if(parts[i].size()>UINT32_MAX)return false;length=uint32_t(parts[i].size());
+            for(unsigned j=0;j<4;++j)output.push_back(char(length>>(8*j)));
+            output+=parts[i];
+        }else{
+            if(at>bytes.size() || bytes.size()-at<4)return false;
+            for(unsigned j=0;j<4;++j)length|=uint32_t(uint8_t(bytes[at++]))<<(8*j);
+            if(length>bytes.size()-at || bool(length)!=bool(serialports[i]))return false;
+            parts[i]=bytes.substr(at,length);at+=length;
+            if(serialports[i] && !serialports[i]->restoreCheckpointPort(parts[i],false))return false;
+        }
+    }
+    if(capture){bytes.swap(output);return true;}
+    if(at!=bytes.size())return false;
+    if(apply)for(unsigned i=0;i<9;++i)if(serialports[i])
+        if(!serialports[i]->restoreCheckpointPort(parts[i],true))
+            throw std::logic_error("serial aggregate admission lost during install");
+    return true;
+}
+class SerializeSerialPorts : public SerializeGlobalPOD {
+public:
+    SerializeSerialPorts():SerializeGlobalPOD("SerialPorts"){}
+    uint32_t fileSchema() const override {return 1;}
+    const char *fileStateRejection() const override {
+        // Exact resolved dummy-only aggregate; no host/network/modem transport.
+        // SR01 checks complete backend/core/latch state before mutation.
+        if(!SERIAL_PortInventory())return "serial_ports_backend_unsupported";
+        std::string bytes;
+        if(!SERIAL_LogicalPorts(bytes,true,false) || !SERIAL_LogicalPorts(bytes,false,false))
+            return "serial_ports_logical_state_rejected";
+        return "";
+    }
+    bool describeFileMachine(SaveState::FileMachineDescription &description) const override {
+        if(!SERIAL_PortInventory())return false;
+        SaveState::FileMachineDescription staged;
+        SaveState::FileMachineOwner aggregate;
+        aggregate.instance="serialports";aggregate.model="dosbox-x.serial-port-aggregate";
+        aggregate.model_schema=1;aggregate.hardware=false;
+        staged.owners.push_back(aggregate);
+        staged.bindings.push_back({"serialports","SerialPorts","","serialports",1});
+        for(unsigned i=0;i<9;++i)if(auto *port=serialports[i]){
+            SaveState::FileMachineOwner owner;
+            owner.instance="uart"+std::to_string(i);owner.model="dosbox-x.16550-dummy";
+            owner.model_schema=1;owner.hardware=true;
+            auto number=[&](const char *name,uint64_t value){
+                SaveState::FileMachineValue field;field.name=name;
+                field.type=SaveState::FileMachineValue::Type::unsigned_integer;field.number=value;
+                owner.configuration.push_back(field);
+            };
+            number("port_index",i);number("io_base",serial_baseaddr[i]);number("irq",port->irq);
+            // Multiplier is effective saved history (ST01), not a compatibility
+            // knob. It is installed from payload, never destination-equal gated.
+            staged.owners.push_back(owner);
+            staged.resources.push_back({owner.instance,"port",serial_baseaddr[i],8});
+            staged.resources.push_back({owner.instance,"irq",port->irq,1});
+            staged.links.push_back({"serialports","port"+std::to_string(i),owner.instance});
+            staged.bindings.push_back({owner.instance,"SerialPorts","port"+std::to_string(i),"serialports",1});
+        }
+        description.owners.insert(description.owners.end(),staged.owners.begin(),staged.owners.end());
+        description.resources.insert(description.resources.end(),staged.resources.begin(),staged.resources.end());
+        description.links.insert(description.links.end(),staged.links.begin(),staged.links.end());
+        description.bindings.insert(description.bindings.end(),staged.bindings.begin(),staged.bindings.end());
+        return true;
+    }
+    bool validateFileBytes(const std::string &bytes) const override {
+        auto staged=bytes;return SERIAL_LogicalPorts(staged,false,false);
+    }
+    void getFileBytes(std::ostream &out) override {
+        std::string bytes;if(!SERIAL_LogicalPorts(bytes,true,false)){out.setstate(std::ios::failbit);return;}
+        out.write(bytes.data(),bytes.size());
+    }
+    bool installFileBytes(const std::string &bytes) override {
+        auto staged=bytes;return SERIAL_LogicalPorts(staged,false,true);
+    }
+    std::unique_ptr<SaveState::FileInstallStage> prepareFileInstall(const std::string &bytes) override {
+        auto check=bytes;if(!SERIAL_LogicalPorts(check,false,false))return {};
+        struct Stage final : SaveState::FileInstallStage {
+            CSerial *ports[9]{};uint16_t bases[9]{};unsigned irqs[9]{};
+            std::function<bool()> commits[9];bool used=false;
+            bool commit() noexcept override {
+                if(used)return false;used=true;
+                // No inventory string construction after mutation. Validate all
+                // native topology identities before the first UART assignment.
+                for(unsigned i=0;i<9;++i){
+                    if(serialports[i]!=ports[i] || serial_baseaddr[i]!=bases[i])return false;
+                    if(ports[i] && (typeid(*ports[i])!=typeid(CSerialDummy) ||
+                       ports[i]->idnumber!=i || !ports[i]->InstallationSuccessful ||
+                       ports[i]->serialType!=SERIAL_TYPE_DUMMY || ports[i]->irq!=irqs[i]))return false;
+                }
+                for(unsigned i=0;i<9;++i)if(ports[i] && !commits[i]())return false;
+                return true;
+            }
+        };
+        auto stage=std::unique_ptr<Stage>(new Stage);size_t at=4;
+        for(unsigned i=0;i<9;++i){
+            stage->ports[i]=serialports[i];stage->bases[i]=serial_baseaddr[i];
+            uint32_t length=0;for(unsigned j=0;j<4;++j)length|=uint32_t(uint8_t(bytes[at++]))<<(8*j);
+            auto part=bytes.substr(at,length);at+=length;
+            if(stage->ports[i]){
+                stage->irqs[i]=stage->ports[i]->irq;
+                if(!stage->ports[i]->restoreCheckpointPort(part,false,&stage->commits[i]))return {};
+            }
+        }
+        return std::unique_ptr<SaveState::FileInstallStage>(stage.release());
+    }
+} serial_ports_state;
+}
+
+// Stable strict IO02 handler identities; no native pointers enter archive.
+void IO_CheckpointRegistry_src_hardware_serialport_serialport_cpp(std::vector<std::pair<IO_ReadHandler*,uint16_t>> &reads,
+        std::vector<std::pair<IO_WriteHandler*,uint16_t>> &writes) {
+    reads.push_back({SERIAL_Read,21});
+    writes.push_back({SERIAL_Write,23});
+}

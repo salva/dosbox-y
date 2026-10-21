@@ -1,3 +1,6 @@
+#include <vector>
+#include <utility>
+#include <unordered_map>
 /*
  *  Copyright (C) 2002-2021  The DOSBox Team
  *
@@ -830,12 +833,180 @@ void IO_PutCallout(IO_CalloutObject *obj) {
     obj->getcounter--;
 }
 
+// IO02 describes exact effective width/port routes, not allocation history.
+using IOReadRegistry=std::vector<std::pair<IO_ReadHandler*,uint16_t>>;
+using IOWriteRegistry=std::vector<std::pair<IO_WriteHandler*,uint16_t>>;
+extern void IO_CheckpointRegistry_src_hardware_adlib_cpp(IOReadRegistry&,IOWriteRegistry&);
+extern void IO_CheckpointRegistry_src_hardware_cmos_cpp(IOReadRegistry&,IOWriteRegistry&);
+extern void IO_CheckpointRegistry_src_hardware_dma_cpp(IOReadRegistry&,IOWriteRegistry&);
+extern void IO_CheckpointRegistry_src_hardware_ide_cpp(IOReadRegistry&,IOWriteRegistry&);
+extern void IO_CheckpointRegistry_src_hardware_iohandler_cpp(IOReadRegistry&,IOWriteRegistry&);
+extern void IO_CheckpointRegistry_src_hardware_joystick_cpp(IOReadRegistry&,IOWriteRegistry&);
+extern void IO_CheckpointRegistry_src_hardware_keyboard_cpp(IOReadRegistry&,IOWriteRegistry&);
+extern void IO_CheckpointRegistry_src_hardware_memory_cpp(IOReadRegistry&,IOWriteRegistry&);
+extern void IO_CheckpointRegistry_src_hardware_mpu401_cpp(IOReadRegistry&,IOWriteRegistry&);
+extern void IO_CheckpointRegistry_src_hardware_parport_parport_cpp(IOReadRegistry&,IOWriteRegistry&);
+extern void IO_CheckpointRegistry_src_hardware_pci_bus_cpp(IOReadRegistry&,IOWriteRegistry&);
+extern void IO_CheckpointRegistry_src_hardware_pic_cpp(IOReadRegistry&,IOWriteRegistry&);
+extern void IO_CheckpointRegistry_src_hardware_sblaster_cpp(IOReadRegistry&,IOWriteRegistry&);
+extern void IO_CheckpointRegistry_src_hardware_serialport_serialport_cpp(IOReadRegistry&,IOWriteRegistry&);
+extern void IO_CheckpointRegistry_src_hardware_timer_cpp(IOReadRegistry&,IOWriteRegistry&);
+extern void IO_CheckpointRegistry_src_hardware_vga_attr_cpp(IOReadRegistry&,IOWriteRegistry&);
+extern void IO_CheckpointRegistry_src_hardware_vga_crtc_cpp(IOReadRegistry&,IOWriteRegistry&);
+extern void IO_CheckpointRegistry_src_hardware_vga_dac_cpp(IOReadRegistry&,IOWriteRegistry&);
+extern void IO_CheckpointRegistry_src_hardware_vga_gfx_cpp(IOReadRegistry&,IOWriteRegistry&);
+extern void IO_CheckpointRegistry_src_hardware_vga_misc_cpp(IOReadRegistry&,IOWriteRegistry&);
+extern void IO_CheckpointRegistry_src_hardware_vga_seq_cpp(IOReadRegistry&,IOWriteRegistry&);
+extern void IO_CheckpointRegistry_src_hardware_vga_xga_cpp(IOReadRegistry&,IOWriteRegistry&);
+extern void IO_CheckpointRegistry_src_ints_bios_cpp(IOReadRegistry&,IOWriteRegistry&);
+struct IOCheckpointRoutes {
+    std::vector<IO_ReadHandler*> reads;
+    std::vector<IO_WriteHandler*> writes;
+    int delays[3]={};
+    bool consumed=false;
+    bool commit() noexcept {
+        if(consumed)return false;
+        consumed=true;
+        if(machine!=MCH_VGA || reads.size()!=3u*IO_MAX || writes.size()!=3u*IO_MAX)return false;
+        for(unsigned i=0;i<3;++i)if(io_delay_ns[i]!=delays[i])return false;
+        for(auto &pool:IO_callouts) {
+            if(pool.getcounter)return false;
+            for(auto &obj:pool)if(obj.alloc || obj.getcounter || obj.isInstalled())return false;
+        }
+        // No allocation, decoding, registration or port replay at commit.
+        for(unsigned width=0;width<3;++width)for(unsigned port=0;port<IO_MAX;++port) {
+            io_readhandlers[width][port]=reads[width*IO_MAX+port];
+            io_writehandlers[width][port]=writes[width*IO_MAX+port];
+        }
+        return true;
+    }
+};
+static bool IO_CheckpointBytes(std::string &bytes,bool encode,bool install,
+                               IOCheckpointRoutes *prepared=nullptr) {
+    if(machine!=MCH_VGA)return false;
+    for(auto &pool:IO_callouts) {
+        if(pool.getcounter)return false;
+        for(auto &obj:pool)if(obj.alloc || obj.getcounter || obj.isInstalled())return false;
+    }
+    IOReadRegistry reads;IOWriteRegistry writes;
+    IO_CheckpointRegistry_src_hardware_adlib_cpp(reads,writes);
+    IO_CheckpointRegistry_src_hardware_cmos_cpp(reads,writes);
+    IO_CheckpointRegistry_src_hardware_dma_cpp(reads,writes);
+    IO_CheckpointRegistry_src_hardware_ide_cpp(reads,writes);
+    IO_CheckpointRegistry_src_hardware_iohandler_cpp(reads,writes);
+    IO_CheckpointRegistry_src_hardware_joystick_cpp(reads,writes);
+    IO_CheckpointRegistry_src_hardware_keyboard_cpp(reads,writes);
+    IO_CheckpointRegistry_src_hardware_memory_cpp(reads,writes);
+    IO_CheckpointRegistry_src_hardware_mpu401_cpp(reads,writes);
+    IO_CheckpointRegistry_src_hardware_parport_parport_cpp(reads,writes);
+    IO_CheckpointRegistry_src_hardware_pci_bus_cpp(reads,writes);
+    IO_CheckpointRegistry_src_hardware_pic_cpp(reads,writes);
+    IO_CheckpointRegistry_src_hardware_sblaster_cpp(reads,writes);
+    IO_CheckpointRegistry_src_hardware_serialport_serialport_cpp(reads,writes);
+    IO_CheckpointRegistry_src_hardware_timer_cpp(reads,writes);
+    IO_CheckpointRegistry_src_hardware_vga_attr_cpp(reads,writes);
+    IO_CheckpointRegistry_src_hardware_vga_crtc_cpp(reads,writes);
+    IO_CheckpointRegistry_src_hardware_vga_dac_cpp(reads,writes);
+    IO_CheckpointRegistry_src_hardware_vga_gfx_cpp(reads,writes);
+    IO_CheckpointRegistry_src_hardware_vga_misc_cpp(reads,writes);
+    IO_CheckpointRegistry_src_hardware_vga_seq_cpp(reads,writes);
+    IO_CheckpointRegistry_src_hardware_vga_xga_cpp(reads,writes);
+    IO_CheckpointRegistry_src_ints_bios_cpp(reads,writes);
+    std::unordered_map<IO_ReadHandler*,uint16_t> read_ids;
+    std::unordered_map<IO_WriteHandler*,uint16_t> write_ids;
+    std::unordered_map<uint16_t,IO_ReadHandler*> read_owners;
+    std::unordered_map<uint16_t,IO_WriteHandler*> write_owners;
+    for(const auto &r:reads) {
+        if(!r.first || !r.second || !read_ids.emplace(r.first,r.second).second ||
+           !read_owners.emplace(r.second,r.first).second)return false;
+    }
+    for(const auto &w:writes) {
+        if(!w.first || !w.second || !write_ids.emplace(w.first,w.second).second ||
+           !write_owners.emplace(w.second,w.first).second)return false;
+    }
+    std::string output="IO02";size_t at=4;
+    if(!encode && (bytes.size()!=16+3u*IO_MAX*4u || bytes.compare(0,4,"IO02")))return false;
+    const auto word=[&](uint32_t value,unsigned count) {
+        if(encode){for(unsigned j=0;j<count;++j)output.push_back(char(value>>(8*j)));return true;}
+        uint32_t found=0;for(unsigned j=0;j<count;++j)found|=uint32_t(uint8_t(bytes[at++]))<<(8*j);
+        return found==value;
+    };
+    for(unsigned width=0;width<3;++width)if(io_delay_ns[width]<0 || !word(uint32_t(io_delay_ns[width]),4))return false;
+    // Decode to native temporary arrays completely before mutating live routes.
+    std::vector<IO_ReadHandler*> staged_read;
+    std::vector<IO_WriteHandler*> staged_write;
+    if(!encode){staged_read.reserve(3u*IO_MAX);staged_write.reserve(3u*IO_MAX);}
+    for(unsigned width=0;width<3;++width)for(unsigned port=0;port<IO_MAX;++port) {
+        if(encode) {
+            const auto r=read_ids.find(io_readhandlers[width][port]);
+            const auto w=write_ids.find(io_writehandlers[width][port]);
+            if(r==read_ids.end() || w==write_ids.end() || !word(r->second,2) || !word(w->second,2))return false;
+        } else {
+            uint16_t rid=uint8_t(bytes[at])|(uint16_t(uint8_t(bytes[at+1]))<<8);at+=2;
+            uint16_t wid=uint8_t(bytes[at])|(uint16_t(uint8_t(bytes[at+1]))<<8);at+=2;
+            const auto r=read_owners.find(rid);const auto w=write_owners.find(wid);
+            if(r==read_owners.end() || w==write_owners.end())return false;
+            staged_read.push_back(r->second);staged_write.push_back(w->second);
+        }
+    }
+    if(encode){bytes.swap(output);return true;}
+    IOCheckpointRoutes routes;
+    routes.reads.swap(staged_read);routes.writes.swap(staged_write);
+    for(unsigned i=0;i<3;++i)routes.delays[i]=io_delay_ns[i];
+    if(prepared){*prepared=std::move(routes);return true;}
+    return !install || routes.commit();
+}
+
 //save state support
 namespace
 {
 class SerializeIO : public SerializeGlobalPOD
 {
 public:
+    uint32_t fileSchema() const override {return 2;} // IO02 effective width/port map
+    bool resolvedProfile() const {
+        return machine==MCH_VGA && io_delay_ns[0]>=0 && io_delay_ns[1]>=0 && io_delay_ns[2]>=0;
+    }
+    const char *fileStateRejection() const override {
+        if(!resolvedProfile())return "io_delay_profile_mismatch";
+        std::string bytes;
+        return IO_CheckpointBytes(bytes,true,false) && IO_CheckpointBytes(bytes,false,false)?"":"io_effective_routes_rejected";
+    }
+    bool describeFileMachine(SaveState::FileMachineDescription &description) const override {
+        if(!resolvedProfile())return false;
+        SaveState::FileMachineOwner owner;
+        owner.instance="io0";owner.model="dosbox-x.port-dispatch";owner.model_schema=2;owner.hardware=false;
+        for(unsigned i=0;i<3;++i) {
+            SaveState::FileMachineValue value;value.name="delay_ns_"+std::to_string(8u<<i);
+            value.type=SaveState::FileMachineValue::Type::unsigned_integer;value.number=io_delay_ns[i];
+            owner.configuration.push_back(value);
+        }
+        description.owners.push_back(std::move(owner));
+        description.links.push_back({"io0","processor","cpu0"});
+        description.bindings.push_back({"io0","IO handler","","io0",2});
+        return true;
+    }
+    void getFileBytes(std::ostream &out) override {
+        std::string bytes;if(!IO_CheckpointBytes(bytes,true,false)){out.setstate(std::ios::failbit);return;}
+        out.write(bytes.data(),bytes.size());
+    }
+    bool validateFileBytes(const std::string &bytes) const override {
+        auto staged=bytes;return IO_CheckpointBytes(staged,false,false);
+    }
+    bool installFileBytes(const std::string &bytes) override {
+        auto staged=bytes;return IO_CheckpointBytes(staged,false,true);
+    }
+    std::unique_ptr<SaveState::FileInstallStage> prepareFileInstall(const std::string &bytes) override {
+        struct Stage final : SaveState::FileInstallStage {
+            IOCheckpointRoutes routes;
+            bool commit() override {return routes.commit();}
+        };
+        std::unique_ptr<Stage> stage(new Stage);
+        auto input=bytes;
+        if(!IO_CheckpointBytes(input,false,false,&stage->routes))return {};
+        return std::unique_ptr<SaveState::FileInstallStage>(stage.release());
+    }
+
     SerializeIO() : SerializeGlobalPOD("IO handler")
     {
         //io_writehandlers -> quasi constant
@@ -844,4 +1015,15 @@ public:
         //registerPOD(iof_queue.used); registerPOD(iof_queue.entries);
     }
 } dummy;
+}
+
+// Stable strict IO02 handler identities; no native pointers enter archive.
+void IO_CheckpointRegistry_src_hardware_iohandler_cpp(std::vector<std::pair<IO_ReadHandler*,uint16_t>> &reads,
+        std::vector<std::pair<IO_WriteHandler*,uint16_t>> &writes) {
+    reads.push_back({IO_ReadSlowPath,6});
+    writes.push_back({IO_WriteSlowPath,7});
+    reads.push_back({IO_ReadDefault,7});
+    reads.push_back({IO_ReadBlocked,8});
+    writes.push_back({IO_WriteDefault,8});
+    writes.push_back({IO_WriteBlocked,9});
 }

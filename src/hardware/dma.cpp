@@ -1,3 +1,7 @@
+#include <array>
+#include <functional>
+#include <vector>
+#include <utility>
 /*
  *  Copyright (C) 2002-2021  The DOSBox Team
  *
@@ -17,6 +21,7 @@
  */
 
 #include <assert.h>
+#include <vector>
 #include <string.h>
 #include "dosbox.h"
 #include "logging.h"
@@ -686,6 +691,74 @@ void DMA_Destroy(Section* /*sec*/) {
 	DMA_FreeControllers();
 }
 
+// Shared reset-time installer; route ownership remains in controller IO handles.
+static void DMA_InstallControllerRoutes() {
+
+	for (uint16_t i=0;i<0x10;i++) {
+		Bitu mask = IO_MB;
+		if (i < 8) mask |= IO_MW;
+
+		if (enable_1st_dma) {
+			/* install handler for first DMA controller ports */
+			DmaControllers[0]->DMA_WriteHandler[i].Install(IS_PC98_ARCH ? ((i * 2u) + 1u) : i,DMA_Write_Port,mask);
+			DmaControllers[0]->DMA_ReadHandler[i].Install(IS_PC98_ARCH ? ((i * 2u) + 1u) : i,DMA_Read_Port,mask);
+		}
+		if (enable_2nd_dma) {
+            assert(!IS_PC98_ARCH);
+			/* install handler for second DMA controller ports */
+			DmaControllers[1]->DMA_WriteHandler[i].Install(0xc0u+i*2u,DMA_Write_Port,mask);
+			DmaControllers[1]->DMA_ReadHandler[i].Install(0xc0u+i*2u,DMA_Read_Port,mask);
+		}
+	}
+
+	if (enable_1st_dma) {
+        if (IS_PC98_ARCH) {
+            /* install handlers for ports 0x21-0x29 odd */
+            for (uint16_t i=0;i < 5;i++) {
+                DmaControllers[0]->DMA_WriteHandler[0x10+i].Install(0x21+(i*2u),DMA_Write_Port,IO_MB,1);
+                DmaControllers[0]->DMA_ReadHandler[0x10+i].Install(0x21+(i*2u),DMA_Read_Port,IO_MB,1);
+            }
+        }
+        else {
+            /* install handlers for ports 0x81-0x83 (on the first DMA controller) */
+            DmaControllers[0]->DMA_WriteHandler[0x10].Install(0x80,DMA_Write_Port,IO_MB,8);
+            DmaControllers[0]->DMA_ReadHandler[0x10].Install(0x80,DMA_Read_Port,IO_MB,8);
+        }
+	}
+
+	if (enable_2nd_dma) {
+        assert(!IS_PC98_ARCH);
+        /* install handlers for ports 0x81-0x83 (on the second DMA controller) */
+		DmaControllers[1]->DMA_WriteHandler[0x10].Install(0x88,DMA_Write_Port,IO_MB,8);
+		DmaControllers[1]->DMA_ReadHandler[0x10].Install(0x88,DMA_Read_Port,IO_MB,8);
+	}
+
+}
+
+// Check the actual dispatch inventory without repairing or reinstalling it.
+// Scoped IBM routes only: PC98 requires its separate bank-register contract.
+static bool DMA_FileRoutesValid() {
+    if(IS_PC98_ARCH||machine==MCH_PCJR)return false;
+    if(bool(DmaControllers[0])!=enable_1st_dma||
+       bool(DmaControllers[1])!=enable_2nd_dma)return false;
+    for(unsigned i=0;i<2;++i){
+        if(!DmaControllers[i])continue;
+        for(unsigned j=0;j<16;++j){
+            const unsigned port=i?0xc0+j*2:j;
+            if(io_readhandlers[0][port]!=DMA_Read_Port||
+               io_writehandlers[0][port]!=DMA_Write_Port)return false;
+            if(j<8&&(io_readhandlers[1][port]!=DMA_Read_Port||
+                       io_writehandlers[1][port]!=DMA_Write_Port))return false;
+        }
+        for(unsigned j=0;j<8;++j){
+            const unsigned port=0x80+i*8+j;
+            if(io_readhandlers[0][port]!=DMA_Read_Port||
+               io_writehandlers[0][port]!=DMA_Write_Port)return false;
+        }
+    }
+    return true;
+}
+
 void DMA_Reset(Section* /*sec*/) {
 	uint16_t i;
 
@@ -738,44 +811,7 @@ void DMA_Reset(Section* /*sec*/) {
 	else
 		DmaControllers[1] = NULL;
 
-	for (i=0;i<0x10;i++) {
-		Bitu mask = IO_MB;
-		if (i < 8) mask |= IO_MW;
-
-		if (enable_1st_dma) {
-			/* install handler for first DMA controller ports */
-			DmaControllers[0]->DMA_WriteHandler[i].Install(IS_PC98_ARCH ? ((i * 2u) + 1u) : i,DMA_Write_Port,mask);
-			DmaControllers[0]->DMA_ReadHandler[i].Install(IS_PC98_ARCH ? ((i * 2u) + 1u) : i,DMA_Read_Port,mask);
-		}
-		if (enable_2nd_dma) {
-            assert(!IS_PC98_ARCH);
-			/* install handler for second DMA controller ports */
-			DmaControllers[1]->DMA_WriteHandler[i].Install(0xc0u+i*2u,DMA_Write_Port,mask);
-			DmaControllers[1]->DMA_ReadHandler[i].Install(0xc0u+i*2u,DMA_Read_Port,mask);
-		}
-	}
-
-	if (enable_1st_dma) {
-        if (IS_PC98_ARCH) {
-            /* install handlers for ports 0x21-0x29 odd */
-            for (i=0;i < 5;i++) {
-                DmaControllers[0]->DMA_WriteHandler[0x10+i].Install(0x21+(i*2u),DMA_Write_Port,IO_MB,1);
-                DmaControllers[0]->DMA_ReadHandler[0x10+i].Install(0x21+(i*2u),DMA_Read_Port,IO_MB,1);
-            }
-        }
-        else {
-            /* install handlers for ports 0x81-0x83 (on the first DMA controller) */
-            DmaControllers[0]->DMA_WriteHandler[0x10].Install(0x80,DMA_Write_Port,IO_MB,8);
-            DmaControllers[0]->DMA_ReadHandler[0x10].Install(0x80,DMA_Read_Port,IO_MB,8);
-        }
-	}
-
-	if (enable_2nd_dma) {
-        assert(!IS_PC98_ARCH);
-        /* install handlers for ports 0x81-0x83 (on the second DMA controller) */
-		DmaControllers[1]->DMA_WriteHandler[0x10].Install(0x88,DMA_Write_Port,IO_MB,8);
-		DmaControllers[1]->DMA_ReadHandler[0x10].Install(0x88,DMA_Read_Port,IO_MB,8);
-	}
+    DMA_InstallControllerRoutes();
 
 	/* FIXME: This should be in a separate EMS board init */
 	for (i=0;i < LINK_START;i++) ems_board_mapping[i] = i;
@@ -823,7 +859,172 @@ uint8_t POD_State_Find_DMA_Callback( Bitu addr )
 
 Bitu POD_State_Index_DMA_Callback( uint8_t index )
 {
-	return (Bitu) dma_state_callback_table[index];
+	if (index >= sizeof(dma_state_callback_table) / sizeof(dma_state_callback_table[0]))
+        return 0;
+    return (Bitu) dma_state_callback_table[index];
+}
+
+// Logical channel record, separate from controller registers/EMS mapping.
+// Destination width policy and callback registry are never imported pointers.
+bool DmaChannel::LogicalBytes(std::string &bytes,bool install,bool encode) {
+    auto next=*this;size_t at=4;bool ok=true;
+    if(encode)bytes="DM02";
+    else if(bytes.size()<4||bytes.compare(0,4,"DM02"))return false;
+    auto field=[&](auto &value,unsigned width,uint64_t max){
+        uint64_t n=encode?uint64_t(value):0;
+        if(encode){for(unsigned j=0;j<width;++j)bytes.push_back(char(n>>(8*j)));}
+        else {if(at+width>bytes.size()){ok=false;return;}
+            for(unsigned j=0;j<width;++j)n|=uint64_t(static_cast<unsigned char>(bytes[at+j]))<<(8*j);at+=width;}
+        if(n>max)ok=false;
+        if(!encode)value=static_cast<typename std::remove_reference<decltype(value)>::type>(n);
+    };
+    field(next.channum,1,7);field(next.DMA16,1,1);field(next.DMA16_PAGESHIFT,1,1);
+    field(next.DMA16_ADDRMASK,4,UINT32_MAX);
+    if(next.channum!=channum||next.DMA16!=DMA16||next.DMA16_PAGESHIFT!=DMA16_PAGESHIFT||
+       next.DMA16_ADDRMASK!=DMA16_ADDRMASK)return false;
+    field(next.pagebase,4,UINT32_MAX);field(next.pagenum,1,255);
+    if(next.pagebase!=(uint32_t(next.pagenum>>next.DMA16_PAGESHIFT)<<(16+next.DMA16_PAGESHIFT)))return false;
+    field(next.baseaddr,2,65535);field(next.curraddr,4,UINT32_MAX);
+    field(next.basecnt,2,65535);field(next.currcnt,2,65535);
+    field(next.transfer_mode,1,3);field(next.masked_by,1,3);
+    field(next.increment,1,1);field(next.autoinit,1,1);field(next.masked,1,1);
+    field(next.tcount,1,1);field(next.request,1,1);
+    field(next.page_bank_increment_wraparound,1,255);
+    if(next.page_bank_increment_wraparound!=0&&next.page_bank_increment_wraparound!=15&&
+       next.page_bank_increment_wraparound!=240&&next.page_bank_increment_wraparound!=255)return false;
+    uint8_t cb=0;
+    if(encode){cb=POD_State_Find_DMA_Callback(Bitu(callback));if(cb==255)return false;}
+    field(cb,1,5);
+    // Callback context is logical guest state too: SB callbacks use this
+    // card index, so preserving a fresh destination value misroutes dispatch.
+    field(next.userData,8,UINT64_MAX);
+    if((cb==2 || cb==3 || cb==4) && next.userData>1)return false;
+    if(!ok||(!encode&&at!=bytes.size()))return false;
+    if(!encode)next.callback=(DMA_CallBack)dma_state_callback_table[cb];
+    if(install&&!encode)*this=next;
+    return true;
+}
+
+// Controller cursor and all four channels form one staged logical unit.
+// IO handles stay destination-owned; no port installation or callbacks run.
+bool DmaController::LogicalBytes(std::string &bytes,bool install,bool encode) {
+    if(ctrlnum>1)return false;
+    for(unsigned j=0;j<4;++j)if(!DmaChannels[j]||
+        DmaChannels[j]->channum!=ctrlnum*4+j)return false;
+    DmaChannel staged[4]={*DmaChannels[0],*DmaChannels[1],*DmaChannels[2],*DmaChannels[3]};
+    size_t at=6;bool cursor=flipflop;
+    if(encode){bytes="DR01";bytes.push_back(char(ctrlnum));bytes.push_back(char(cursor));}
+    else {
+        if(bytes.size()<6||bytes.compare(0,4,"DR01")||
+           uint8_t(bytes[4])!=ctrlnum||uint8_t(bytes[5])>1)return false;
+        cursor=bytes[5]!=0;
+    }
+    for(unsigned j=0;j<4;++j){
+        std::string channel;
+        if(encode){
+            if(!staged[j].LogicalBytes(channel,false,true)||channel.size()>65535)return false;
+            bytes.push_back(char(channel.size()));bytes.push_back(char(channel.size()>>8));
+            bytes+=channel;
+        } else {
+            if(bytes.size()-at<2)return false;
+            size_t n=uint8_t(bytes[at])|(size_t(uint8_t(bytes[at+1]))<<8);at+=2;
+            if(n>bytes.size()-at)return false;
+            channel=bytes.substr(at,n);at+=n;
+            if(!staged[j].LogicalBytes(channel,true,false))return false;
+        }
+    }
+    if(!encode&&at!=bytes.size())return false;
+    if(install&&!encode){
+        for(unsigned j=0;j<4;++j)*DmaChannels[j]=staged[j];
+        flipflop=cursor;
+    }
+    return true;
+}
+
+// Whole DMA data owner. Policy and installed controller inventory are
+// destination requirements. Decode/allocate everything before fixed commit.
+bool DMA_LogicalBytes(std::string &bytes,bool install,bool encode,
+                                  std::function<bool()> *prepared) {
+    std::string out="DA01";size_t at=4;bool ok=true;
+    if(!encode&&(bytes.size()<4||bytes.compare(0,4,"DA01")))return false;
+    auto field=[&](uint32_t &n,unsigned width){
+        if(encode){for(unsigned j=0;j<width;++j)out.push_back(char(n>>(8*j)));}
+        else {n=0;if(at>bytes.size()||width>bytes.size()-at){ok=false;return;}
+            for(unsigned j=0;j<width;++j)n|=uint32_t(uint8_t(bytes[at++]))<<(8*j);}
+    };
+    const uint32_t policy[]={uint32_t(enable_dma_extra_page_registers),
+        uint32_t(dma_page_register_writeonly),uint32_t(enable_1st_dma),
+        uint32_t(enable_2nd_dma),uint32_t(allow_decrement_mode),uint32_t(isadma128k+1)};
+    for(auto expected:policy){auto n=expected;field(n,1);if(n!=expected)return false;}
+    uint32_t wrapping=dma_wrapping;field(wrapping,4);
+    unsigned char extra[16];uint32_t mapping[LINK_START];
+    for(unsigned j=0;j<16;++j){uint32_t n=dma_extra_page_registers[j];field(n,1);extra[j]=uint8_t(n);}
+    for(unsigned j=0;j<LINK_START;++j){mapping[j]=ems_board_mapping[j];field(mapping[j],4);}
+    // DM01 staging uses only plain channel data, never controller IO handles.
+    std::vector<DmaChannel> channels;channels.reserve(8);
+    bool cursors[2]={false,false};
+    for(unsigned i=0;i<2;++i){
+        uint32_t present=DmaControllers[i]?1:0,n=present;field(n,1);
+        if(n!=present)return false;
+        if(!present)continue;
+        auto &controller=*DmaControllers[i];
+        if(controller.ctrlnum!=i)return false;
+        uint32_t cursor=controller.flipflop;field(cursor,1);if(cursor>1)return false;
+        cursors[i]=cursor!=0;
+        for(unsigned j=0;j<4;++j){
+            auto *channel=controller.DmaChannels[j];
+            if(!channel||channel->channum!=i*4+j)return false;
+            channels.push_back(*channel);std::string record;
+            uint32_t length=0;
+            if(encode){if(!channel->LogicalBytes(record,false,true))return false;length=record.size();}
+            field(length,2);
+            if(encode)out+=record;
+            else {
+                if(!ok||at>bytes.size()||length>bytes.size()-at)return false;
+                record=bytes.substr(at,length);at+=length;
+                if(!channels.back().LogicalBytes(record,true,false))return false;
+            }
+        }
+    }
+    if(!ok||(!encode&&at!=bytes.size()))return false;
+    if(encode){bytes.swap(out);return true;}
+    if(install || prepared){
+        std::array<DmaController*,2> controllers{{DmaControllers[0],DmaControllers[1]}};
+        std::array<DmaChannel*,8> bindings{};
+        std::array<DMA_CallBack,8> callbacks{};
+        for(unsigned i=0;i<2;++i)if(controllers[i])for(unsigned j=0;j<4;++j){
+            bindings[i*4+j]=controllers[i]->DmaChannels[j];
+            callbacks[i*4+j]=bindings[i*4+j]->callback;
+        }
+        auto commit=[=](){
+            const uint32_t current[]={uint32_t(enable_dma_extra_page_registers),
+                uint32_t(dma_page_register_writeonly),uint32_t(enable_1st_dma),
+                uint32_t(enable_2nd_dma),uint32_t(allow_decrement_mode),uint32_t(isadma128k+1)};
+            for(unsigned i=0;i<6;++i)if(current[i]!=policy[i])return false;
+            for(unsigned i=0;i<2;++i){
+                if(DmaControllers[i]!=controllers[i])return false;
+                if(controllers[i])for(unsigned j=0;j<4;++j){
+                    auto *p=controllers[i]->DmaChannels[j];
+                    if(p!=bindings[i*4+j] || p->callback!=callbacks[i*4+j])return false;
+                }
+            }
+            size_t k=0;
+            for(unsigned i=0;i<2;++i)if(controllers[i]){
+                for(unsigned j=0;j<4;++j)*bindings[i*4+j]=channels[k++];
+                controllers[i]->flipflop=cursors[i];
+            }
+            dma_wrapping=wrapping;
+            std::copy(extra,extra+16,dma_extra_page_registers);
+            std::copy(mapping,mapping+LINK_START,ems_board_mapping);
+            return true;
+        };
+        if(prepared)*prepared=std::move(commit);else return commit();
+    }
+    return true;
+}
+
+bool DMA_LogicalBytes(std::string &bytes,bool install,bool encode) {
+    return DMA_LogicalBytes(bytes,install,encode,nullptr);
 }
 
 void DmaChannel::SaveState( std::ostream& stream )
@@ -832,6 +1033,10 @@ void DmaChannel::SaveState( std::ostream& stream )
 
 
 	dma_callback = POD_State_Find_DMA_Callback( (Bitu) (callback) );
+    if (dma_callback == 0xff) {
+        stream.setstate(std::ios::failbit);
+        return;
+    }
 
 	//******************************************
 	//******************************************
@@ -863,10 +1068,7 @@ void DmaChannel::SaveState( std::ostream& stream )
 
 void DmaChannel::LoadState( std::istream& stream )
 {
-	uint8_t dma_callback;
-
-
-	dma_callback = POD_State_Find_DMA_Callback( (Bitu) (callback) );
+	uint8_t dma_callback = 0xff;
 
 	//******************************************
 	//******************************************
@@ -896,7 +1098,14 @@ void DmaChannel::LoadState( std::istream& stream )
 	READ_POD( &dma_callback, dma_callback );
 
 
-	callback = (DMA_CallBack) POD_State_Index_DMA_Callback( dma_callback );
+    // Null (index 0) is valid; unknown indices are not null callbacks.
+    // Do not install any callback from an incomplete/corrupt component.
+    if (!stream || dma_callback >=
+            sizeof(dma_state_callback_table) / sizeof(dma_state_callback_table[0])) {
+        stream.setstate(std::ios::failbit);
+        return;
+    }
+    callback = (DMA_CallBack) POD_State_Index_DMA_Callback(dma_callback);
 }
 
 
@@ -931,6 +1140,76 @@ namespace
 	public:
 		SerializeDMA() : SerializeGlobalPOD("DMA")
 		{}
+
+        bool describeFileMachine(SaveState::FileMachineDescription &description) const override {
+            // Bounded IBM pair. Native handlers must already be installed; this
+            // description never repairs dispatch or certifies runtime payloads.
+            if(machine!=MCH_VGA || !DMA_FileRoutesValid() ||
+               !enable_1st_dma || !enable_2nd_dma)return false;
+            SaveState::FileMachineOwner owner;
+            owner.instance="dma0";owner.model="dosbox-x.at-8237-pair";
+            owner.model_schema=1;owner.hardware=true;
+            auto number=[&](const char *name,uint64_t value) {
+                SaveState::FileMachineValue v;v.name=name;
+                v.type=SaveState::FileMachineValue::Type::unsigned_integer;
+                v.number=value;owner.configuration.push_back(v);
+            };
+            number("extra_page_registers",enable_dma_extra_page_registers);
+            number("page_register_writeonly",dma_page_register_writeonly);
+            number("allow_decrement",allow_decrement_mode);
+            number("isa_dma_128k_policy",isadma128k+1);
+            number("primary_enabled",enable_1st_dma);
+            number("secondary_enabled",enable_2nd_dma);
+            description.owners.push_back(std::move(owner));
+            description.resources.push_back({"dma0","port",0,16});
+            description.resources.push_back({"dma0","port",0x80,16});
+            for(unsigned port=0xc0;port<=0xde;port+=2)
+                description.resources.push_back({"dma0","port",port,1});
+            description.links.push_back({"dma0","memory","memory0"});
+            // DM02 is a single bounded record; controller/channel fields and
+            // mapping policy are installed solely by DMA, not fake subrecords.
+            description.bindings.push_back({"dma0","DMA","","dma0",2});
+            return true;
+        }
+        uint32_t fileSchema() const override {return 2;}
+        const char *fileStateRejection() const override {
+            // Only the selected VGA AT pair with its actual native routes.
+            // Callback identities/policies/mapping remain codec prerequisites.
+            if(machine!=MCH_VGA || !enable_1st_dma || !enable_2nd_dma ||
+               !DMA_FileRoutesValid())return "dma_runtime_routes_rejected";
+            std::string bytes;
+            if(!DMA_LogicalBytes(bytes,false,true) || !DMA_LogicalBytes(bytes,false,false))
+                return "dma_logical_state_rejected";
+            return "";
+        }
+        bool validateFileBytes(const std::string &bytes) const override {
+            if(!DMA_FileRoutesValid())return false;
+            auto copy=bytes;return DMA_LogicalBytes(copy,false,false);
+        }
+        void getFileBytes(std::ostream &stream) override {
+            std::string bytes;
+            if(!DMA_FileRoutesValid()||!DMA_LogicalBytes(bytes,false,true)){
+                stream.setstate(std::ios::failbit);return;
+            }
+            stream.write(bytes.data(),bytes.size());
+        }
+        bool installFileBytes(const std::string &bytes) override {
+            if(!DMA_FileRoutesValid())return false;
+            auto copy=bytes;return DMA_LogicalBytes(copy,true,false);
+        }
+        std::unique_ptr<SaveState::FileInstallStage> prepareFileInstall(const std::string &bytes) override {
+            if(!DMA_FileRoutesValid())return {};
+            struct Stage final : SaveState::FileInstallStage {
+                std::function<bool()> apply;bool used=false;
+                bool commit() noexcept override {
+                    if(used)return false;used=true;
+                    return DMA_FileRoutesValid() && apply();
+                }
+            };
+            auto stage=std::unique_ptr<Stage>(new Stage);auto copy=bytes;
+            if(!DMA_LogicalBytes(copy,false,false,&stage->apply))return {};
+            return std::unique_ptr<SaveState::FileInstallStage>(stage.release());
+        }
 
 	private:
 		void getBytes(std::ostream& stream) override
@@ -975,4 +1254,11 @@ namespace
 			READ_POD( &ems_board_mapping, ems_board_mapping );
 		}
 	} dummy;
+}
+
+// Stable strict IO02 handler identities; no native pointers enter archive.
+void IO_CheckpointRegistry_src_hardware_dma_cpp(std::vector<std::pair<IO_ReadHandler*,uint16_t>> &reads,
+        std::vector<std::pair<IO_WriteHandler*,uint16_t>> &writes) {
+    reads.push_back({DMA_Read_Port,3});
+    writes.push_back({DMA_Write_Port,4});
 }

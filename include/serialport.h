@@ -20,6 +20,13 @@
 #ifndef DOSBOX_SERIALPORT_H
 #define DOSBOX_SERIALPORT_H
 
+#include <string>
+#include <functional>
+#include <array>
+#include <cmath>
+#include <cstring>
+#include <limits>
+#include <stdexcept>
 #include "inout.h"
 #include "programs.h"
 
@@ -49,6 +56,33 @@ public:
 			data = NULL;
 		}
 	}
+    // Logical FIFO order, independent of allocation/ring position. Empty reads
+    // return the retained head byte, so that byte is state even when used==0.
+    bool checkpoint(std::string &out) const {
+        if(!size || size>maxsize || size>255 || pos>=size || used>size)return false;
+        std::string bytes("SF01",4);
+        bytes.push_back(char(size));bytes.push_back(char(used));
+        const Bitu count=used?used:1;
+        for(Bitu i=0;i<count;++i)bytes.push_back(char(data[(pos+i)%size]));
+        out.swap(bytes);return true;
+    }
+    bool restoreCheckpoint(const std::string &bytes,bool apply,std::function<bool()> *prepared=nullptr) {
+        if(bytes.size()<7 || bytes.compare(0,4,"SF01"))return false;
+        const Bitu saved_size=uint8_t(bytes[4]),saved_used=uint8_t(bytes[5]);
+        if(!saved_size || saved_size>maxsize || saved_used>saved_size ||
+           bytes.size()!=6+(saved_used?saved_used:1))return false;
+        if(!apply && !prepared)return true;
+        std::array<uint8_t,255> staged{};
+        for(Bitu i=0;i<(saved_used?saved_used:1);++i)staged[i]=uint8_t(bytes[6+i]);
+        auto *binding=data;const auto capacity=maxsize;
+        auto commit=[=](){
+            if(data!=binding || maxsize!=capacity)return false;
+            for(Bitu i=0;i<(saved_used?saved_used:1);++i)data[i]=staged[i];
+            size=saved_size;used=saved_used;pos=0;return true;
+        };
+        if(prepared)*prepared=std::move(commit);else return commit();
+        return true;
+    }
 	INLINE Bitu getFree(void) {
 		return size-used;
 	}
@@ -164,6 +198,39 @@ public:
 	void removeEvent(uint16_t type);
 	void handleEvent(uint16_t type);
 	virtual void handleUpperEvent(uint16_t type)=0;
+    // Backend-owned logical contribution. Unsupported backends refuse; common
+    // UART state alone is never a complete serial port checkpoint.
+    virtual bool checkpointBackend(std::string &) const {return false;}
+    virtual bool restoreCheckpointBackend(const std::string &,bool) {return false;}
+    virtual bool prepareCheckpointBackend(const std::string &,std::function<bool()> &) {return false;}
+    bool checkpointPort(std::string &out) const {
+        std::string core,backend;
+        if(!checkpointCore(core) || !checkpointBackend(backend) ||
+           core.size()>UINT32_MAX)return false;
+        std::string bytes("SP01",4);
+        for(unsigned i=0;i<4;++i)bytes.push_back(char(uint32_t(core.size())>>(8*i)));
+        bytes+=core;bytes+=backend;out.swap(bytes);return true;
+    }
+    bool restoreCheckpointPort(const std::string &bytes,bool apply,std::function<bool()> *prepared=nullptr) {
+        if(bytes.size()<8 || bytes.compare(0,4,"SP01"))return false;
+        uint32_t size=0;
+        for(unsigned i=0;i<4;++i)size|=uint32_t(uint8_t(bytes[4+i]))<<(8*i);
+        if(size>bytes.size()-8)return false;
+        const auto core=bytes.substr(8,size),backend=bytes.substr(8+size);
+        if(!restoreCheckpointCore(core,false) ||
+           !restoreCheckpointBackend(backend,false))return false;
+        if(!apply && !prepared)return true;
+        std::function<bool()> core_commit,backend_commit;
+        if(!restoreCheckpointCore(core,false,&core_commit) ||
+           !prepareCheckpointBackend(backend,backend_commit))return false;
+        auto commit=[=](){
+            if(!core_commit())return false;
+            return backend_commit();
+        };
+        if(prepared)*prepared=std::move(commit);else return commit();
+        return true;
+    }
+
 	
 	// defines for event type
 #define SERIAL_TX_LOOPBACK_EVENT 0
@@ -177,6 +244,16 @@ public:
 #define SERIAL_RX_TIMEOUT_EVENT 7
 
 #define	SERIAL_BASE_EVENT_COUNT 7
+
+    // Upper-event namespace belongs to the backend, not the PIC codec.
+    virtual bool checkpointUpperEvent(uint16_t) const {return false;}
+    bool checkpointEvent(uint16_t event) const {
+        switch(event){
+        case SERIAL_TX_LOOPBACK_EVENT:case SERIAL_THR_LOOPBACK_EVENT:
+        case SERIAL_ERRMSG_EVENT:case SERIAL_RX_TIMEOUT_EVENT:return true;
+        default:return checkpointUpperEvent(event);
+        }
+    }
 
 #define COMNUMBER idnumber+1
 
@@ -422,6 +499,167 @@ private:
 	private:
 	MyFifo* txfifo;
 	MyFifo* errorfifo;
+public:
+    // Common UART core only: timing/events and backend state must be joined by
+    // the eventual strict owner before this can qualify a machine checkpoint.
+    bool checkpointCore(std::string &out) const {
+        std::string latches,queues,timing,diagnostics;
+        if(!checkpointLatches(latches) || !checkpointQueues(queues) || !checkpointTiming(timing) || !checkpointDiagnostics(diagnostics))return false;
+        std::string bytes("SC03",4);bytes+=diagnostics;bytes+=timing;bytes+=latches;bytes+=queues;
+        out.swap(bytes);return true;
+    }
+    bool restoreCheckpointCore(const std::string &bytes,bool apply,std::function<bool()> *prepared=nullptr) {
+        if(bytes.size()<104 || bytes.compare(0,4,"SC03"))return false;
+        const auto diagnostics=bytes.substr(4,53),timing=bytes.substr(57,16),
+            latches=bytes.substr(73,31),queues=bytes.substr(104);
+        if(!restoreCheckpointDiagnostics(diagnostics,false) || !restoreCheckpointTiming(timing,false) || !restoreCheckpointLatches(latches,false) ||
+           !restoreCheckpointQueues(queues,false))return false;
+        if(!apply && !prepared)return true;
+        std::function<bool()> commits[4];
+        if(!restoreCheckpointQueues(queues,false,&commits[0]) ||
+           !restoreCheckpointLatches(latches,false,&commits[1]) ||
+           !restoreCheckpointTiming(timing,false,&commits[2]) ||
+           !restoreCheckpointDiagnostics(diagnostics,false,&commits[3]))return false;
+        auto commit=[=](){
+            for(const auto &child:commits)if(!child())return false;
+            return true;
+        };
+        if(prepared)*prepared=std::move(commit);else return commit();
+        return true;
+    }
+    // These counters and the pending latch control whether a later error
+    // schedules a diagnostic event. Preserve history; do not emit a log now.
+    bool checkpointDiagnostics(std::string &out) const {
+        std::string bytes("SD01",4);bytes.push_back(errormsg_pending?1:0);
+        const Bitu counters[]={framingErrors,parityErrors,overrunErrors,
+            txOverrunErrors,overrunIF0,breakErrors};
+        for(auto value:counters)for(unsigned i=0;i<8;++i)
+            bytes.push_back(char(uint64_t(value)>>(8*i)));
+        out.swap(bytes);return true;
+    }
+    bool restoreCheckpointDiagnostics(const std::string &bytes,bool apply,std::function<bool()> *prepared=nullptr) {
+        if(bytes.size()!=53 || bytes.compare(0,4,"SD01") || uint8_t(bytes[4])>1)return false;
+        Bitu values[6];
+        for(unsigned n=0;n<6;++n){uint64_t value=0;
+            for(unsigned i=0;i<8;++i)value|=uint64_t(uint8_t(bytes[5+n*8+i]))<<(8*i);
+            if(value>uint64_t(std::numeric_limits<Bitu>::max()))return false;
+            values[n]=Bitu(value);
+        }
+        if(!apply && !prepared)return true;
+        const bool pending=bytes[4]!=0;
+        auto commit=[=](){
+            Bitu *counters[]={&framingErrors,&parityErrors,&overrunErrors,
+                &txOverrunErrors,&overrunIF0,&breakErrors};
+            for(unsigned n=0;n<6;++n)*counters[n]=values[n];
+            errormsg_pending=pending;return true;
+        };
+        if(prepared)*prepared=std::move(commit);else return commit();
+        return true;
+    }
+    // Preserve effective floating timing, not a recomputation via register I/O:
+    // baud_multiplier may be assigned after a backend initialized bytetime.
+    bool checkpointTiming(std::string &out) const {
+        static_assert(sizeof(float)==4 && sizeof(double)==8 &&
+            std::numeric_limits<float>::is_iec559 && std::numeric_limits<double>::is_iec559,
+            "UART timing codec requires IEEE binary32/binary64");
+        if(!std::isfinite(bytetime) || bytetime<0 ||
+           !std::isfinite(baud_multiplier) || baud_multiplier<=0)return false;
+        uint32_t ticks;uint64_t multiplier;
+        std::memcpy(&ticks,&bytetime,4);std::memcpy(&multiplier,&baud_multiplier,8);
+        std::string bytes("ST01",4);
+        for(unsigned i=0;i<4;++i)bytes.push_back(char(ticks>>(8*i)));
+        for(unsigned i=0;i<8;++i)bytes.push_back(char(multiplier>>(8*i)));
+        out.swap(bytes);return true;
+    }
+    bool restoreCheckpointTiming(const std::string &bytes,bool apply,std::function<bool()> *prepared=nullptr) {
+        if(bytes.size()!=16 || bytes.compare(0,4,"ST01"))return false;
+        uint32_t ticks=0;uint64_t multiplier=0;
+        for(unsigned i=0;i<4;++i)ticks|=uint32_t(uint8_t(bytes[4+i]))<<(8*i);
+        for(unsigned i=0;i<8;++i)multiplier|=uint64_t(uint8_t(bytes[8+i]))<<(8*i);
+        float next_time;double next_multiplier;
+        std::memcpy(&next_time,&ticks,4);std::memcpy(&next_multiplier,&multiplier,8);
+        if(!std::isfinite(next_time) || next_time<0 ||
+           !std::isfinite(next_multiplier) || next_multiplier<=0)return false;
+        auto commit=[=](){bytetime=next_time;baud_multiplier=next_multiplier;return true;};
+        if(prepared)*prepared=std::move(commit);else if(apply)return commit();
+        return true;
+    }
+    // Register/latch history is assigned directly, never replayed through I/O.
+    // Timing, PIC delivery and derived backend state remain separate owners.
+    bool checkpointLatches(std::string &out) const {
+        if(errors_in_fifo>16 || rx_interrupt_threshold>16)return false;
+        std::string bytes("SL01",4);
+        bytes.push_back(char(baud_divider));bytes.push_back(char(baud_divider>>8));
+        const uint8_t values[]={waiting_interrupts,IER,ISR,LCR,LSR,SPR,
+            loopback_data,FCR,uint8_t(errors_in_fifo),uint8_t(rx_interrupt_threshold)};
+        for(auto value:values)bytes.push_back(char(value));
+        const bool flags[]={irq_active,dtr,rts,op1,op2,loopback,
+            d_cts,d_dsr,d_ri,d_cd,cts,dsr,ri,cd,sync_guardtime};
+        for(bool flag:flags)bytes.push_back(flag?1:0);
+        out.swap(bytes);return true;
+    }
+    bool restoreCheckpointLatches(const std::string &bytes,bool apply,std::function<bool()> *prepared=nullptr) {
+        if(bytes.size()!=31 || bytes.compare(0,4,"SL01") ||
+           uint8_t(bytes[14])>16 || uint8_t(bytes[15])>16)return false;
+        for(size_t i=16;i<31;++i)if(uint8_t(bytes[i])>1)return false;
+        if(!apply && !prepared)return true;
+        const uint16_t divider=uint16_t(uint8_t(bytes[4]))|(uint16_t(uint8_t(bytes[5]))<<8);
+        std::array<uint8_t,10> values{};std::array<bool,15> bits{};
+        for(unsigned i=0;i<10;++i)values[i]=uint8_t(bytes[6+i]);
+        for(unsigned i=0;i<15;++i)bits[i]=bytes[16+i]!=0;
+        auto commit=[=](){
+            baud_divider=divider;
+            uint8_t *targets[]={&waiting_interrupts,&IER,&ISR,&LCR,&LSR,&SPR,&loopback_data,&FCR};
+            for(unsigned i=0;i<8;++i)*targets[i]=values[i];
+            errors_in_fifo=values[8];rx_interrupt_threshold=values[9];
+            bool *flags[]={&irq_active,&dtr,&rts,&op1,&op2,&loopback,
+                &d_cts,&d_dsr,&d_ri,&d_cd,&cts,&dsr,&ri,&cd,&sync_guardtime};
+            for(unsigned i=0;i<15;++i)*flags[i]=bits[i];
+            return true;
+        };
+        if(prepared)*prepared=std::move(commit);else return commit();
+        return true;
+    }
+    // Joined admission prevents a bad final queue from partially replacing RX/TX.
+    bool checkpointQueues(std::string &out) const {
+        if(!rxfifo || !txfifo || !errorfifo)return false;
+        std::string parts[3];
+        if(!rxfifo->checkpoint(parts[0]) || !txfifo->checkpoint(parts[1]) ||
+           !errorfifo->checkpoint(parts[2]))return false;
+        std::string bytes("SQ01",4);
+        for(const auto &part:parts){
+            if(part.size()>255)return false;
+            bytes.push_back(char(part.size()));bytes+=part;
+        }
+        out.swap(bytes);return true;
+    }
+    bool restoreCheckpointQueues(const std::string &bytes,bool apply,std::function<bool()> *prepared=nullptr) {
+        if(!rxfifo || !txfifo || !errorfifo || bytes.size()<4 ||
+           bytes.compare(0,4,"SQ01"))return false;
+        MyFifo *queues[]={rxfifo,txfifo,errorfifo};
+        std::string parts[3];size_t at=4;
+        for(unsigned i=0;i<3;++i){
+            if(at==bytes.size())return false;
+            const size_t length=uint8_t(bytes[at++]);
+            if(length>bytes.size()-at)return false;
+            parts[i]=bytes.substr(at,length);at+=length;
+            if(!queues[i]->restoreCheckpoint(parts[i],false))return false;
+        }
+        if(at!=bytes.size())return false;
+        if(apply || prepared){
+            std::function<bool()> commits[3];
+            for(unsigned i=0;i<3;++i)if(!queues[i]->restoreCheckpoint(parts[i],false,&commits[i]))return false;
+            auto commit=[=](){
+                if(rxfifo!=queues[0] || txfifo!=queues[1] || errorfifo!=queues[2])return false;
+                for(const auto &child:commits)if(!child())return false;
+                return true;
+            };
+            if(prepared)*prepared=std::move(commit);else return commit();
+        }
+        return true;
+    }
+private:
+
 	Bitu errors_in_fifo;
 	Bitu rx_interrupt_threshold;
 	Bitu fifosize;
@@ -454,7 +692,11 @@ public:
 	bool Close() override;
 	uint16_t GetInformation(void) override;
 private:
+	friend bool SERIAL_CheckpointDeviceIdentity(const DOS_Device *, unsigned &);
 	CSerial* sclass;
 };
 
 #endif
+
+// Resolve native DOS wrapper to its included serial owner; not state readiness.
+bool SERIAL_CheckpointDeviceIdentity(const DOS_Device *, unsigned &);

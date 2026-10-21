@@ -55,7 +55,10 @@ typedef void (*ScalerLineHandler_t)(const void *src);
 typedef void (*ScalerComplexHandler_t)(void);
 
 extern uint8_t diff_table[];
+#include "render_aspect_owner.h"
 extern uint8_t *Scaler_Aspect;
+bool Scaler_ResolveAspect(const RenderAspectRecipe &recipe,uint64_t &output);
+bool Scaler_RebuildAspect(uint64_t &output);
 extern Bitu Scaler_ChangedLineIndex;
 extern uint16_t *Scaler_ChangedLines;
 #if RENDER_USE_ADVANCED_SCALERS>1

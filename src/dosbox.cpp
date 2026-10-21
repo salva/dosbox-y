@@ -45,6 +45,7 @@
  *      actual leaks among the noise and to patch them up. Thus, "valgrind hunting" --J.C. */
 
 #include <assert.h>
+#include "native_slice_observer.h"
 #include <stdlib.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -55,7 +56,16 @@
 #if defined(C_DEBUG) && defined(C_DOSBOX_AGENT)
 #include "agent/agent_bridge.h"
 #endif // defined(C_DEBUG) && defined(C_DOSBOX_AGENT)
+#include "native_profile.h"
+#include "live_control.h"
 #include "debug.h"
+#if C_DEBUG
+#include "native_control_owner.h"
+#endif
+#include "machine_service.h"
+#if C_DEBUG_LUA
+#include "debug/debug_lua.h"
+#endif
 #include "cpu.h"
 #include "logging.h"
 #include "menudef.h"
@@ -432,7 +442,69 @@ extern bool DOSBox_Paused(), isDBCSCP(), InitCodePage();
 
 static Uint32 SDL_ticks_last = 0,SDL_ticks_next = 0;
 
+Bits DOSBOX_DispatchDecoder() {
+    struct Restore {
+        bool allow=dosbox_allow_nonrecursive_page_fault;
+        ~Restore() {
+            dosbox_allow_nonrecursive_page_fault=allow;
+            NativeExecution::slice_observer().notify(false);
+        }
+    } restore;
+    dosbox_allow_nonrecursive_page_fault=true;
+#if C_DEBUG
+    DEBUG_NativeDecoderEntered();
+#endif
+    NativeExecution::slice_observer().notify(true);
+    return (*cpudecoder)();
+}
+
+Bitu DOSBOX_DispatchCallback(Bits callback) {
+    if (callback<=0 || (unsigned int)callback>=CB_MAX)
+        E_Exit("Invalid machine decoder callback");
+    extern unsigned int last_callback;
+    struct Restore {
+        unsigned int identity=last_callback;
+        bool allow=dosbox_allow_nonrecursive_page_fault;
+        ~Restore() {
+            last_callback=identity;
+            dosbox_allow_nonrecursive_page_fault=allow;
+        }
+    } restore;
+    last_callback=(unsigned int)callback;
+    dosbox_allow_nonrecursive_page_fault=false;
+    const Bitu result=(*CallBack_Handlers[callback])();
+#ifdef DEBUG_CYCLE_OVERRUN_CALLBACK
+    extern char* CallBack_Description[CB_MAX];
+    const cpu_cycles_count_t overrun=-std::min(CPU_Cycles,(cpu_cycles_count_t)0);
+    if (overrun>(CPU_CycleMax/100))
+        LOG_MSG("Machine callback: CPU cycles count overrun by %ld (%.3fms) after callback '%s'\n",
+                (signed long)overrun,(double)overrun/CPU_CycleMax,CallBack_Description[callback]);
+#endif
+    return result;
+}
+
 static Bitu Normal_Loop(void) {
+#if C_DEBUG
+    // An admitted state lease must exclude raw decoder continuation at its owner,
+    // not only managed resume. Pump host health without PIC/device/guest ticks.
+    if (!NativeControl::rawEffectAllowed()) {
+        GFX_Events();
+#if C_DEBUG_LUA
+        Debugger_LuaLivePump();
+#endif
+        SDL_Delay(1);
+        return 0;
+    }
+#endif
+#if C_DEBUG
+    // Manual continue must not advance CPU, callbacks, PIC or guest time after
+    // an unhandled synchronous debugger decoder return. No reset/adoption.
+    if (DEBUG_ContinuationUnavailable()) {
+        GFX_Events();
+        SDL_Delay(1);
+        return 0;
+    }
+#endif
     bool saved_allow = dosbox_allow_nonrecursive_page_fault;
     Bits ret;
 
@@ -469,17 +541,22 @@ static Bitu Normal_Loop(void) {
 
     try {
         while (1) {
+#if C_DEBUG
+            // Revoke exhausted grants before PIC, NMI, decoder or guest ticks.
+            // Settlement and cleanup wait for the outer return seam.
+            if (DEBUG_NativeExecutionBudgetExpired()) return 0;
+#endif
 #if defined(C_DEBUG) && defined(C_DOSBOX_AGENT)
             dosbox_agent::AGENT_BridgePump();
+            // Admission cannot execute on the ingress frame. Return to the
+            // shared post-handler dispatch before any PIC/decoder work.
+            if (DEBUG_NativeExecutionPending()) return 0;
 #endif
             if (PIC_RunQueue()) {
                 /* now is the time to check for the NMI (Non-maskable interrupt) */
                 CPU_Check_NMI();
 
-                saved_allow = dosbox_allow_nonrecursive_page_fault;
-                dosbox_allow_nonrecursive_page_fault = true;
-                ret = (*cpudecoder)();
-                dosbox_allow_nonrecursive_page_fault = saved_allow;
+                ret=DOSBOX_DispatchDecoder();
 
                 if (GCC_UNLIKELY(ret<0))
                     return 1;
@@ -488,27 +565,7 @@ static Bitu Normal_Loop(void) {
                     if (GCC_UNLIKELY((unsigned int)ret >= CB_MAX))
                         return 0;
 
-                    extern unsigned int last_callback;
-                    unsigned int p_last_callback = last_callback;
-                    last_callback = (unsigned int)ret;
-
-                    dosbox_allow_nonrecursive_page_fault = false;
-                    Bitu blah = (*CallBack_Handlers[ret])();
-                    dosbox_allow_nonrecursive_page_fault = saved_allow;
-
-                    last_callback = p_last_callback;
-
-#ifdef DEBUG_CYCLE_OVERRUN_CALLBACK
-                    {
-                        extern char* CallBack_Description[CB_MAX];
-
-                        /* I/O delay can cause negative CPU_Cycles and PIC event / audio rendering issues */
-                        cpu_cycles_count_t overrun = -std::min(CPU_Cycles,(cpu_cycles_count_t)0);
-
-                        if (overrun > (CPU_CycleMax/100))
-                            LOG_MSG("Normal loop: CPU cycles count overrun by %ld (%.3fms) after callback '%s'\n",(signed long)overrun,(double)overrun / CPU_CycleMax,CallBack_Description[ret]);
-                    }
-#endif
+                    const Bitu blah=DOSBOX_DispatchCallback(ret);
 
                     if (GCC_UNLIKELY(blah > 0U))
                         return blah;
@@ -519,6 +576,9 @@ static Bitu Normal_Loop(void) {
 #endif
             } else {
                 GFX_Events();
+#if C_DEBUG_LUA
+                Debugger_LuaLivePump();
+#endif
                 if (DOSBox_Paused() == false && ticksRemain > 0) {
                     TIMER_AddTick();
                     ticksRemain--;
@@ -741,7 +801,34 @@ void DOSBOX_SetNormalLoop() {
 volatile int runmachine_recursion = 0;
 #endif
 
-void DOSBOX_RunMachine(void){
+// The loop handler must unwind all CPU/DOS callbacks before dispatch. Pending
+// requests survive nested DOSBOX_RunMachine invocations and exception unwinding.
+static MachineService::Coordinator machine_service;
+static void (*machine_service_slice)(void *) = nullptr;
+static void *machine_service_context = nullptr;
+void DOSBOX_SetMachineService(void (*slice)(void *),void *context) {
+    assert(!machine_service.active());
+    machine_service_slice=slice;machine_service_context=context;
+}
+void DOSBOX_RequestMachineService() {machine_service.request();}
+bool DOSBOX_EnqueueMachineService(uint64_t token) {
+    return machine_service.requestForCurrent(token,machine_service_slice!=nullptr);
+}
+
+MachineService::Owner DOSBOX_MachineServiceOwner() {return machine_service.current();}
+MachineService::Denial DOSBOX_MachineContextAdmission() {return machine_service.contextAdmission();}
+MachineService::Denial DOSBOX_MachineServiceAdmission() {return machine_service.admission();}
+MachineService::Relation DOSBOX_MachineServiceRelation(uint64_t token) {return machine_service.relation(token);}
+void DOSBOX_RunMachine() {DOSBOX_RunMachine(MachineService::Kind::Unclassified);}
+void DOSBOX_RunMachine(MachineService::Kind kind){
+    MachineService::Coordinator::Scope machine_owner(machine_service,kind
+#if C_DEBUG
+        ,DEBUG_MachineOwnerDeparting
+#endif
+    );
+#if C_DEBUG_LUA
+    Debugger_EntryLaunchHold();
+#endif
     Bitu ret;
 #if defined(C_DEBUG) && defined(C_DOSBOX_AGENT)
     dosbox_agent::AGENT_BridgeAttachToCurrentThread();
@@ -757,7 +844,39 @@ void DOSBOX_RunMachine(void){
 
     do {
         ret=(*loop)();
+#if C_DEBUG
+        // Complete debugger decoder callbacks only after request/evaluator and
+        // loop frames unwind, before admitting unrelated machine-service work.
+        if (!ret) ret = (Bitu)DEBUG_DispatchNativeExecution();
+#endif
+        // Never swallow or reinterpret normal exit/fatal loop results.
+        if (!ret) machine_service.service(machine_service_slice,machine_service_context);
+#if C_DEBUG
+        // A service evaluator can also leave a native suffix; its scope has
+        // returned here, so do not run another loop iteration ahead of it.
+        if (!ret) ret = (Bitu)DEBUG_DispatchNativeExecution();
+#endif
+#if C_DEBUG_LUA
+        // Native strict installer may have partially mutated this frame. Never
+        // schedule another guest instruction or return to a stale callback.
+        if (Debugger_LuaCheckpointPoisoned(machine_service.current().token)) {
+            const auto poisoned_owner=machine_service.current().token;
+            while (Debugger_LuaCheckpointDrainPending(poisoned_owner)) {
+                Debugger_LuaLivePump();
+                machine_service.service(machine_service_slice,machine_service_context);
+                SDL_Delay(1);
+            }
+            throw 1;
+        }
+#endif
     } while (!ret);
+#if C_DEBUG_LUA
+    // No return into pre-checkpoint suspended shell/callback continuations.
+    if (Debugger_LuaCheckpointOwnerMustDispose(machine_service.current().token)) {
+        LOG_MSG("Checkpoint EXEC lifetime ended: disposing process before DOS return");
+        throw 1;
+    }
+#endif
 
 #ifdef DEBUG_RECURSION
     if (--runmachine_recursion < 0)
@@ -3517,6 +3636,10 @@ void DOSBOX_SetupConfigSections(void) {
     Pbool->SetBasic(true);
 
     secprop=control->AddSection_prop("mixer",&Null_Init);
+    Pbool = secprop->Add_bool("mute",Property::Changeable::OnlyAtStart,false);
+    Pbool->Set_help("Start with mixer output muted, preserving device emulation and mixer timing. The menu can unmute output.");
+    Pbool->SetBasic(true);
+
     Pbool = secprop->Add_bool("nosound",Property::Changeable::OnlyAtStart,false);
     Pbool->Set_help("Enable silent mode, sound is still emulated though.");
     Pbool->SetBasic(true);
@@ -5574,6 +5697,37 @@ namespace
 class SerializeDosbox : public SerializeGlobalPOD
 {
 public:
+    uint32_t fileSchema() const override {return 1;} // DH01 host-adapter boundary
+    bool describeFileMachine(SaveState::FileMachineDescription &description) const override {
+        SaveState::FileMachineOwner owner;
+        owner.instance="host_adapter0";owner.model="dosbox-x.host-input-adapter";
+        owner.model_schema=1;owner.hardware=false;
+        description.owners.push_back(std::move(owner));
+        description.bindings.push_back({"host_adapter0","Dosbox-x","","host_adapter0",1});
+        return true;
+    }
+    void getFileBytes(std::ostream &out) override {
+        // SDL mouse autolock/requestlock are host acquisition bookkeeping,
+        // not a portable emulated-machine snapshot. Never use legacy POD here.
+        if(out)out.write("DH01",4);
+    }
+    bool validateFileBytes(const std::string &bytes) const override {return bytes=="DH01";}
+    bool installFileBytes(const std::string &bytes) override {
+        // A marker import must neither replay host capture nor change routing.
+        return validateFileBytes(bytes);
+    }
+    const char *fileStateRejection() const override {
+        // DH01 deliberately excludes host capture/bookkeeping. Only the
+        // actual windowed native-input route may use that marker boundary.
+        if(!GFX_CheckpointProfileReady())return "host_input_window_mismatch";
+        const auto profile=GFX_NativeInputProfile();
+        if(!profile.unlocked_never || !profile.route_geometry)return "host_input_acquisition_mismatch";
+        if(!profile.keyboard)return "host_input_keyboard_mismatch";
+        if(!profile.mouse)return "host_input_mouse_mismatch";
+        if(!profile.supported())return "host_input_geometry_mismatch";
+        if(!GFX_CheckpointReady())return "host_input_work_pending";
+        return "";
+    }
 	SerializeDosbox() : SerializeGlobalPOD("Dosbox-x")
 	{}
 

@@ -21,6 +21,8 @@ public:
     bool BindToCurrentThread();
     bool IsBoundToCurrentThread() const;
     std::uint64_t Submit(Command command);
+    // Reserved for callbacks which only publish an explicit debugger stop.
+    std::uint64_t SubmitStop(Command command);
     std::uint64_t SubmitAfter(std::uint32_t delay_ms, Command command);
     std::size_t Pump();
     void Shutdown();

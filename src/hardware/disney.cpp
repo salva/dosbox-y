@@ -23,6 +23,13 @@
 #include "inout.h"
 #include "logging.h"
 #include "mixer.h"
+#include "mixer_logical.h"
+#include "disney_state.h"
+#include <string>
+#include <cstring>
+#include <cmath>
+#include <limits>
+#include <type_traits>
 #include "pic.h"
 #include "setup.h"
 #include "bios.h"
@@ -70,6 +77,8 @@ static struct {
 #define DS_RUNNING 1
 #define DS_FINISH 2
 #define DS_ANALYZING 3
+
+#include "disney_logical.h"
 
 static void DISNEY_CallBack(Bitu len);
 
@@ -478,6 +487,53 @@ void DISNEY_Init() {
 
 // save state support
 void *DISNEY_disable_PIC_Event = (void*)((uintptr_t)DISNEY_disable);
+
+// Disney device and channel must preflight together before either is installed.
+// Lifecycle/parallel I/O and global mixer remain enclosing-owner obligations.
+bool DISNEY_ChannelLogicalBytes(std::string &bytes,bool install,bool encode) {
+    if(!disney.mo || !disney.chan)return false;
+    if(encode){
+        std::string device,channel;
+        if(!DISNEY_LogicalBytes(device,false,true) ||
+           !MIXER_ChannelLogicalBytes(*disney.chan,channel,false,true))return false;
+        bytes="DC01";uint64_t length=device.size();
+        for(unsigned j=0;j<4;++j)bytes.push_back(char(length>>(8*j)));
+        bytes+=device;bytes+=channel;return true;
+    }
+    if(bytes.size()<8 || bytes.compare(0,4,"DC01"))return false;
+    uint64_t length=0;
+    for(unsigned j=0;j<4;++j)length|=uint64_t(static_cast<unsigned char>(bytes[4+j]))<<(8*j);
+    if(length>bytes.size()-8)return false;
+    auto device=bytes.substr(8,length),channel=bytes.substr(8+length);
+    MixerChannel staged=*disney.chan;
+    if(!DISNEY_LogicalBytes(device,false,false) ||
+       !MIXER_ChannelLogicalBytes(staged,channel,true,false))return false;
+    if(install){
+        if(!DISNEY_LogicalBytes(device,true,false))return false;
+        *disney.chan=staged;
+    }
+    return true;
+}
+
+// Sample lifecycle and current byte routes, never invoke a port during preflight.
+bool DISNEY_FileRecord(std::string &bytes,bool install,bool encode) {
+    if(machine!=MCH_VGA || !test || !disney.mo || !disney.chan ||
+       DISNEY_BASE>0xfffd)return false;
+    for(unsigned j=0;j<3;++j)
+        if(io_readhandlers[0][DISNEY_BASE+j]!=disney_read ||
+           io_writehandlers[0][DISNEY_BASE+j]!=disney_write)return false;
+    if(encode){
+        std::string payload;
+        if(!DISNEY_ChannelLogicalBytes(payload,false,true))return false;
+        bytes="DF01";bytes.push_back(char(DISNEY_BASE));
+        bytes.push_back(char(DISNEY_BASE>>8));bytes+=payload;return true;
+    }
+    if(bytes.size()<6 || bytes.compare(0,4,"DF01") ||
+       (uint16_t(static_cast<unsigned char>(bytes[4])) |
+        uint16_t(static_cast<unsigned char>(bytes[5]))<<8)!=DISNEY_BASE)return false;
+    auto payload=bytes.substr(6);
+    return DISNEY_ChannelLogicalBytes(payload,install,false);
+}
 
 void POD_Save_Disney( std::ostream& stream )
 {

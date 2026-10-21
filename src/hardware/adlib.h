@@ -1,3 +1,4 @@
+#include <functional>
 /*
  *  Copyright (C) 2002-2021  The DOSBox Team
  *
@@ -26,6 +27,10 @@
 #include "setup.h"
 #include "pic.h"
 #include "hardware.h"
+#include <string>
+#include <cmath>
+#include <limits>
+#include <cstring>
 
 
 namespace Adlib {
@@ -44,6 +49,31 @@ class Timer {
 public:
 	bool enabled = false;
 	bool overflow = false;
+
+    // Logical timer continuation; never advances time or recreates a timer.
+    bool LogicalBytes(std::string &bytes,bool install,bool encode) {
+        Timer next=*this;size_t at=0;bool ok=true;
+        auto real=[&](double &value){
+            static_assert(sizeof(double)==8 && std::numeric_limits<double>::is_iec559,"OPL binary64");
+            uint64_t bits=0;if(encode)memcpy(&bits,&value,8);
+            if(encode)for(unsigned j=0;j<8;++j)bytes.push_back(char(bits>>(8*j)));
+            else {if(bytes.size()-at<8){ok=false;return;}bits=0;
+                for(unsigned j=0;j<8;++j)bits|=uint64_t(static_cast<unsigned char>(bytes[at++]))<<(8*j);
+                memcpy(&value,&bits,8);}
+            if(!std::isfinite(value)||value<0)ok=false;
+        };
+        if(encode)bytes="AT01";
+        else {if(bytes.size()!=40||bytes.compare(0,4,"AT01"))return false;at=4;}
+        real(next.start);real(next.trigger);real(next.clockInterval);real(next.counterInterval);
+        auto byte=[&](uint8_t &v){if(encode)bytes.push_back(char(v));else v=static_cast<unsigned char>(bytes[at++]);};
+        byte(next.counter);
+        auto boolean=[&](bool &v){uint8_t b=encode?uint8_t(v):0;byte(b);if(b>1)ok=false;if(!encode)v=b!=0;};
+        boolean(next.masked);boolean(next.enabled);boolean(next.overflow);
+        if(!ok || next.clockInterval!=clockInterval || clockInterval<=0 ||
+           next.counterInterval!=(256-next.counter)*clockInterval)return false;
+        if(!encode&&install)*this=next;
+        return true;
+    }
 
 	Timer( int16_t micros ) {
 		overflow = false;
@@ -122,6 +152,9 @@ public:
 };
 
 struct Chip {
+    bool LogicalBytes(std::string &bytes,bool install,bool encode);
+    bool FileRecord(std::string &bytes,bool install,bool encode);
+    bool CheckpointProfileReady() const;
 	//Last selected register
 	Timer timer0, timer1;
 	//Check for it being a write to the timer
@@ -159,6 +192,8 @@ public:
 	virtual void Generate( MixerChannel* chan, Bitu samples ) = 0;
 	//Initialize at a specific sample rate and mode
 	virtual void Init( Bitu rate ) = 0;
+    virtual bool ChannelLogicalBytes(MixerChannel &,std::string &,bool,bool) {return false;}
+    virtual bool PrepareChannelLogicalBytes(MixerChannel &,const std::string &,std::function<bool()> &) {return false;}
 	virtual void SaveState( std::ostream& stream ) { (void)stream; }
 	virtual void LoadState( std::istream& stream ) { (void)stream; }
 
@@ -211,6 +246,20 @@ public:
 	Bitu PortRead( Bitu port, Bitu iolen );
 	void Init( Mode m );
 
+    // Module-owned control prefix only, NOT a complete synth/channel record.
+    bool ControlLogicalBytes(std::string &bytes,bool install,bool encode);
+    bool LogicalBytes(std::string &bytes,bool install,bool encode);
+    bool PrepareLogicalBytes(std::string &,bool,bool,std::function<bool()> *);
+    bool PrepareFileRecord(std::string &,bool,bool,std::function<bool()> *);
+    bool FileRecord(std::string &bytes,bool install,bool encode);
+    bool CheckpointProfileReady() const;
+private:
+    void InstallFileRoutes(Bitu base,Bitu sb_addr,bool single);
+    bool file_routes_ready=false;
+    uint32_t file_base=0;
+    bool file_single=false;
+    bool ControlLogicalBytesImpl(std::string &,bool,bool,bool(*)(void*),void*,std::function<bool()> *prepared=nullptr);
+public:
 	// savestate support
 	virtual void SaveState( std::ostream& stream );
 	virtual void LoadState( std::istream& stream );
@@ -221,5 +270,8 @@ public:
 
 
 }		//Adlib namespace
+
+// Active installed owner only; absent/unsupported profiles refuse.
+bool OPL_FileRecord(std::string &bytes,bool install,bool encode);
 
 #endif

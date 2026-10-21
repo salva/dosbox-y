@@ -21,11 +21,101 @@
 #define _DRIVES_H__
 
 #include <cstdint>
+#include <memory>
 #include <vector>
 #include <sys/types.h>
 #include "dos_system.h"
 #include "cdrom.h"
 #include "shell.h" /* for DOS_Shell */
+
+// Logical search inventory; the nested codec is not a whole DOS component schema.
+// Terminal errors are explicit DOS no-more-files results, never host errno.
+struct DOS_CheckpointSearchState {
+    struct Owner { uint8_t drive=0,kind=0; uint16_t next=0; };
+    struct Terminal { uint8_t drive=0; uint16_t slot=0,error=0; };
+    uint16_t owners=0,terminals=0;
+    Owner owner[DOS_DRIVES]={};
+    Terminal terminal[64]={};
+    bool encode(std::vector<uint8_t> &out) const;
+    static bool decode(const uint8_t *bytes,size_t size,DOS_CheckpointSearchState &out);
+    bool valid() const {
+        if(owners>DOS_DRIVES || terminals>64)return false;
+        for(unsigned i=0;i<owners;i++) {
+            const auto &o=owner[i];
+            if(o.drive>=DOS_DRIVES || (i && o.drive<=owner[i-1].drive))return false;
+            if(o.kind==1) {if(o.next>=MAX_OPENDIRS)return false;}
+            else if(o.kind!=2 || o.next)return false;
+        }
+        for(unsigned i=owners;i<DOS_DRIVES;i++)
+            if(owner[i].drive || owner[i].kind || owner[i].next)return false;
+        for(unsigned i=0;i<terminals;i++) {
+            const auto &t=terminal[i];
+            if(t.error!=DOSERR_NO_MORE_FILES)return false;
+            if(i && (t.drive<terminal[i-1].drive ||
+               (t.drive==terminal[i-1].drive && t.slot<=terminal[i-1].slot)))return false;
+            const Owner *found=nullptr;
+            for(unsigned j=0;j<owners;j++)if(owner[j].drive==t.drive)found=&owner[j];
+            if(!found || (found->kind==1 ? t.slot>=MAX_OPENDIRS : t.slot>256))return false;
+        }
+        for(unsigned i=terminals;i<64;i++)
+            if(terminal[i].drive || terminal[i].slot || terminal[i].error)return false;
+        return true;
+    }
+};
+bool DOS_CheckpointExportSearches(DOS_CheckpointSearchState &out);
+// Caller must hold the native stopped-state lease across preflight and commit.
+// Internal owner state only: not whole DOS/global-LFN reconstruction.
+bool DOS_CheckpointImportSearches(const DOS_CheckpointSearchState &value,bool apply);
+// Nested console/search payload only, not the complete strict DOS component.
+// Caller holds the stopped-state lease; apply=false performs no mutation.
+// Immutable physical real-mode RAM prefix, at most 1MiB. Roots/linkage come
+// from the same decoded image. This validates MCB structure only; no effects.
+bool DOS_CheckpointMcbImage(const uint8_t *bytes,size_t size,uint16_t first,uint16_t umb,unsigned linked);
+bool DOS_CheckpointMcbImageInfo(const uint8_t *bytes,size_t size,uint16_t info_segment,uint16_t expected_first);
+// Capture only mounted plain read-only local drives. The internal virtual drive
+// is reconstructed separately, not represented as a host directory inventory.
+// Resolve an already-open executable handle to its actual plain read-only host
+// mount path. Empty/refused is not executable provenance.
+bool DOS_CheckpointExecutable(uint16_t handle,std::string &out);
+bool DOS_CheckpointManifestDrives(const std::function<bool()> &stop,
+                                 std::vector<SaveState::FileManifestDrive> &out);
+bool DOS_CheckpointValidateManifestDrives(
+        const std::vector<SaveState::FileManifestDrive> &expected,
+        const std::function<bool()> &stop);
+bool DOS_CheckpointCaptureDrives(std::string &out);
+bool DOS_CheckpointInstallDrives(const std::string &bytes,bool apply);
+struct DOS_CheckpointDriveStage {
+    std::string base;
+    std::vector<std::unique_ptr<DOS_Drive_Cache::CheckpointCacheState>> caches;
+    DOS_Drive *owners[DOS_DRIVES]={};
+    bool prepared=false;
+};
+bool DOS_CheckpointPrepareDrives(const std::string &bytes,const DOS_CheckpointSearchState &searches,DOS_CheckpointDriveStage &stage);
+void DOS_CheckpointCommitDrives(DOS_CheckpointDriveStage &stage);
+
+bool DOS_CheckpointCaptureMscdex(std::string &out);
+bool DOS_CheckpointInstallMscdex(const std::string &bytes,bool apply);
+bool DOS_CheckpointCaptureFiles(std::string &out);
+bool DOS_CheckpointInstallFiles(const std::string &bytes,bool apply);
+bool DOS_CheckpointFileSelectors(const std::string &bytes,const uint8_t *selectors,size_t count);
+bool DOS_CheckpointTablesOwnBytes(const std::string &bytes,uint16_t segment,unsigned offset,unsigned size);
+bool DOS_CheckpointTablesOwnRange(const std::string &bytes,uint16_t segment,unsigned paragraphs);
+bool DOS_CheckpointCaptureSearchRouting(std::string &out);
+bool DOS_CheckpointInstallSearchRouting(const std::string &bytes,bool apply);
+bool DOS_CheckpointCaptureLfnBindings(std::string &out);
+bool DOS_CheckpointInstallLfnBindings(const std::string &bytes,bool apply);
+bool DOS_CheckpointCaptureCallState(std::string &out);
+bool DOS_CheckpointInstallCallState(const std::string &bytes,bool apply);
+bool DOS_CheckpointCapturePatterns(std::string &out);
+bool DOS_CheckpointInstallPatterns(const std::string &bytes,bool apply);
+bool DOS_CheckpointCaptureTables(std::string &out);
+bool DOS_CheckpointInstallTables(const std::string &bytes,bool apply);
+bool DOS_CheckpointCaptureNested(std::string &out);
+bool DOS_CheckpointInstallNested(const std::string &bytes,bool apply);
+bool DOS_CheckpointPreflightImage(const std::string &nested,const uint8_t *ram,size_t size,uint16_t info_segment);
+bool DOS_CheckpointPreflightRamFrame(const std::string &nested,const std::string &frame,uint16_t info_segment);
+
+
 
 bool DOS_CommonFAT32FAT16DiskSpaceConv(
 		uint16_t * bytes,uint8_t * sectors,uint16_t * clusters,uint16_t * free,
@@ -51,6 +141,7 @@ public:
 	static void CycleAllCDs(bool rev=false);
 	static void Init(Section* s);
 	
+	static bool CheckpointState(uint8_t &selected,bool apply);
 	static void SaveState( std::ostream& stream );
 	static void LoadState( std::istream& stream );
 	
@@ -106,6 +197,29 @@ public:
 	void EmptyCache(void) override { dirCache.EmptyCache(); };
 	void MediaChange() override {};
 	const char* getBasedir() const {return basedir;};
+    bool CheckpointLabelBytes(std::string &out) const {return dirCache.CheckpointLabelBytes(out);}
+    bool CheckpointInstallLabel(const std::string &bytes,bool apply,size_t offset=0) {
+        return dirCache.CheckpointInstallLabel(bytes,apply,offset);
+    }
+    bool CheckpointCacheBytes(std::string &out) const {return dirCache.CheckpointCacheBytes(out);}
+    bool CheckpointPrepareCache(const std::string &bytes,DOS_Drive_Cache::CheckpointCacheState &stage) const {
+        return dirCache.CheckpointPrepareCache(bytes,stage);
+    }
+    void CheckpointCommitCache(DOS_Drive_Cache::CheckpointCacheState &stage) noexcept {dirCache.CheckpointCommitCache(stage);}
+    bool CheckpointAllocationBytes(std::string &out) const;
+    bool CheckpointInstallAllocation(const std::string &bytes,bool apply,size_t offset=0);
+    size_t CheckpointLiveSearches() const {return dirCache.CheckpointLiveSearches();}
+    bool CheckpointExportSearches(DOS_Drive_Cache::CheckpointSearchState &out) const {
+        return dirCache.CheckpointExportSearches(out);
+    }
+
+    bool CheckpointImportSearches(const DOS_Drive_Cache::CheckpointSearchState &value,bool apply=true) {
+        return dirCache.CheckpointImportSearches(value,apply);
+    }
+    bool CheckpointSearchHistoryKnown() const {return dirCache.CheckpointSearchHistoryKnown();}
+    size_t CheckpointTerminalSearches() const {return dirCache.CheckpointTerminalSearches();}
+
+
 	struct {
 		uint16_t bytes_sector;
 		uint8_t sectors_cluster;
@@ -1253,8 +1367,57 @@ private:
 
 struct VFILE_Block;
 
+bool DOS_CheckpointVirtualIteratorsIdle();
+
 class Virtual_Drive: public DOS_Drive {
 public:
+    bool CheckpointLiveSearches() const {
+        if(checkpoint_search_live)return true;
+        for(bool live:checkpoint_lfn_live)if(live)return true;
+        return false;
+    }
+    bool CheckpointSearchHistoryKnown() const {return checkpoint_history_known;}
+    size_t CheckpointTerminalSearches() const {
+        size_t count=checkpoint_search_terminal?1:0;
+        for(bool terminal:checkpoint_lfn_terminal)if(terminal)++count;
+        return count;
+    }
+    // Internal value-record IDs: 0..255 are LFN handles; 256 is ordinary.
+    // These are not a strict DOS wire schema or guest DTA ID encoding.
+    struct CheckpointSearchState {
+        uint16_t count=0;
+        uint16_t terminal[64]={};
+    };
+    bool CheckpointExportSearches(CheckpointSearchState &out) const {
+        if(!checkpoint_history_known || CheckpointLiveSearches() || search_file ||
+           !DOS_CheckpointVirtualIteratorsIdle() || CheckpointTerminalSearches()>64)return false;
+        CheckpointSearchState value{};
+        for(unsigned i=0;i<256;i++)
+            if(checkpoint_lfn_terminal[i])value.terminal[value.count++]=i;
+        if(checkpoint_search_terminal)value.terminal[value.count++]=256;
+        out=value;return true;
+    }
+    static bool CheckpointValidateSearches(const CheckpointSearchState &value) {
+        if(value.count>64)return false;
+        for(unsigned i=0;i<value.count;i++)
+            if(value.terminal[i]>256 || (i && value.terminal[i]<=value.terminal[i-1]))return false;
+        for(unsigned i=value.count;i<64;i++)if(value.terminal[i])return false;
+        return true;
+    }
+    bool CheckpointImportSearches(const CheckpointSearchState &value,bool apply=true) {
+        if(!CheckpointValidateSearches(value) || !checkpoint_history_known || search_file ||
+           !DOS_CheckpointVirtualIteratorsIdle() ||
+           CheckpointLiveSearches() || CheckpointTerminalSearches())return false;
+        if(!apply)return true;
+        for(unsigned i=0;i<value.count;i++) {
+            if(value.terminal[i]==256)checkpoint_search_terminal=true;
+            else checkpoint_lfn_terminal[value.terminal[i]]=true;
+        }
+        return true;
+    }
+
+
+
 	Virtual_Drive();
 	bool FileOpen(DOS_File * * file,const char * name,uint32_t flags) override;
 	bool FileCreate(DOS_File * * file,const char * name,uint16_t attributes) override;
@@ -1284,6 +1447,13 @@ public:
 	char const* GetLabel(void) override;
 private:
 	VFILE_Block* search_file = nullptr;
+    bool checkpoint_search_live=false;
+    bool checkpoint_lfn_live[256]={};
+    bool checkpoint_search_terminal=false;
+    bool checkpoint_lfn_terminal[256]={};
+    bool checkpoint_history_known=true;
+
+
 };
 
 class Overlay_Drive: public localDrive {

@@ -17,6 +17,8 @@
  */
 
 #include <cassert>
+#include <vector>
+#include <new>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -39,7 +41,10 @@
 unsigned char pc98_pegc_mmio[0x200] = {0}; /* PC-98 memory-mapped PEGC registers at E0000h */
 uint32_t pc98_pegc_banks[2] = {0x0000,0x0000}; /* bank switching offsets */
 bool enveten = false, TTF_using(void);
+// Effective logical policy of the last published ordinary VGA aperture.
+bool vga_aperture_fill_ram = false;
 
+void VGA_RebuildOddEvenPolicy();
 extern bool non_cga_ignore_oddeven;
 extern bool non_cga_ignore_oddeven_engage;
 extern bool vga_fill_inactive_ram;
@@ -403,15 +408,15 @@ public:
 		// planer index = addr & 3u             (use low 2 bits as plane index)
 		return ((addr & ~3u) << 2u) + (addr & 3u);
 	}
-	static INLINE PhysPt map(const PhysPt addr) {
-		return chain4remap((PAGING_GetPhysicalAddress(addr)&vgapages.mask)+(PhysPt)vga.svga.bank_read_full)&vga.mem.memmask;
+	static INLINE PhysPt map(const PhysPt addr, const PhysPt bank) {
+		return chain4remap((PAGING_GetPhysicalAddress(addr)&vgapages.mask)+bank)&vga.mem.memmask;
 	}
 	template <typename T=uint8_t> static INLINE T do_read_aligned(const PhysPt a) {
 		return *((T*)(&vga.mem.linear[a]));
 	}
 	template <typename T=uint8_t> static INLINE T do_read(const PhysPt a) {
 		if (withinplanes<T>(a)) /* aligned, do a fast typecast read */
-			return do_read_aligned<T>(map(a));
+			return do_read_aligned<T>(map(a,(PhysPt)vga.svga.bank_read_full));
 		else if (sizeof(T) == 4) /* not aligned, split 32-bit to two 16-bit */
 			return (uint32_t)do_read<uint16_t>(a) + ((uint32_t)do_read<uint16_t>(a+2) << (uint32_t)16u);
 		else if (sizeof(T) == 2) /* not aligned, split 16-bit to two 8-bit */
@@ -425,7 +430,7 @@ public:
 	}
 	template <typename T=uint8_t> static INLINE void do_write(const PhysPt a,const T v) {
 		if (withinplanes<T>(a)) /* aligned, do a fast typecast write */
-			do_write_aligned<T>(map(a),v);
+			do_write_aligned<T>(map(a,(PhysPt)vga.svga.bank_write_full),v);
 		else if (sizeof(T) == 4) /* not aligned, split 32-bit to two 16-bit */
 			{ do_write<uint16_t>(a,uint16_t(v)); do_write<uint16_t>(a+2,uint16_t(v >> (T)16u)); }
 		else if (sizeof(T) == 2) /* not aligned, split 16-bit to two 8-bit */
@@ -466,8 +471,8 @@ public:
 class VGA_ChainedVGA_Slow_Handler : public PageHandler {
 public:
 	VGA_ChainedVGA_Slow_Handler() : PageHandler(PFLAG_NOCODE) {}
-	static INLINE PhysPt map(const PhysPt addr) {
-		return (PAGING_GetPhysicalAddress(addr)&vgapages.mask)+(PhysPt)vga.svga.bank_read_full; /* masking with vga.mem.memmask not necessary */
+	static INLINE PhysPt map(const PhysPt addr,const PhysPt bank) {
+		return (PAGING_GetPhysicalAddress(addr)&vgapages.mask)+bank; /* masking with vga.mem.memmask not necessary */
 	}
 
 	// planar byte offset = addr & ~3u      (discard low 2 bits)
@@ -488,7 +493,7 @@ public:
 		else if (sizeof(T) == 2) /* 16-bit to two 8-bit */
 			return (uint16_t)do_read<uint8_t>(a) + ((uint16_t)do_read<uint8_t>(a+1) << (uint32_t)8u);
 		else
-			return (T)readHandler8(map(a));
+			return (T)readHandler8(map(a,(PhysPt)vga.svga.bank_read_full));
 	}
 	template <typename T=uint8_t> static INLINE void do_write(const PhysPt a,const T v) {
 		if (sizeof(T) == 4) /* split 32-bit to two 16-bit */
@@ -496,7 +501,7 @@ public:
 		else if (sizeof(T) == 2) /* split 16-bit to two 8-bit */
 			{ do_write<uint8_t>(a,uint8_t(v)); do_write<uint8_t>(a+1,uint8_t(v >> (T)8u)); }
 		else
-			writeHandler8(map(a),v);
+			writeHandler8(map(a,(PhysPt)vga.svga.bank_write_full),v);
 	}
 
 	uint8_t readb(PhysPt addr) override {
@@ -522,8 +527,8 @@ public:
 class VGA_ET4000_ChainedVGA_Slow_Handler : public PageHandler {
 public:
 	VGA_ET4000_ChainedVGA_Slow_Handler() : PageHandler(PFLAG_NOCODE) {}
-	static INLINE PhysPt map(const PhysPt addr) {
-		return (PAGING_GetPhysicalAddress(addr)&vgapages.mask)+(PhysPt)vga.svga.bank_read_full; /* masking with vga.mem.memmask not necessary */
+	static INLINE PhysPt map(const PhysPt addr,const PhysPt bank) {
+		return (PAGING_GetPhysicalAddress(addr)&vgapages.mask)+bank; /* masking with vga.mem.memmask not necessary */
 	}
 
 	// planar byte offset = addr >> 2       (shift 2 bits to the right)
@@ -544,7 +549,7 @@ public:
 		else if (sizeof(T) == 2) /* 16-bit to two 8-bit */
 			return (uint16_t)do_read<uint8_t>(a) + ((uint16_t)do_read<uint8_t>(a+1) << (uint32_t)8u);
 		else
-			return (T)readHandler8(map(a));
+			return (T)readHandler8(map(a,(PhysPt)vga.svga.bank_read_full));
 	}
 	template <typename T=uint8_t> static INLINE void do_write(const PhysPt a,const T v) {
 		if (sizeof(T) == 4) /* split 32-bit to two 16-bit */
@@ -552,7 +557,7 @@ public:
 		else if (sizeof(T) == 2) /* split 16-bit to two 8-bit */
 			{ do_write<uint8_t>(a,uint8_t(v)); do_write<uint8_t>(a+1,uint8_t(v >> (T)8u)); }
 		else
-			writeHandler8(map(a),v);
+			writeHandler8(map(a,(PhysPt)vga.svga.bank_write_full),v);
 	}
 
 	uint8_t readb(PhysPt addr) override {
@@ -578,8 +583,8 @@ public:
 class VGA_UnchainedVGA_Handler : public PageHandler {
 public:
 	VGA_UnchainedVGA_Handler() : PageHandler(PFLAG_NOCODE) {}
-	static INLINE PhysPt map(const PhysPt addr) {
-		return (PAGING_GetPhysicalAddress(addr)&vgapages.mask)+(PhysPt)vga.svga.bank_read_full; /* masking with vga.mem.memmask>>2 not necessary */
+	static INLINE PhysPt map(const PhysPt addr,const PhysPt bank) {
+		return (PAGING_GetPhysicalAddress(addr)&vgapages.mask)+bank; /* masking with vga.mem.memmask>>2 not necessary */
 	}
 
 	static INLINE uint8_t readHandler8(PhysPt addr) {
@@ -597,7 +602,7 @@ public:
 		else if (sizeof(T) == 2) /* 16-bit to two 8-bit */
 			return (uint16_t)do_read<uint8_t>(a) + ((uint16_t)do_read<uint8_t>(a+1) << (uint32_t)8u);
 		else
-			return (T)readHandler8(map(a));
+			return (T)readHandler8(map(a,(PhysPt)vga.svga.bank_read_full));
 	}
 	template <typename T=uint8_t> static INLINE void do_write(const PhysPt a,const T v) {
 		if (sizeof(T) == 4) /* split 32-bit to two 16-bit */
@@ -605,7 +610,7 @@ public:
 		else if (sizeof(T) == 2) /* split 16-bit to two 8-bit */
 			{ do_write<uint8_t>(a,uint8_t(v)); do_write<uint8_t>(a+1,uint8_t(v >> (T)8u)); }
 		else
-			writeHandler8(map(a),v);
+			writeHandler8(map(a,(PhysPt)vga.svga.bank_write_full),v);
 	}
 
 	uint8_t readb(PhysPt addr) override {
@@ -638,7 +643,7 @@ public:
 
 	/* must mask for writing because the write handler does array lookup */
 	static INLINE PhysPt map(const PhysPt addr) {
-		return ((PAGING_GetPhysicalAddress(addr)&vgapages.mask)+(PhysPt)vga.svga.bank_read_full)&(vga.mem.memmask>>2u);
+		return ((PAGING_GetPhysicalAddress(addr)&vgapages.mask)+(PhysPt)vga.svga.bank_write_full)&(vga.mem.memmask>>2u);
 	}
 
 	static INLINE void writeHandler8(PhysPt addr, uint8_t val) {
@@ -2531,22 +2536,109 @@ void MEM_ResetPageHandler_Unmapped(Bitu phys_page, Bitu pages);
 void MEM_ResetPageHandler_RAM(Bitu phys_page, Bitu pages);
 
 extern void DISP2_SetPageHandler(void);
+#include "vga_mode_memory_selection.h"
+#include "vga_bank_reconstruction.h"
+#include "vga_aperture_plan.h"
+#include "vga_aperture_context.h"
+#include "vga_page_record.h"
+// Stable IDs for the qualified planar/chained/linear aperture handlers only.
+// Other machine routes, RAM overlays and MMIO refuse; readiness stays strict.
+bool VGA_LFBLogicalBytes(std::string &bytes,bool install,bool encode) {
+    PageHandler *const handlers[]={nullptr,&vgaph.lfb,&vgaph.lfb_slow};
+    uint32_t fields[]={vga.lfb.page,vga.lfb.addr,vga.lfb.mask};uint8_t id=0;
+    std::string route;
+    if(encode){
+        if(vga.lfb.handler){for(id=1;id<3;++id)if(handlers[id]==vga.lfb.handler)break;if(id==3)return false;}
+        if(fields[0]>=0x100000 || !MEM_LFBLogicalBytes(route,false,true,&vgaph.lfb,&vgaph.lfb_slow,&vgaph.mmio))return false;
+        std::string out="VL01";
+        for(auto value:fields)for(unsigned b=0;b<4;++b)out.push_back(char(value>>(8*b)));
+        out.push_back(char(id));out+=route;bytes.swap(out);return true;
+    }
+    if(bytes.size()!=55 || bytes.compare(0,4,"VL01"))return false;
+    for(unsigned f=0;f<3;++f){fields[f]=0;for(unsigned b=0;b<4;++b)fields[f]|=uint32_t(static_cast<unsigned char>(bytes[4+4*f+b]))<<(8*b);}
+    id=static_cast<unsigned char>(bytes[16]);
+    if(id>2 || fields[0]>=0x100000)return false;
+    if(!MEM_LFBLogicalBytes(bytes,false,false,&vgaph.lfb,&vgaph.lfb_slow,&vgaph.mmio,17))return false;
+    if(!install)return true;
+    if(!MEM_LFBLogicalBytes(bytes,true,false,&vgaph.lfb,&vgaph.lfb_slow,&vgaph.mmio,17))return false;
+    vga.lfb.page=fields[0];vga.lfb.addr=fields[1];vga.lfb.mask=fields[2];vga.lfb.handler=handlers[id];
+    return true;
+}
+bool VGA_PageLogicalBytes(std::string &bytes,bool install,bool encode) {
+    if(machine!=MCH_VGA && machine!=MCH_EGA)return false;
+    PageHandler *const handlers[]={nullptr,&vgaph.empty,&vgaph.cvga,
+        &vgaph.cvga_slow,&vgaph.cvga_et4000_slow,&vgaph.uvga,
+        &vgaph.uvga_fast,&vgaph.map,&vgaph.map_slow};
+    return VGA_PageRecord(bytes,install,encode,vgapages.base,vgapages.mask,
+        non_cga_ignore_oddeven_engage,
+        [&](unsigned i)->uint8_t {
+            const auto handler=MEM_GetPageHandler(0xa0+i);
+            for(uint8_t id=1;id<9;++id)if(handler==handlers[id])return id;
+            return 0;
+        },
+        [&](unsigned i,uint8_t id){MEM_SetPageHandler(0xa0+i,1,handlers[id]);},
+        [](){PAGING_ClearTLB();});
+}
+// Rebuild only ordinary EGA/VGA CPU aperture routes from installed logical
+// owners and resolved configuration. Caller owns bank/cache reconstruction and
+// final TLB invalidation; no drawing setup, register writes or ETen discovery.
+// Unknown mode refuses before any map publication. Not a whole-video installer.
+bool VGA_RebuildCurrentMemoryMapping(const VGA_ApertureContext &context,bool install=true) {
+    if(machine!=MCH_VGA && machine!=MCH_EGA)return false;
+    if(!VGA_ValidApertureContext(context,vga.dosboxig.force_A0000,
+                                vga.gfx.miscellaneous))return false;
+    PageHandler *newHandler;
+    VGA_MemorySelection selection;
+    if(!VGA_ResolveModeMemoryHandler(vga.mode,vga.config.chained,
+        vga.config.compatible_chain4,vga.complexity.flags!=0,
+        memio_complexity_optimization,
+        svgaCard==SVGA_TsengET3K || svgaCard==SVGA_TsengET4K,
+        vga_memio_lfb_delay,vga.dosboxig.svga,selection))return false;
+    switch(selection) {
+    case VGA_MemorySelection::Map:newHandler=&vgaph.map;break;
+    case VGA_MemorySelection::MapSlow:newHandler=&vgaph.map_slow;break;
+    case VGA_MemorySelection::Chained:newHandler=&vgaph.cvga;break;
+    case VGA_MemorySelection::ChainedSlow:newHandler=&vgaph.cvga_slow;break;
+    case VGA_MemorySelection::TsengSlow:newHandler=&vgaph.cvga_et4000_slow;break;
+    case VGA_MemorySelection::PlanarFast:newHandler=&vgaph.uvga_fast;break;
+    case VGA_MemorySelection::Planar:newHandler=&vgaph.uvga;break;
+    }
+
+    {
+    const auto aperture=VGA_PlanAperture(vga.dosboxig.force_A0000,
+        vga.gfx.miscellaneous,
+        svgaCard==SVGA_TsengET3K ? 1u : svgaCard==SVGA_TsengET4K ? 2u :
+        svgaCard==SVGA_S3Trio ? 3u : 0u,
+        vga.mem.memmask,context.extended_mode,
+        context.window_size,context.window_literal,context.fill_ram);
+    // All source-mode/context validation and detached planning precedes the
+    // first native mapping store. Whole-owner preflight can use this same path
+    // without publishing pages or touching any destination resource.
+    if(!install)return true;
+    vga_aperture_fill_ram=context.fill_ram;
+    vgapages.base=aperture.base;vgapages.mask=aperture.mask;
+    VGA_PublishAperture(aperture,
+        [&](unsigned page,unsigned count,VGA_ApertureRoute route){
+            MEM_SetPageHandler(page,count,
+                route==VGA_ApertureRoute::Selected ? newHandler : &vgaph.empty);
+        },
+        [](unsigned page,unsigned count){MEM_ResetPageHandler_RAM(page,count);});
+
+    }
+	if(svgaCard == SVGA_S3Trio && (vga.s3.ext_mem_ctrl & 0x10))
+		MEM_SetPageHandler(VGA_PAGE_A0, 16, &vgaph.mmio);
+
+    return true;
+}
+
 void VGA_SetupHandlers(void) {
 	/* This code inherited from DOSBox SVN confuses bank size with bank granularity.
 	 * This code is enforcing bank granularity. Bank size concerns how much memory is
 	 * mapped to A0000-BFFFF. Most cards expose a window of 64KB. Most cards also have
 	 * a bank granularity of 64KB, but some, like Paradise and Cirrus, have 64KB windows
 	 * and 4KB granularity. */
-	if (svgaCard == SVGA_DOSBoxIG) {
-		vga.svga.bank_read_full = vga.dosboxig.rbank_offset & (~0xFFFu);
-		vga.svga.bank_write_full = vga.dosboxig.wbank_offset & (~0xFFFu);
-	}
-	else {
-		vga.svga.bank_read_full = vga.svga.bank_read*vga.svga.bank_size;
-		vga.svga.bank_write_full = vga.svga.bank_write*vga.svga.bank_size;
-	}
+    VGA_RebuildBankOffsets(vga.svga,vga.dosboxig,svgaCard==SVGA_DOSBoxIG);
 	bool runeten = false;
-	PageHandler *newHandler;
 	switch (machine) {
 	case MCH_OLIVETTI: // Olivetti M24 / AT&T 6300: CGA-class B8000 window (32KB)
 	case MCH_3270PC:   // IBM 3270 PC: CGA-class B8000 window (32KB for the APA board)
@@ -2694,156 +2786,16 @@ void VGA_SetupHandlers(void) {
 		return;
 	}
 
-	/* This should be vga only */
-	switch (vga.mode) {
-		case M_ERROR:
-		default:
-			return;
-		case M_LIN15:
-		case M_LIN16:
-		case M_LIN24:
-		case M_LIN32:
-		case M_PACKED4:
-			newHandler = vga_memio_lfb_delay ? &vgaph.map_slow : &vgaph.map;
-			break;
-		case M_TEXT:
-		case M_CGA2:
-		case M_CGA4:
-		case M_DCGA:
-			/* EGA/VGA emulate CGA modes as chained */
-			/* fall through */
-		case M_LIN8:
-		case M_LIN4:
-		case M_VGA:
-		case M_EGA:
-			if (vga.config.chained) {
-				if (vga.config.compatible_chain4) {
-					if (vga.complexity.flags == 0 && memio_complexity_optimization) {
-						/* The DOS program is not using anything beyond basic memory I/O and does not need the
-						 * raster op, data rotate, and bit planar features at all. Therefore VGA memory I/O
-						 * performance can be improved by assigning a simplified handler that omits that logic */
-						if (svgaCard == SVGA_TsengET3K || svgaCard == SVGA_TsengET4K)
-							newHandler = vga_memio_lfb_delay ? &vgaph.map_slow : &vgaph.map;
-						else
-							newHandler = &vgaph.cvga;
-					}
-					else {
-						/* NTS: ET4000AX cards appear to have a different chain4 implementation from everyone else:
-						 *      the planar memory byte address is address >> 2 and bits A0-A1 select the plane,
-						 *      where all other clones I've tested seem to write planar memory byte (address & ~3)
-						 *      (one byte per 4 bytes) and bits A0-A1 select the plane. Note that the et4000 emulation
-						 *      implemented so far will not trigger this if() condition for 256-color mode. */
-						/* FIXME: Different chain4 implementation on ET4000 noted---is it true also for ET3000? */
-						if (svgaCard == SVGA_TsengET3K || svgaCard == SVGA_TsengET4K)
-							newHandler = &vgaph.cvga_et4000_slow;
-						else
-							newHandler = &vgaph.cvga_slow;
-					}
-				}
-				else if ((vga.complexity.flags != 0 || !memio_complexity_optimization) && (svgaCard == SVGA_TsengET3K || svgaCard == SVGA_TsengET4K) && vga.mode == M_VGA) {
-					/* NTS: Tseng ET4000AX emulation CLEARS the "compatible chain4" flag for 256-color mode which is why this extra check is needed */
-					newHandler = &vgaph.cvga_et4000_slow;
-				}
-				else {
-					/* this is needed for SVGA modes (Paradise, Tseng, S3) because SVGA
-					 * modes do NOT use the chain4 configuration. For Tseng ET4000AX
-					 * emulation this map handler also handles chained 256-color mode
-					 * because of the different way that the memory address is mapped
-					 * to bitplane. */
-					newHandler = vga_memio_lfb_delay ? &vgaph.map_slow : &vgaph.map;
-				}
-			} else {
-				if (vga.complexity.flags == 0 && memio_complexity_optimization && (vga.mode == M_EGA || vga.mode == M_VGA))
-					newHandler = &vgaph.uvga_fast;
-				else
-					newHandler = &vgaph.uvga;
-			}
-			break;
-		case M_AMSTRAD:
-			newHandler = vga_memio_lfb_delay ? &vgaph.map_slow : &vgaph.map;
-			break;
-	}
-
-	if (vga.dosboxig.svga && !(vga.mode == M_EGA || vga.mode == M_LIN4)/*non-planar modes only*/) {
-		newHandler = vga_memio_lfb_delay ? &vgaph.map_slow : &vgaph.map;
-	}
 
 	// Workaround for ETen Chinese DOS system (e.g. ET24VA)
 	if ((dos.loaded_codepage == 936 || dos.loaded_codepage == 950 || dos.loaded_codepage == 951) && RunningProgram.size() > 3 && !strncmp(RunningProgram.c_str(), "ET", 2)) enveten = true;
 	runeten = !vga_fill_inactive_ram && enveten && (dos.loaded_codepage == 936 || dos.loaded_codepage == 950 || dos.loaded_codepage == 951) && ((RunningProgram.size() > 3 && !strncmp(RunningProgram.c_str(), "ET", 2)) || !TTF_using());
 
-	if (vga.dosboxig.force_A0000) {
-		vgapages.base = VGA_PAGE_A0;
-		vgapages.mask = 0xffff & vga.mem.memmask;
-		MEM_SetPageHandler( VGA_PAGE_A0, 16, newHandler );
-		MEM_SetPageHandler( VGA_PAGE_B0, 16, &vgaph.empty ); // NTS: Windows 3.1 may have debug output functions that write to a second MDA display
-	}
-	else {
-		switch ((vga.gfx.miscellaneous >> 2) & 3) {
-			case 0:
-				vgapages.base = VGA_PAGE_A0;
-				switch (svgaCard) {
-					case SVGA_TsengET3K:
-					case SVGA_TsengET4K:
-						vgapages.mask = 0x1ffff & vga.mem.memmask;
-						break;
-						/* NTS: Looking at the official ET4000 programming guide, it does in fact support the full 128KB */
-					case SVGA_S3Trio:
-					default:
-						vgapages.mask = 0xffff & vga.mem.memmask;
-						break;
-				}
-				if (CurMode && CurMode->mode >= 0x14/*VESA BIOS or extended mode*/ && (vbe_window_size < 0x10000/*64KB*/ || vbe_window_size_literal)) {
-					unsigned int pages = (vbe_window_size + 0xFFFu) >> 12u; /* bytes to pages, round up */
-					if (pages > 32) pages = 32;
-					assert(pages != 0u);
-
-					/* map only what the window size determines, make the rest empty */
-					MEM_SetPageHandler(VGA_PAGE_A0, pages, newHandler );
-					MEM_SetPageHandler(VGA_PAGE_A0 + pages, 32 - pages, &vgaph.empty );
-				}
-				else {
-					/*full 128KB */
-					MEM_SetPageHandler(VGA_PAGE_A0, 32, newHandler );
-				}
-				break;
-			case 1:
-				vgapages.base = VGA_PAGE_A0;
-				vgapages.mask = 0xffff & vga.mem.memmask;
-				MEM_SetPageHandler( VGA_PAGE_A0, 16, newHandler );
-				if (vga_fill_inactive_ram || runeten)
-					MEM_ResetPageHandler_RAM( VGA_PAGE_B0, 16);
-				else
-					MEM_SetPageHandler( VGA_PAGE_B0, 16, &vgaph.empty );
-				break;
-			case 2:
-				vgapages.base = VGA_PAGE_B0;
-				vgapages.mask = 0x7fff & vga.mem.memmask;
-				MEM_SetPageHandler( VGA_PAGE_B0, 8, newHandler );
-				if (vga_fill_inactive_ram || runeten) {
-					MEM_ResetPageHandler_RAM( VGA_PAGE_A0, 16 );
-					MEM_ResetPageHandler_RAM( VGA_PAGE_B8, 8 );
-				} else {
-					MEM_SetPageHandler( VGA_PAGE_A0, 16, &vgaph.empty );
-					MEM_SetPageHandler( VGA_PAGE_B8, 8, &vgaph.empty );
-				}
-				break;
-			case 3:
-				vgapages.base = VGA_PAGE_B8;
-				vgapages.mask = 0x7fff & vga.mem.memmask;
-				MEM_SetPageHandler( VGA_PAGE_B8, 8, newHandler );
-				if (vga_fill_inactive_ram || runeten) {
-					MEM_ResetPageHandler_RAM( VGA_PAGE_A0, 16 );
-					MEM_ResetPageHandler_RAM( VGA_PAGE_B0, 8 );
-				} else {
-					MEM_SetPageHandler( VGA_PAGE_A0, 16, &vgaph.empty );
-					MEM_SetPageHandler( VGA_PAGE_B0, 8, &vgaph.empty );
-				}
-				break;
-		}
-	}
-	if(svgaCard == SVGA_S3Trio && (vga.s3.ext_mem_ctrl & 0x10))
-		MEM_SetPageHandler(VGA_PAGE_A0, 16, &vgaph.mmio);
+    { // Keep resolved context clear of legacy machine-route gotos.
+    const VGA_ApertureContext context{bool(CurMode && CurMode->mode>=0x14),
+        vbe_window_size,vbe_window_size_literal,bool(vga_fill_inactive_ram || runeten)};
+    if(!VGA_RebuildCurrentMemoryMapping(context))return;
+    }
 
 	/* NTS: Based on a discussion on GitHub [https://github.com/joncampbell123/dosbox-x/issues/4042] and
 	 *      on Vogons [https://www.vogons.org/viewtopic.php?t=45808] it makes logical sense that Chain 4
@@ -2853,9 +2805,7 @@ void VGA_SetupHandlers(void) {
 	 *
 	 *      If chain 4 (or "compatible chain 4") is enabled, then ignore odd/even mode.
 	 *      If neither text nor CGA display mode and requested by the user through dosbox.conf, ignore odd/even mode. */
-	non_cga_ignore_oddeven_engage =
-		(vga.seq.memory_mode & 8/*Chain 4 enable*/) ||
-		(non_cga_ignore_oddeven && !(vga.mode == M_TEXT || vga.mode == M_CGA2 || vga.mode == M_CGA4));
+    VGA_RebuildOddEvenPolicy();
 
 range_done:
 #if C_DEBUG
@@ -2998,6 +2948,10 @@ void VGA_SetupMemory() {
 }
 
 // save state support
+// Chained handler already represented by the logical VGA aperture
+// codecs. Kept separate so the legacy save-state index table is unchanged.
+void *VGA_LogicalPageHandlers[1] = { &vgaph.cvga };
+
 void *VGA_PageHandler_Func[16] =
 {
 	(void *) &vgaph.map,
@@ -3042,22 +2996,28 @@ void POD_Save_VGA_Memory( std::ostream& stream )
 
 void POD_Load_VGA_Memory( std::istream& stream )
 {
-	// - static ptrs
-	//uint8_t* linear;
-	//uint8_t* linear_orgptr;
+    // Read the entire local payload before mutating guest video memory or its
+    // routing coordinates. Dimensions/allocation belong to the destination.
+    if (!stream || (vga.mem.memsize && !vga.mem.linear)) {
+        stream.setstate(std::ios::failbit);
+        return;
+    }
+    std::vector<uint8_t> staged;
+    try {
+        staged.resize(vga.mem.memsize);
+    } catch (const std::bad_alloc&) {
+        stream.setstate(std::ios::failbit);
+        return;
+    }
+    auto staged_pages=vgapages;
+    if (!staged.empty()) READ_POD_SIZE(staged.data(), staged.size());
+    READ_POD(&staged_pages, staged_pages);
+    if (!stream) return;
+    if (!staged.empty()) memcpy(vga.mem.linear,staged.data(),staged.size());
+    vgapages=staged_pages;
+}
 
-
-	// - pure data
-	READ_POD_SIZE( vga.mem.linear, sizeof(uint8_t) * vga.mem.memsize);
-
-	//***************************************************
-	//***************************************************
-
-	// static globals
-
-	// - pure struct data
-	READ_POD( &vgapages, vgapages );
-
-	// - static classes
-	//READ_POD( &vgaph, vgaph );
+#include "vga_latch.h"
+bool VGA_LatchLogicalBytes(std::string &bytes,bool install,bool encode) {
+    return VGA_LatchRecord(bytes,install,encode,vga.latch.d);
 }

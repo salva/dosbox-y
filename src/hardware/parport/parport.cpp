@@ -19,6 +19,9 @@
 
 #include <string.h>
 #include <ctype.h>
+#include <typeinfo>
+#include <stdexcept>
+#include <new>
 
 #include "control.h"
 #include "dosbox.h"
@@ -79,6 +82,20 @@ uint16_t device_LPT::GetInformation(void) {
 }
 
 const char* lptname[]={"LPT1","LPT2","LPT3","LPT4","LPT5","LPT6","LPT7","LPT8","LPT9"};
+bool PARALLEL_CheckpointDeviceIdentity(const DOS_Device *device,unsigned &port) {
+    if(!device || typeid(*device)!=typeid(device_LPT))return false;
+    const auto *wrapper=static_cast<const device_LPT*>(device);
+    const auto *owner=wrapper->pportclass;
+    unsigned found=9;
+    for(unsigned i=0;i<9;++i)if(owner && parallelPortObjects[i]==owner){
+        if(found!=9)return false;
+        found=i;
+    }
+    if(found==9 || wrapper->num!=found || owner->port_nr!=found ||
+       owner->mydosdevice!=device || !device->name || strcmp(device->name,lptname[found]))return false;
+    port=found;return true;
+}
+
 device_LPT::device_LPT(uint8_t num, class CParallel* pp) {
 	pportclass = pp;
 	SetName(lptname[num]);
@@ -95,9 +112,29 @@ device_LPT::~device_LPT() {
 }
 #endif
 
+bool PARALLEL_CheckpointPrinterTarget(int &target) {
+    for(unsigned i=0;i<9;++i)if(auto *owner=parallelPortObjects[i]){
+        unsigned port=9;
+        bool supported=typeid(*owner)==typeid(CFileLPT);
+#if C_PRINTER
+        supported=supported || typeid(*owner)==typeid(CPrinterRedir);
+#endif
+        if(!supported || !PARALLEL_CheckpointDeviceIdentity(owner->mydosdevice,port) || port!=i)return false;
+        target=int(i);return true;
+    }
+    target=-1;return true;
+}
+
+bool PARALLEL_CheckpointEventValue(Bitu value) {
+    const unsigned index=unsigned(value&15);
+    if(index>=9 || (value>>4)>UINT16_MAX || (value>>4)!=0)return false;
+    const auto *owner=parallelPortObjects[index];
+    return owner && owner->port_nr==index && typeid(*owner)==typeid(CFileLPT);
+}
+
 static void Parallel_EventHandler(Bitu val) {
 	Bitu serclassid=val&0xf;
-	if (parallelPortObjects[serclassid])
+	if (serclassid<9 && parallelPortObjects[serclassid])
 		parallelPortObjects[serclassid]->handleEvent((uint16_t)(val>>4ul));
 }
 
@@ -770,4 +807,226 @@ void PARALLEL_Init () {
 		AddVMEventFunction(VM_EVENT_DOS_EXIT_BEGIN,AddVMEventFunctionFuncPair(PARALLEL_OnDOSKernelExit));
 		AddVMEventFunction(VM_EVENT_DOS_INIT_KERNEL_READY,AddVMEventFunctionFuncPair(PARALLEL_OnDOSKernelInit));
 	}
+}
+
+
+// File resources and events are separate dependencies: this aggregate preserves
+// stopped logical latches only and never opens/closes output as an install step.
+namespace {
+static bool PARALLEL_IsPrinter(const CParallel *port) {
+#if C_PRINTER
+    return port && typeid(*port)==typeid(CPrinterRedir);
+#else
+    (void)port;return false;
+#endif
+}
+static bool PARALLEL_DescribePort(const CParallel *port,SaveState::FileMachineOwner &model) {
+    if(typeid(*port)==typeid(CFileLPT))return static_cast<const CFileLPT*>(port)->describeCheckpointOwner(model);
+#if C_PRINTER
+    if(PARALLEL_IsPrinter(port))return static_cast<const CPrinterRedir*>(port)->describeCheckpointOwner(model);
+#endif
+    return false;
+}
+static bool PARALLEL_FileInventory() {
+    for(unsigned i=0;i<9;++i)if(auto *port=parallelPortObjects[i]){
+        if(port->port_nr!=i || port->base>0xfffd || port->irq>15)return false;
+        SaveState::FileMachineOwner model;
+        if(!PARALLEL_DescribePort(port,model))return false;
+    }
+    return true;
+}
+static bool PARALLEL_LogicalPorts(std::string &bytes,bool capture,bool apply) {
+    try {
+    if(!PARALLEL_FileInventory())return false;
+    bool printer=false;
+    for(unsigned i=0;i<9;++i)if(auto *port=parallelPortObjects[i]){
+        if(PARALLEL_IsPrinter(port)){printer=true;continue;}
+        const auto *file=static_cast<CFileLPT*>(port);
+        if(file->fileOpen || file->file)return false;
+    }
+    std::string output="LP03",parts[9],prefix,service;size_t at=110;
+    if(capture){if(!FILELPT_CheckpointActionPrefix(prefix,true,false))return false;output+=prefix;}
+    else {
+        if(bytes.size()<110 || bytes.compare(0,4,"LP03"))return false;
+        prefix=bytes.substr(4,106);
+        if(!FILELPT_CheckpointActionPrefix(prefix,false,false))return false;
+    }
+    for(unsigned i=0;i<9;++i){
+        auto *port=parallelPortObjects[i];
+        const uint8_t kind=port?(PARALLEL_IsPrinter(port)?2:1):0;
+        uint32_t length=0;
+        if(capture){
+            output.push_back(char(kind));
+            if(kind==1 && !static_cast<CFileLPT*>(port)->checkpointLatches(parts[i]))return false;
+            if(parts[i].size()>UINT32_MAX)return false;
+            length=uint32_t(parts[i].size());
+            for(unsigned j=0;j<4;++j)output.push_back(char(length>>(8*j)));
+            output+=parts[i];
+        }else{
+            if(bytes.size()-at<5 || uint8_t(bytes[at++])!=kind)return false;
+            for(unsigned j=0;j<4;++j)length|=uint32_t(uint8_t(bytes[at++]))<<(8*j);
+            if(length>bytes.size()-at || (kind!=1 && length))return false;
+            parts[i]=bytes.substr(at,length);at+=length;
+            if(kind==1 && !static_cast<CFileLPT*>(port)->restoreLatches(parts[i],false))return false;
+        }
+    }
+#if C_PRINTER
+    if(capture && printer && !PRINTER_CheckpointState(service,true,false))return false;
+#endif
+    if(capture){
+        if(service.size()>UINT32_MAX)return false;
+        for(unsigned j=0;j<4;++j)output.push_back(char(uint32_t(service.size())>>(8*j)));
+        output+=service;bytes.swap(output);return true;
+    }
+    if(bytes.size()-at<4)return false;
+    uint32_t length=0;
+    for(unsigned j=0;j<4;++j)length|=uint32_t(uint8_t(bytes[at++]))<<(8*j);
+    if(length!=bytes.size()-at || bool(length)!=printer)return false;
+    service=bytes.substr(at,length);
+#if C_PRINTER
+    if(printer && !PRINTER_CheckpointState(service,false,false))return false;
+#endif
+    if(!apply)return true;
+    // The shared service performs all allocation/native staging before mutation.
+    // Remaining prefix/file codecs assign fixed storage only. Never install the
+    // printer once per slot: all redirections point to this same service.
+#if C_PRINTER
+    if(printer && !PRINTER_CheckpointState(service,false,true))return false;
+#endif
+    if(!FILELPT_CheckpointActionPrefix(prefix,false,true))
+        throw std::logic_error("parallel prefix admission lost during install");
+    for(unsigned i=0;i<9;++i)if(auto *port=parallelPortObjects[i])
+        if(!PARALLEL_IsPrinter(port) && !static_cast<CFileLPT*>(port)->restoreLatches(parts[i],true))
+            throw std::logic_error("parallel aggregate admission lost during install");
+    return true;
+    } catch(const std::bad_alloc &) {
+        // Inventory/framing and shared printer staging allocate before effects.
+        // After shared install only admitted fixed prefix/file stores remain.
+        return false;
+    }
+}
+class SerializeParallelPorts : public SerializeGlobalPOD {
+public:
+    SerializeParallelPorts():SerializeGlobalPOD("ParallelPorts"){}
+    uint32_t fileSchema() const override{return 3;}
+    const char *fileStateRejection() const override {
+        if(!PARALLEL_FileInventory())return "parallel_backend_unsupported";
+        bool printer=false;
+        for(unsigned i=0;i<9;++i)if(auto *port=parallelPortObjects[i]){
+            if(PARALLEL_IsPrinter(port)){printer=true;continue;}
+            const auto *file=static_cast<CFileLPT*>(port);
+            if(file->fileOpen || file->file)return "parallel_output_resource_unqualified";
+            return "parallel_ports_runtime_unqualified";
+        }
+        std::string bytes;
+        if(!PARALLEL_LogicalPorts(bytes,true,false) || !PARALLEL_LogicalPorts(bytes,false,false))
+            return "parallel_ports_logical_state_rejected";
+        if(printer && !const_cast<SerializeParallelPorts*>(this)->prepareFileInstall(bytes))
+            return "parallel_printer_runtime_unqualified";
+        return "";
+    }
+    bool describeFileMachine(SaveState::FileMachineDescription &description) const override {
+        if(!PARALLEL_FileInventory())return false;
+        SaveState::FileMachineDescription staged;
+        SaveState::FileMachineOwner aggregate;
+        aggregate.instance="parallelports";aggregate.model="dosbox-x.parallel-ports";
+        aggregate.model_schema=1;aggregate.hardware=false;staged.owners.push_back(aggregate);
+        staged.bindings.push_back({"parallelports","ParallelPorts","","parallelports",3});
+        for(unsigned i=0;i<9;++i)if(auto *port=parallelPortObjects[i]){
+            SaveState::FileMachineOwner owner;
+            if(!PARALLEL_DescribePort(port,owner))return false;
+            staged.owners.push_back(owner);
+            staged.resources.push_back({owner.instance,"port",port->base,3});
+            staged.resources.push_back({owner.instance,"irq",port->irq,1});
+            staged.links.push_back({"parallelports","port"+std::to_string(i),owner.instance});
+            staged.bindings.push_back({owner.instance,"ParallelPorts","port"+std::to_string(i),"parallelports",3});
+        }
+        bool printer=false;
+        for(unsigned i=0;i<9;++i)if(PARALLEL_IsPrinter(parallelPortObjects[i])){
+            printer=true;staged.links.push_back({"lpt"+std::to_string(i+1),"printer-service","printer0"});
+        }
+        if(printer){
+            SaveState::FileMachineOwner service;
+#if C_PRINTER
+            if(!PRINTER_DescribeService(service))return false;
+            std::string bytes;std::function<bool()> prepared;
+            if(PRINTER_CheckpointState(bytes,true,false) && PRINTER_PrepareDormant(bytes,prepared))
+                service.model="dosbox-x.dormant-printer-service";
+#else
+            return false;
+#endif
+            staged.owners.push_back(service);
+            staged.bindings.push_back({"printer0","ParallelPorts","printer-service","parallelports",3});
+        }
+        // PRN selects first installed slot, not a separately constructed backend.
+        for(unsigned i=0;i<9;++i)if(parallelPortObjects[i]){
+            staged.links.push_back({"dos0","prn-forward-target","lpt"+std::to_string(i+1)});break;
+        }
+        description.owners.insert(description.owners.end(),staged.owners.begin(),staged.owners.end());
+        description.resources.insert(description.resources.end(),staged.resources.begin(),staged.resources.end());
+        description.links.insert(description.links.end(),staged.links.begin(),staged.links.end());
+        description.bindings.insert(description.bindings.end(),staged.bindings.begin(),staged.bindings.end());
+        return true;
+    }
+    bool validateFileBytes(const std::string &bytes) const override {
+        auto staged=bytes;return PARALLEL_LogicalPorts(staged,false,false);
+    }
+    void getFileBytes(std::ostream &out) override {
+        std::string bytes;if(!PARALLEL_LogicalPorts(bytes,true,false)){out.setstate(std::ios::failbit);return;}
+        out.write(bytes.data(),bytes.size());
+    }
+    std::unique_ptr<SaveState::FileInstallStage> prepareFileInstall(const std::string &bytes) override {
+        // Disabled ports and dormant printer redirections only. File output
+        // backends remain unqualified. Prepare the shared service once.
+        struct Stage final : SaveState::FileInstallStage {
+            std::function<bool()> prefix,printer;
+            CParallel *ports[9]={};Bitu bases[9]={};uint8_t irqs[9]={};bool used=false;
+            bool commit() noexcept override {
+                if(used)return false;used=true;
+                for(unsigned i=0;i<9;++i)
+                    if(parallelPortObjects[i]!=ports[i] ||
+                       (ports[i] && (ports[i]->base!=bases[i] || ports[i]->irq!=irqs[i] ||
+                                    ports[i]->port_nr!=i || !PARALLEL_IsPrinter(ports[i]))))return false;
+                if(printer && !printer())return false;
+                return prefix();
+            }
+        };
+        bool printer=false;
+        for(auto *port:parallelPortObjects)if(port){
+            if(!PARALLEL_IsPrinter(port))return {};
+            printer=true;
+        }
+        auto copy=bytes;if(!PARALLEL_LogicalPorts(copy,false,false))return {};
+        auto stage=std::unique_ptr<Stage>(new Stage);
+        for(unsigned i=0;i<9;++i){
+            stage->ports[i]=parallelPortObjects[i];
+            if(stage->ports[i]){stage->bases[i]=stage->ports[i]->base;stage->irqs[i]=stage->ports[i]->irq;}
+        }
+        if(!FILELPT_PrepareActionPrefix(bytes.substr(4,106),stage->prefix))return {};
+        if(printer){
+#if C_PRINTER
+            // The validated LP03 inventory has nine zero-length printer/empty
+            // contributions, followed by the one shared service length/payload.
+            if(!PRINTER_PrepareDormant(bytes.substr(159),stage->printer))return {};
+#else
+            return {};
+#endif
+        }
+        return stage;
+    }
+    bool installFileBytes(const std::string &bytes) override {
+        auto staged=bytes;return PARALLEL_LogicalPorts(staged,false,true);
+    }
+} parallel_ports_state;
+}
+
+void *Parallel_EventHandler_PIC_Event=(void*)((uintptr_t)Parallel_EventHandler);
+
+// Stable strict IO02 handler identities. Append-only in each direction;
+// registering routes does not qualify the parallel backend's mutable state.
+void IO_CheckpointRegistry_src_hardware_parport_parport_cpp(
+        std::vector<std::pair<IO_ReadHandler*,uint16_t>> &reads,
+        std::vector<std::pair<IO_WriteHandler*,uint16_t>> &writes) {
+    reads.push_back({PARALLEL_Read,41});
+    writes.push_back({PARALLEL_Write,40});
 }
