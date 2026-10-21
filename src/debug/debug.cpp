@@ -5398,6 +5398,10 @@ bool DEBUG_DetachNativeExecution(NativeDebug::Attachment attachment) {
     if (Debugger_PredicateHeld() || !Debugger_LuaSessionCanDetach()) return false;
 #endif
     CBreakpoint::DeleteSession(attachment.serial);
+    // CPU syscall and VGA retrace stops are session instrumentation, not
+    // CBreakpoint entries. Active work and live leases have drained here.
+    Clear_SYSENTER_Debug();
+    DEBUG_HaltOnRetrace=false;
     // Parser-owned observations and command input are session resources too.
     // Keep guest edits, but do not expose an old search/symbol or execute an
     // old partially typed command after a different debugger attaches.

@@ -47,11 +47,16 @@ def run(bridge):
    os.write(master,b'SR AX 5678\n');drain(.5);os.write(master,b'\x1b[20~');drain(.5)
    assert b'breakpoint admission refused' in (d/'pty.log').read_bytes()
    assert b'F000:C9B0' in request('REQ inventory EXEC BPLIST')
+   assert b'Breakpoint on SYSENTER set' in request('REQ sysenter_old EXEC BPSYSENTER')
+   assert b'Breakpoint on SYSEXIT set' in request('REQ sysexit_old EXEC BPSYSEXIT')
    conn.close();conn=None;drain(1.5)
    conn,_=listener.accept();conn.setblocking(False);buf=b'';drain(.5)
    again=request('REQ again EXEC STEPIN')
    assert b'OK' in again and b'AX=1234' in again
    assert b'F000:C9B0' not in request('REQ clean EXEC BPLIST')
+   # Distinct IDs: the replacement's first toggles must set, not clear old flags.
+   assert b'Breakpoint on SYSENTER set' in request('REQ sysenter_new EXEC BPSYSENTER')
+   assert b'Breakpoint on SYSEXIT set' in request('REQ sysexit_new EXEC BPSYSEXIT')
    # Use a two-byte loop rather than single-stepping an unbounded BIOS callback.
    request('REQ handoffmem EXEC SM 1000:0 EB FE')
    request('REQ handoffcs EXEC SR CS 1000')

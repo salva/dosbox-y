@@ -6,7 +6,9 @@ one exact Attachment at the native owner; there is no transferable Claim. Each
 parser ingress supplies its attachment explicitly. An empty parser context never
 implicitly attaches Interactive. Result release retains the attachment. `DETACH`
 and bridge disconnect close admission, stop/unwind any active grant and dispose
-session instrumentation before replacement attachment.
+session instrumentation before replacement attachment. Disposal includes CPU
+SYSENTER/SYSEXIT stop flags and the pending VGA retrace stop, after active work
+and live leases drain. These flags are not entries in the breakpoint list.
 
 ## Semantic inventory
 

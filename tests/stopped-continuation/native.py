@@ -87,6 +87,8 @@ static int cleared_breakpoint=0,register_updates=0;
 static void DEBUG_AgentClearLastBreakpoint(){++cleared_breakpoint;}
 static void DrawRegistersUpdateOld(){++register_updates;}
 static bool DEBUG_HaltOnRetrace=false,logBuffSuppressConsole=false,logBuffSuppressConsoleNeedUpdate=false,is_paused=false;
+static bool break_sysenter=false,break_sysexit=false;
+static bool Clear_SYSENTER_Debug(){break_sysenter=false;break_sysexit=false;return true;}
 static void DrawCode(){} static void DrawInput(){}
 static void DEBUG_RefreshPage(int){} static void GFX_SetTitle(int,int,int,bool){}
 struct Menu;struct MenuItem {MenuItem &check(bool){return *this;} void refresh_item(Menu&){}};
@@ -152,7 +154,11 @@ int main(){
  assert(DEBUG_CommandSession().serial==parser_owner.serial);
  command_attachment={};
  assert(!DEBUG_CommandSession().serial);
+ break_sysenter=break_sysexit=DEBUG_HaltOnRetrace=true;
+ assert(!DEBUG_DetachNativeExecution(NativeDebug::Attachment{UINT64_MAX}));
+ assert(break_sysenter && break_sysexit && DEBUG_HaltOnRetrace);
  assert(DEBUG_DetachNativeExecution(parser_owner));
+ assert(!break_sysenter && !break_sysexit && !DEBUG_HaltOnRetrace);
  {
   // Each independent ceiling ends a grant, including zero-decoder waits.
   for (int ceiling=0;ceiling<3;++ceiling) {
@@ -455,7 +461,9 @@ int main(){
  assert(exact_bridge.serial);
  assert(!DEBUG_DetachNativeExecution(NativeDebug::Attachment{UINT64_MAX}));
  assert(CPU_Cycles==3 && !debugging);
+ break_sysenter=break_sysexit=DEBUG_HaltOnRetrace=true;
  assert(!DEBUG_DetachNativeExecution(exact_bridge));
+ assert(break_sysenter && break_sysexit && DEBUG_HaltOnRetrace);
  assert(debugging && !debug_running && CPU_Cycles==0 && CPU_CycleLeft==cycles_before_detach+3);
  assert(DEBUG_NativeExecutionInFlight());
  const auto decoder_calls_before_detach=native_calls;
@@ -464,6 +472,7 @@ int main(){
  terminal=DEBUG_NativeExecutionResult(exact_bridge);
  assert(terminal && terminal->failed);
  assert(DEBUG_DetachNativeExecution(bridge.attachment));
+ assert(!break_sysenter && !break_sysexit && !DEBUG_HaltOnRetrace);
  assert(!DEBUG_NativeExecutionResult(bridge.attachment));
  // BREAK/pause publishes held without the UI toggle or another decoder entry.
  bridge.attachment=DEBUG_AttachNativeExecution(bridge.frontend,0);bridge.expected=DEBUG_NativeExecutionContext();bridge.resume=true;
