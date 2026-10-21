@@ -6,6 +6,7 @@ namespace NativeDebug {
 enum class Frontend { Interactive, Agent, Predicate, Bridge, Lua };
 enum class State { Empty, Pending, Active, Terminal };
 enum class Admission { Accepted, Busy, StaleContext, UnsafeContext, Capacity };
+enum class Terminal { Held, Budget, Error, LogOpenError, Exception, ContinuationLost, OwnerLost, AttachmentLost, ProgramExit };
 struct Context { uint64_t invocation=0, checkpoint=0; };
 struct Attachment { uint64_t serial=0; };
 struct Request {
@@ -23,6 +24,7 @@ struct Request {
     int log_type=0, log_count=0;
 };
 struct Result {
+    Terminal terminal=Terminal::Held;
     uint64_t operation=0, attachment=0;
     Frontend frontend=Frontend::Interactive;
     Context start, end;
@@ -61,7 +63,7 @@ public:
     bool close(Attachment attachment) {
         if (!attachment.serial || attachment.serial!=attachment_.serial) return false;
         departing_=true;
-        if (state_==State::Active) attachment_lost_=true;
+        if (state_==State::Active || state_==State::Pending) attachment_lost_=true;
         return true;
     }
     bool detach(Attachment attachment) {
@@ -75,11 +77,12 @@ public:
     bool ownerDeparting(uint64_t invocation) {
         if (!invocation || invocation!=invocation_) return false;
         if (state_==State::Pending || state_==State::Active)
-            settle(result_.decoder_calls,true);
+            settle(result_.decoder_calls,true,0,0,0,0,0,0,Terminal::OwnerLost);
         invocation_=0;return true;
     }
     bool canEnqueue() const {return state_==State::Empty && !departing_;}
     State state() const {return state_;}
+    uint64_t operation() const {return state_==State::Empty?0:result_.operation;}
     Context context(uint64_t invocation) {
         if (!invocation || state_==State::Pending || state_==State::Active) return {};
         if (invocation_!=invocation) {
@@ -112,6 +115,7 @@ public:
         state_=State::Active;request=request_;return true;
     }
     void setContinuing(bool continuing) {if (state_==State::Active) request_.resume=continuing;}
+    const Request *pendingRequest() const {return state_==State::Pending?&request_:nullptr;}
     const Request *activeRequest() const {return state_==State::Active?&request_:nullptr;}
     uint32_t decoderCalls() const {return result_.decoder_calls;}
     void startBudget(uint64_t wall_ms, double virtual_ms) {wall_start_=wall_ms;virtual_start_=virtual_ms;}
@@ -125,10 +129,14 @@ public:
     }
     void decoderEntered() {if (state_==State::Active) ++result_.decoder_calls;}
     void settle(uint32_t calls, bool failed, uint16_t cs=0, uint32_t ip=0,
-                uint16_t ax=0,uint16_t bx=0,uint16_t cx=0,uint16_t dx=0) {
+                uint16_t ax=0,uint16_t bx=0,uint16_t cx=0,uint16_t dx=0,
+                Terminal terminal=Terminal::Held) {
         if (state_!=State::Pending && state_!=State::Active) return;
         result_.cs=cs;result_.ip=ip;result_.ax=ax;result_.bx=bx;result_.cx=cx;result_.dx=dx;
         result_.decoder_calls=calls;result_.failed=failed || attachment_lost_;
+        result_.terminal=attachment_lost_?Terminal::AttachmentLost:
+            (terminal!=Terminal::Held?terminal:(failed?Terminal::Error:
+             (result_.budget_exhausted?Terminal::Budget:Terminal::Held)));
         result_.end={invocation_,++checkpoint_};state_=State::Terminal;
     }
     const Result *result(Attachment attachment) const {

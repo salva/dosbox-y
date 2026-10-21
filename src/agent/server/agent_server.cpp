@@ -3,6 +3,7 @@
 #include "agent/agent_server.h"
 
 #include "agent/agent_bridge.h"
+#include "debug.h"
 #include "agent/debugger_adapter.h"
 #include "agent/debugger_output_parser.h"
 #include "agent/trace_store.h"
@@ -475,9 +476,12 @@ public:
 
     struct Operation {
         std::string id;
+        std::uint64_t native_operation = 0;
         SessionState terminal_state = SessionState::Running;
         std::string stop_kind;
         bool complete = false;
+        JsonValue stop_reason;
+        std::uint64_t state_revision=0;
     };
 
     struct CachedResponse {
@@ -528,6 +532,8 @@ public:
         std::shared_ptr<AdapterOperation> registers;
         std::mutex mutex;
         bool registers_submitted = false;
+        std::uint64_t native_operation = 0;
+        std::uint64_t stopped_revision = 0;
     };
 
     struct OutputRecord {
@@ -545,6 +551,7 @@ public:
     };
 
     struct Session {
+        std::uint64_t native_operation = 0;
         std::string id;
         std::string target_command;
         SessionState state = SessionState::Starting;
@@ -606,6 +613,7 @@ public:
     virtual std::uint64_t SubmitAfter(std::uint32_t delay_ms, Command command) = 0;
     virtual bool IsReadyForTargetStart() const = 0;
     virtual std::uint64_t EntryBreakpointSequence() const = 0;
+    virtual std::uint64_t ExecutionOperation() const { return 0; }
     virtual bool Continue(std::string* error) const = 0;
     virtual bool Pause(std::string* error) const = 0;
     virtual bool StartTargetAtEntry(const std::string& command,
@@ -643,6 +651,7 @@ public:
 
 class ProductionAgentRuntime final : public AgentRuntime {
 public:
+    std::uint64_t ExecutionOperation() const override { return DEBUG_NativeExecutionOperation(); }
     bool RequireAvailable(std::string* error) const override
     {
         DebuggerAdapter adapter;
@@ -703,11 +712,15 @@ public:
     bool IsReadyForTargetStart() const override { return true; }
     std::uint64_t EntryBreakpointSequence() const override { return 0; }
 
+    std::uint64_t ExecutionOperation() const override { return 1; }
     bool Continue(std::string*) const override { return true; }
 
     bool Pause(std::string*) const override
     {
-        AGENT_NotifyDebuggerStopped(0, 0x100);
+        NativeDebug::Result terminal;
+        terminal.operation=ExecutionOperation();
+        terminal.terminal=NativeDebug::Terminal::Held;
+        AGENT_NotifyDebuggerStopped(0, 0x100, &terminal);
         return true;
     }
 
@@ -720,7 +733,11 @@ public:
         return true;
     }
 
-    bool TerminateTarget(std::string*) const override { return true; }
+    bool TerminateTarget(std::string*) const override
+    {
+        AGENT_NotifyTargetExited();
+        return true;
+    }
 
 #define AGENT_RUNTIME_UNAVAILABLE(method, signature) \
     signature override { SetUnavailable(error); return false; }
@@ -1292,9 +1309,10 @@ bool AgentServer::Start(const AgentConfig& config, std::string* error)
     impl->stopping = false;
     const std::uint64_t generation = ++impl->lifecycle_generation;
     impl->request_path_base = request_path_base;
-    AGENT_SetDebuggerStopListener([state, generation](const std::uint16_t segment, const std::uint32_t instruction_pointer) {
-        OnDebuggerStopped(state, generation, segment, instruction_pointer);
+    AGENT_SetDebuggerStopListener([state, generation](const std::uint16_t segment, const std::uint32_t instruction_pointer, const NativeDebug::Result* terminal) {
+        OnDebuggerStopped(state, generation, segment, instruction_pointer, terminal);
     });
+    AGENT_SetTargetExitListener(TargetExitListener());
 
     if (!impl->transport->Start(config, [state](const std::string& request) {
             return HandleJsonRpcImpl(state, request);
@@ -1304,6 +1322,7 @@ bool AgentServer::Start(const AgentConfig& config, std::string* error)
         impl->started = false;
         impl->stopping = false;
         AGENT_SetDebuggerStopListener(DebuggerStopListener());
+    AGENT_SetTargetExitListener(TargetExitListener());
         return false;
     }
     return true;
@@ -1340,9 +1359,10 @@ bool AgentServer::StartForTest(const AgentConfig& config, std::string* error)
     const std::uint64_t generation = ++impl->lifecycle_generation;
     impl->request_path_base = request_path_base;
     const std::shared_ptr<Impl> state = impl;
-    AGENT_SetDebuggerStopListener([state, generation](const std::uint16_t segment, const std::uint32_t instruction_pointer) {
-        OnDebuggerStopped(state, generation, segment, instruction_pointer);
+    AGENT_SetDebuggerStopListener([state, generation](const std::uint16_t segment, const std::uint32_t instruction_pointer, const NativeDebug::Result* terminal) {
+        OnDebuggerStopped(state, generation, segment, instruction_pointer, terminal);
     });
+    AGENT_SetTargetExitListener(TargetExitListener());
     return true;
 }
 
@@ -1368,6 +1388,7 @@ void AgentServer::Stop()
     // The callback may already have been copied by the emulation thread. It
     // holds shared state and observes stopping, rather than touching this.
     AGENT_SetDebuggerStopListener(DebuggerStopListener());
+    AGENT_SetTargetExitListener(TargetExitListener());
     if (transport)
         transport->Stop();
 
@@ -1604,6 +1625,7 @@ std::string AgentServer::HandleJsonRpcImpl(const std::shared_ptr<Impl>& impl, co
                 return SessionError(parsed.id, kErrorRequestIdConflict,
                                     "request id was already used with a different payload", "REQUEST_ID_CONFLICT", session);
         }
+        if (!retrying_deferred_request) deferred=session->deferred_requests.begin();
         const std::string deferred_session_id = session->id;
         const Impl::DeferredRequest pending = deferred->second;
         lock.unlock();
@@ -1669,16 +1691,30 @@ std::string AgentServer::HandleJsonRpcImpl(const std::shared_ptr<Impl>& impl, co
             if (SubmitEmulationCommandLocked(impl, [impl, session_id, operation_id](const std::uint64_t) {
                     AgentRuntime& adapter = *impl->runtime;
                     std::string command_error;
-                    if (adapter.Continue(&command_error))
+                    if (adapter.Continue(&command_error)) {
+                        std::lock_guard<std::mutex> command_lock(impl->mutex);
+                        if (impl->session && impl->session->id==session_id) {
+                            impl->session->native_operation=adapter.ExecutionOperation();
+                            impl->session->operations.at(operation_id).native_operation=
+                                impl->session->native_operation;
+                        }
                         return;
+                    }
 
                     std::lock_guard<std::mutex> command_lock(impl->mutex);
                     if (!impl->session || impl->session->id != session_id ||
                         impl->session->state != Impl::SessionState::Running)
                         return;
-                    impl->session->state = Impl::SessionState::Stopped;
-                    impl->session->operations.erase(operation_id);
+                    impl->session->state = Impl::SessionState::Failed;
+                    auto &rejected=impl->session->operations.at(operation_id);
+                    rejected.terminal_state=Impl::SessionState::Failed;
+                    rejected.stop_kind="fault";
+                    rejected.complete=true;
+                    impl->session->last_stop_kind="fault";
+                    ++impl->session->state_revision;
                     impl->session->failure_message = command_error;
+                    rejected.stop_reason=StopReason(*impl->session);
+                    rejected.state_revision=impl->session->state_revision;
                     impl->state_changed.notify_all();
                 }) == 0) {
                 session->operations.erase(operation_id);
@@ -1702,6 +1738,7 @@ std::string AgentServer::HandleJsonRpcImpl(const std::shared_ptr<Impl>& impl, co
             operation.id = operation_id;
             operation.terminal_state = Impl::SessionState::Stopped;
             operation.stop_kind = "pause";
+            operation.native_operation = session->native_operation;
             session->operations[operation_id] = operation;
             session->pending_stop_kind = operation.stop_kind;
             const std::string session_id = session->id;
@@ -1714,7 +1751,13 @@ std::string AgentServer::HandleJsonRpcImpl(const std::shared_ptr<Impl>& impl, co
                         std::lock_guard<std::mutex> command_lock(impl->mutex);
                         if (!impl->session || impl->session->id != session_id)
                             return;
-                        impl->session->operations.erase(operation_id);
+                        auto &failed=impl->session->operations.at(operation_id);
+                        failed.terminal_state=Impl::SessionState::Failed;
+                        failed.stop_kind="fault";
+                        failed.stop_reason=Object();
+                        Add(&failed.stop_reason,"kind",String("fault"));
+                        failed.state_revision=impl->session->state_revision;
+                        failed.complete=true;
                         impl->session->pending_stop_kind.clear();
                         impl->session->failure_message = command_error;
                         impl->state_changed.notify_all();
@@ -1765,8 +1808,11 @@ std::string AgentServer::HandleJsonRpcImpl(const std::shared_ptr<Impl>& impl, co
                     response = AGENT_MakeJsonRpcResult(parsed.id, result);
                 } else {
                     JsonValue result = SessionResult(*session);
+                    if (operation->second.state_revision)
+                        Add(&result,"state_revision",JsonValue::Number(std::to_string(operation->second.state_revision)));
                     Add(&result, "state", String(StateName(operation->second.terminal_state)));
-                    Add(&result, "stop_reason", StopReason(*session));
+                    Add(&result, "stop_reason", operation->second.stop_reason.type==JsonType::Null ?
+                        StopReason(*session) : operation->second.stop_reason);
                     response = AGENT_MakeJsonRpcResult(parsed.id, result);
                 }
             }
@@ -1935,6 +1981,10 @@ std::string AgentServer::HandleJsonRpcImpl(const std::shared_ptr<Impl>& impl, co
                             pending->second.complete = true;
                         }
                         ++active.state_revision;
+                        if (pending != active.operations.end()) {
+                            pending->second.stop_reason=StopReason(active);
+                            pending->second.state_revision=active.state_revision;
+                        }
                         impl->state_changed.notify_all();
                         return;
                     }
@@ -1948,6 +1998,8 @@ std::string AgentServer::HandleJsonRpcImpl(const std::shared_ptr<Impl>& impl, co
                         pending->second.stop_kind = "fault";
                         pending->second.complete = true;
                         ++active.state_revision;
+                        pending->second.stop_reason=StopReason(active);
+                        pending->second.state_revision=active.state_revision;
                         impl->state_changed.notify_all();
                     }
                 }) == 0) {
@@ -2185,10 +2237,23 @@ std::string AgentServer::HandleJsonRpcImpl(const std::shared_ptr<Impl>& impl, co
             const std::shared_ptr<Impl::StepOperation> operation(new Impl::StepOperation());
             operation->dispatch.reset(new Impl::AdapterOperation());
             operation->registers.reset(new Impl::AdapterOperation());
+            const std::uint64_t submitted_revision = session->state_revision;
             const StepMode step_mode = mode == "into" ? StepMode::Into : StepMode::Over;
             const std::string session_id = session->id;
-            if (SubmitEmulationCommandLocked(impl, [impl, operation, step_mode, session_id](const std::uint64_t) {
+            if (SubmitEmulationCommandLocked(impl, [impl, operation, step_mode, session_id, submitted_revision](const std::uint64_t) {
                 AgentRuntime& adapter = *impl->runtime;
+                {
+                    std::lock_guard<std::mutex> session_lock(impl->mutex);
+                    if (!impl->session || impl->session->id!=session_id ||
+                        impl->session->state!=Impl::SessionState::Stopped ||
+                        impl->session->state_revision!=submitted_revision) {
+                        std::lock_guard<std::mutex> operation_lock(operation->dispatch->mutex);
+                        operation->dispatch->error="Selected step checkpoint is no longer held";
+                        operation->dispatch->done=true;
+                        operation->dispatch->completed.notify_all();
+                        return;
+                    }
+                }
                 std::string adapter_error;
                 bool continued = false;
                 RegisterSnapshot registers;
@@ -2207,6 +2272,8 @@ std::string AgentServer::HandleJsonRpcImpl(const std::shared_ptr<Impl>& impl, co
                     std::lock_guard<std::mutex> session_lock(impl->mutex);
                     if (impl->session && impl->session->id == session_id &&
                         impl->session->state == Impl::SessionState::Stopped) {
+                        operation->native_operation = adapter.ExecutionOperation();
+                        impl->session->native_operation = operation->native_operation;
                         impl->session->state = Impl::SessionState::Running;
                         impl->session->pending_stop_kind = "step";
                         impl->state_changed.notify_all();
@@ -2243,6 +2310,8 @@ std::string AgentServer::HandleJsonRpcImpl(const std::shared_ptr<Impl>& impl, co
                         }
                         if (!impl->session || impl->session->id != session_id)
                             return true;
+                        if (!operation->stopped_revision)
+                            operation->stopped_revision=impl->session->state_revision;
                     }
 
                     bool submit_registers = false;
@@ -2253,11 +2322,17 @@ std::string AgentServer::HandleJsonRpcImpl(const std::shared_ptr<Impl>& impl, co
                             submit_registers = true;
                         }
                     }
-                    if (submit_registers && SubmitEmulationCommand(impl, [impl, operation](const std::uint64_t) {
+                    if (submit_registers && SubmitEmulationCommand(impl, [impl, session_id, operation](const std::uint64_t) {
+                            std::lock_guard<std::mutex> session_lock(impl->mutex);
                             AgentRuntime& adapter = *impl->runtime;
                             std::string registers_error;
                             RegisterSnapshot registers;
-                            const bool success = adapter.GetRegisters(&registers, &registers_error);
+                            const bool selected = impl->session && impl->session->id==session_id &&
+                                impl->session->state==Impl::SessionState::Stopped &&
+                                impl->session->state_revision==operation->stopped_revision &&
+                                impl->session->native_operation==operation->native_operation;
+                            const bool success = selected && adapter.GetRegisters(&registers, &registers_error);
+                            if (!selected) registers_error="Selected step checkpoint is no longer held";
                             {
                                 std::lock_guard<std::mutex> registers_lock(operation->registers->mutex);
                                 operation->registers->success = success;
@@ -2278,7 +2353,7 @@ std::string AgentServer::HandleJsonRpcImpl(const std::shared_ptr<Impl>& impl, co
                     return operation->registers->completed.wait_for(registers_lock, std::chrono::milliseconds(timeout_ms),
                                                                     [operation]() { return operation->registers->done; });
                 };
-                pending.finish = [impl, session_id, response_id, operation]() {
+                pending.finish = [impl, session_id, response_id, operation, submitted_revision]() {
                     bool dispatch_success = false;
                     bool continued = false;
                     std::string dispatch_error;
@@ -2299,6 +2374,10 @@ std::string AgentServer::HandleJsonRpcImpl(const std::shared_ptr<Impl>& impl, co
                         return Error(response_id, kErrorSessionNotFound, "Session was not found", "SESSION_NOT_FOUND");
                     Impl::Session& active = *impl->session;
                     if (!continued) {
+                        if (active.state!=Impl::SessionState::Stopped ||
+                            active.state_revision!=submitted_revision)
+                            return SessionError(response_id, kErrorCapabilityUnavailable,
+                                "Selected step checkpoint is no longer held", "TARGET_NOT_STOPPED", &active);
                         active.last_stop_kind = "step";
                         active.last_stop_breakpoint_id.clear();
                         active.has_last_stop_breakpoint_address = false;
@@ -2310,9 +2389,11 @@ std::string AgentServer::HandleJsonRpcImpl(const std::shared_ptr<Impl>& impl, co
                         Add(&result, "registers", RegistersResult(dispatch_registers, active));
                         return AGENT_MakeJsonRpcResult(response_id, result);
                     }
-                    if (active.state != Impl::SessionState::Stopped) {
+                    if (active.state != Impl::SessionState::Stopped ||
+                        active.native_operation != operation->native_operation ||
+                        active.state_revision != operation->stopped_revision) {
                         return SessionError(response_id, kErrorCapabilityUnavailable,
-                                            "Target did not stop after execution.step over", "TARGET_NOT_STOPPED", &active);
+                                            "Selected step checkpoint is no longer held", "TARGET_NOT_STOPPED", &active);
                     }
                     bool registers_success = false;
                     std::string registers_error;
@@ -2925,6 +3006,10 @@ void AgentServer::StartTargetOnEmulationThread(const std::shared_ptr<Impl>& impl
         impl->target_may_exist = true;
     }
 
+    const std::uint64_t launch_generation=impl->lifecycle_generation.load();
+    AGENT_SetTargetExitListener([impl, session_id, launch_generation]() {
+        OnTargetExited(impl, launch_generation, session_id);
+    });
     std::string launch_error;
     if (adapter.StartTargetAtEntry(target_command, target_arguments, workdir, &launch_error)) {
         std::lock_guard<std::mutex> command_lock(impl->mutex);
@@ -2950,8 +3035,14 @@ void AgentServer::CompleteTargetTerminationOnEmulationThread(const std::shared_p
                                                              const std::string& session_id,
                                                              const std::string& operation_id)
 {
-    AgentRuntime& adapter = *impl->runtime;
-    if (!adapter.IsReadyForTargetStart()) {
+    // Readiness is not target absence. Only the selected exit callback may
+    // clear the fence and complete termination after native cleanup.
+    {
+        std::lock_guard<std::mutex> lock(impl->mutex);
+        if (!impl->session || impl->session->id!=session_id || !impl->target_may_exist)
+            return;
+    }
+    {
         {
             std::lock_guard<std::mutex> command_lock(impl->mutex);
             if (impl->stopping || !impl->session || impl->session->id != session_id)
@@ -2968,6 +3059,8 @@ void AgentServer::CompleteTargetTerminationOnEmulationThread(const std::shared_p
                 pending->second.stop_kind = "fault";
                 pending->second.complete = true;
                 ++active.state_revision;
+                pending->second.stop_reason=StopReason(active);
+                pending->second.state_revision=active.state_revision;
                 impl->state_changed.notify_all();
                 return;
             }
@@ -2990,32 +3083,41 @@ void AgentServer::CompleteTargetTerminationOnEmulationThread(const std::shared_p
                 pending->second.stop_kind = "fault";
                 pending->second.complete = true;
                 ++active.state_revision;
+                pending->second.stop_reason=StopReason(active);
+                pending->second.state_revision=active.state_revision;
                 impl->state_changed.notify_all();
             }
         }
         return;
     }
+}
 
-    std::lock_guard<std::mutex> command_lock(impl->mutex);
-    if (!impl->session || impl->session->id != session_id)
-        return;
-    Impl::Session& active = *impl->session;
-    if (active.operations.find(operation_id) == active.operations.end())
-        return;
-
-    impl->target_may_exist = false;
-    active.state = Impl::SessionState::Exited;
+void AgentServer::OnTargetExited(const std::shared_ptr<Impl>& impl, const std::uint64_t generation,
+                                 const std::string& session_id)
+{
+    EmulationLease lease(impl, generation);
+    if (!lease.IsActive()) return;
+    std::lock_guard<std::mutex> lock(impl->mutex);
+    if (!impl->session || impl->session->id!=session_id ||
+        impl->lifecycle_generation.load()!=generation) return;
+    auto &active=*impl->session;
+    impl->target_may_exist=false;
+    active.state=Impl::SessionState::Exited;
     active.trace.Stop();
-    active.last_stop_kind = "program_exit";
+    active.last_stop_kind="program_exit";
     active.last_stop_breakpoint_id.clear();
-    active.has_last_stop_breakpoint_address = false;
+    active.has_last_stop_breakpoint_address=false;
+    active.pending_stop_kind.clear();
+    const auto exited_operation=active.native_operation;
+    active.native_operation=0;
     ++active.state_revision;
-    for (std::map<std::string, Impl::Operation>::iterator item = active.operations.begin(); item != active.operations.end(); ++item) {
-        if (!item->second.complete) {
-            item->second.terminal_state = Impl::SessionState::Exited;
-            item->second.stop_kind = "program_exit";
-            item->second.complete = true;
-        }
+    for (auto &item:active.operations) if (!item.second.complete &&
+        ((exited_operation && item.second.native_operation==exited_operation) ||
+         item.second.terminal_state==Impl::SessionState::Exited)) {
+        item.second.terminal_state=active.state;
+        item.second.stop_kind="program_exit";item.second.complete=true;
+        item.second.stop_reason=StopReason(active);
+                item.second.state_revision=active.state_revision;
     }
     impl->state_changed.notify_all();
 }
@@ -3023,11 +3125,42 @@ void AgentServer::CompleteTargetTerminationOnEmulationThread(const std::shared_p
 void AgentServer::OnDebuggerStopped(const std::shared_ptr<Impl>& impl,
                                     const std::uint64_t generation,
                                     const std::uint16_t segment,
-                                    const std::uint32_t instruction_pointer)
+                                    const std::uint32_t instruction_pointer,
+                                    const NativeDebug::Result* terminal)
 {
     EmulationLease lease(impl, generation);
     if (!lease.IsActive())
         return;
+    if (terminal) {
+        std::lock_guard<std::mutex> lock(impl->mutex);
+        if (!impl->session || impl->session->native_operation!=terminal->operation ||
+            impl->session->state!=Impl::SessionState::Running) return;
+        if (terminal->terminal==NativeDebug::Terminal::ProgramExit) return; // shell cleanup publishes absence
+        if (terminal->failed) {
+            auto &active=*impl->session;
+            active.state=Impl::SessionState::Failed;
+            active.last_stop_kind="fault";
+            active.failure_message="Native execution failed (terminal "+
+                std::to_string(static_cast<unsigned>(terminal->terminal))+")";
+            ++active.state_revision;
+            for (auto &item:active.operations) if (!item.second.complete &&
+                item.second.native_operation==terminal->operation) {
+                item.second.terminal_state=active.state;item.second.stop_kind="fault";
+                item.second.complete=true;
+                item.second.stop_reason=StopReason(active);
+                item.second.state_revision=active.state_revision;
+            }
+            active.pending_stop_kind.clear();
+            impl->state_changed.notify_all();
+            return;
+        }
+    } else {
+        std::lock_guard<std::mutex> lock(impl->mutex);
+        // A selected native operation publishes only its immutable terminal,
+        // not the earlier DEBUG_EnableDebugger held-state notification.
+        if (impl->session && impl->session->native_operation &&
+            impl->session->state==Impl::SessionState::Running) return;
+    }
     AgentRuntime& adapter = *impl->runtime;
     const std::uint64_t native_breakpoint = adapter.ConsumeLastBreakpointHandle();
     std::vector<TraceSample> trace_samples;
@@ -3060,18 +3193,19 @@ void AgentServer::OnDebuggerStopped(const std::shared_ptr<Impl>& impl,
     }
     impl->session->state = Impl::SessionState::Stopped;
     impl->session->last_stop_kind = startup ? "startup" :
-            (native_breakpoint != 0 ? "breakpoint" :
+            (terminal && terminal->terminal==NativeDebug::Terminal::Budget ? "budget" :
              (!impl->session->pending_stop_kind.empty() ? impl->session->pending_stop_kind :
-              (trace_completed ? "pause" : "breakpoint")));
+              (trace_completed || terminal ? "pause" : "breakpoint")));
     impl->session->last_stop_segment = segment;
     impl->session->last_stop_instruction_pointer = instruction_pointer;
     impl->session->last_stop_breakpoint_id.clear();
     impl->session->has_last_stop_breakpoint_address = false;
-    if (!startup && impl->session->last_stop_kind == "breakpoint" && native_breakpoint != 0) {
+    if (!startup && native_breakpoint != 0) {
         for (std::map<std::string, Impl::Breakpoint>::iterator item = impl->session->breakpoints.begin();
              item != impl->session->breakpoints.end(); ++item) {
             if (item->second.native.handle != native_breakpoint)
                 continue;
+            impl->session->last_stop_kind="breakpoint";
             impl->session->last_stop_breakpoint_id = item->second.id;
             impl->session->last_stop_breakpoint_address = item->second.native.address;
             impl->session->has_last_stop_breakpoint_address = true;
@@ -3086,10 +3220,13 @@ void AgentServer::OnDebuggerStopped(const std::shared_ptr<Impl>& impl,
         ++impl->session->state_revision;
     for (std::map<std::string, Impl::Operation>::iterator operation = impl->session->operations.begin();
          operation != impl->session->operations.end(); ++operation) {
-        if (!operation->second.complete) {
+        if (!operation->second.complete && terminal &&
+            operation->second.native_operation==terminal->operation) {
             operation->second.terminal_state = Impl::SessionState::Stopped;
             operation->second.stop_kind = impl->session->last_stop_kind;
             operation->second.complete = true;
+            operation->second.stop_reason=StopReason(*impl->session);
+            operation->second.state_revision=impl->session->state_revision;
         }
     }
     impl->session->pending_stop_kind.clear();

@@ -74,8 +74,8 @@ restart or another Run.
 Historical working-input observations below predate this design correction and
 may describe different working revisions. They preserve factual implementation
 notes, not current requirements to complete claim transfer or multiple frontend
-support. See the handoff's current source delta and refresh exact inputs with the
-sole writer. No runtime acceptance is implied.
+support. See the handoff's current source delta and refresh exact inputs before
+mutation; there is no fixed writer/assignment/transfer gate. No runtime acceptance is implied.
 
 Current first-slice implementation and semantic inventory are described in
 [exclusive native slice](docs/exclusive-native-slice.md). Direct attachment,
@@ -83,6 +83,16 @@ explicit parser ingress and shared interactive/bridge stepping replace the old
 Claim prototype described below; continuous public RUN is no longer subject to
 the prototype ceiling. Exact build/runtime receipts and delivery identity belong
 to the delivering card status. This progress is not whole-integration acceptance.
+
+The bounded structured-RPC follow-on is draft, not independent acceptance:
+launch waits for the existing eligible machine boundary rather than nesting
+under shell keyboard/idle callbacks; terminal projection precedes native result
+retirement; selected PSP termination and subsequent shell/native cleanup, not
+ordinary execution completion, publish target absence. Actual author RPC probes
+cover entry/step/continue/breakpoint/over, natural exit/new target/terminate,
+nested child return and resident-target uncertainty. The card status carries
+exact inputs and remaining error/loss/identity/candidate obligations. This does
+not migrate the remaining priority3 managed-held Lua or other lifecycle joins.
 
 Recorded working input: `integrate/card-c-a-upstream-net-delta` at upstream
 `479c00d62c9fc1a335ee336446a9231acf088477`, with preserved, uncommitted

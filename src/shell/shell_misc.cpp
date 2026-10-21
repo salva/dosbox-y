@@ -35,6 +35,9 @@
 #include "render.h"
 #include "../ints/int10.h"
 #include "../dos/drives.h"
+#if defined(C_DEBUG) && defined(C_DOSBOX_AGENT)
+#include "agent/agent_bridge.h"
+#endif
 
 #ifdef _MSC_VER
 # if !defined(C_SDL2)
@@ -496,6 +499,19 @@ void DOS_Shell::InputCommand(char * line) {
 	std::list<std::string>::iterator it_history = l_history.begin(), it_completion = l_completion.begin();
 
 	while (size) {
+#if defined(C_DEBUG) && defined(C_DOSBOX_AGENT)
+        // Poll only the first shell's CON input, outside nested INT16/INT28
+        // callbacks. Redirected devices/files retain blocking read semantics.
+        if (this == first_shell && input_handle == STDIN) {
+            const auto handle = RealHandle(STDIN);
+            if (handle != 0xff && Files[handle] && Files[handle]->IsName("CON")) {
+                while (!DOS_GetSTDINStatus()) {
+                    dosbox_agent::AGENT_BridgePump();
+                    CALLBACK_Idle();
+                }
+            }
+        }
+#endif
 		dos.echo=false;
 		if (!DOS_ReadFile(input_handle,&c,&n)) {
             LOG(LOG_MISC,LOG_ERROR)("SHELL: Lost the input handle, dropping shell input loop");

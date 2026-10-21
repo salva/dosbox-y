@@ -9,6 +9,7 @@
 #include "debug.h"
 #include "../../debug/debug_common.h"
 #include "native_control_owner.h"
+#include "machine_service.h"
 #include "dos_inc.h"
 #include "mem.h"
 #include "paging.h"
@@ -228,7 +229,9 @@ bool DebuggerAdapter::IsShellReady() const
 bool DebuggerAdapter::IsReadyForTargetStart() const
 {
 #if C_DEBUG
-    return IsShellReady() && DEBUG_AgentCanStartTarget();
+    // Defer launch until keyboard/idle callbacks restore their suspended state.
+    return IsShellReady() && DEBUG_AgentCanStartTarget() &&
+           DOSBOX_MachineContextAdmission() == MachineService::Denial::None;
 #else
     return false;
 #endif
@@ -341,7 +344,9 @@ bool DebuggerAdapter::StartTargetAtEntry(const std::string& command,
     for (std::vector<std::string>::const_iterator it = arguments.begin(); it != arguments.end(); ++it)
         debugbox_command += " " + *it;
     dos.errorcode = 0;
+    DEBUG_AgentBeginTarget();
     first_shell->DoCommand(&debugbox_command[0]);
+    if (DEBUG_AgentEndTarget()) AGENT_NotifyTargetExited();
     if (dos.errorcode != 0) {
         if (error != NULL)
             *error = "DOS target launch failed with error " + std::to_string(dos.errorcode);

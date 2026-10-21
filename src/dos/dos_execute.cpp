@@ -156,6 +156,9 @@ void DOS_Terminate(uint16_t pspseg,bool tsr,uint8_t exitcode) {
 	DOS_UpdatePSPName();
 
 	dos.errorcode=0;
+#if C_DEBUG
+    if (!tsr) DEBUG_AgentTargetTerminated(pspseg);
+#endif
 
 	if ((!(CPU_AutoDetermineMode>>CPU_AUTODETERMINE_SHIFT)) || (cpu.pmode)) return;
 

@@ -5318,6 +5318,44 @@ static int dbg_getch_vt(void) {
 // Retain decoder callbacks here; only the RunMachine return seam consumes them
 // after command/evaluator/service unwind. Negative loop results pass through.
 static NativeDebug::Execution native_execution;
+NativeDebug::Attachment DEBUG_AttachNativeExecution(NativeDebug::Frontend frontend,uint64_t principal);
+bool DEBUG_DetachNativeExecution(NativeDebug::Attachment attachment);
+// Selected DEBUGBOX launch only. Nested EXEC and foreign termination cannot
+// establish absence of this target. The shell return is the cleanup fence.
+static bool agent_target_launch=false, agent_target_exited=false;
+static uint16_t agent_target_psp=0;
+static uint64_t agent_target_owner=0;
+void DEBUG_AgentBeginTarget(void) {
+    agent_target_launch=true;agent_target_exited=false;
+    agent_target_psp=0;agent_target_owner=0;
+}
+void DEBUG_AgentTargetTerminated(uint16_t psp) {
+    if (agent_target_psp && psp==agent_target_psp &&
+        DOSBOX_MachineServiceOwner().token==agent_target_owner)
+        agent_target_exited=true;
+}
+bool DEBUG_AgentEndTarget(void) {
+    const bool exited=agent_target_exited;
+    agent_target_launch=false;
+    if (exited) {
+        const auto attachment=DEBUG_AttachNativeExecution(NativeDebug::Frontend::Agent,0);
+        if (!DEBUG_DetachNativeExecution(attachment)) return false;
+        agent_target_psp=0;agent_target_owner=0;
+    }
+    return exited;
+}
+uint64_t DEBUG_NativeExecutionOperation(void) {return native_execution.operation();}
+// Terminal projection is synchronous and optional, never ownership or delivery
+// acknowledgement. Native cleanup has already run and the slot is immutable.
+static void DEBUG_ProjectNativeTerminal(NativeDebug::Attachment attachment) {
+#if defined(C_DOSBOX_AGENT)
+    const auto *terminal=native_execution.result(attachment);
+    if (terminal && terminal->frontend==NativeDebug::Frontend::Agent)
+        dosbox_agent::AGENT_NotifyDebuggerStopped(terminal->cs,terminal->ip,terminal);
+#else
+    (void)attachment;
+#endif
+}
 #if C_HEAVY_DEBUG
 static void DEBUG_CleanupSessionInstrumentation();
 #endif
@@ -5338,9 +5376,14 @@ static void DEBUG_CleanupNativeExecution(const NativeDebug::Request &request) {
 }
 static void DEBUG_ExecutionOwnerDeparting(uint64_t token) {
     const auto *request=native_execution.activeRequest();
+    if (!request) request=native_execution.pendingRequest();
     if (request && request->expected.invocation==token)
         DEBUG_CleanupNativeExecution(*request);
+    const auto attachment=request?request->attachment:NativeDebug::Attachment{};
+    if (token==agent_target_owner && agent_target_exited)
+        native_execution.settle(native_execution.decoderCalls(),false,0,0,0,0,0,0,NativeDebug::Terminal::ProgramExit);
     native_execution.ownerDeparting(token);
+    DEBUG_ProjectNativeTerminal(attachment);
 }
 
 bool DEBUG_NativeExecutionPending(void) {
@@ -5397,6 +5440,12 @@ bool DEBUG_DetachNativeExecution(NativeDebug::Attachment attachment) {
 #if C_DEBUG_LUA
     if (Debugger_PredicateHeld() || !Debugger_LuaSessionCanDetach()) return false;
 #endif
+    if (const auto *pending=native_execution.pendingRequest()) {
+        const auto selected=*pending;
+        DEBUG_CleanupNativeExecution(selected);
+        native_execution.settle(0,true);
+        DEBUG_ProjectNativeTerminal(attachment);
+    }
     CBreakpoint::DeleteSession(attachment.serial);
     // CPU syscall and VGA retrace stops are session instrumentation, not
     // CBreakpoint entries. Active work and live leases have drained here.
@@ -5506,7 +5555,8 @@ Bits DEBUG_DispatchNativeExecution(void) {
         if (!NativeControl::diagnosticEffectAllowed() || DEBUG_ContinuationUnavailable() ||
             DOSBOX_MachineServiceAdmission()!=MachineService::Denial::None) {
             DEBUG_CleanupNativeExecution(request);
-            native_execution.settle(native_execution.decoderCalls(),true);
+            native_execution.settle(native_execution.decoderCalls(),true,0,0,0,0,0,0,NativeDebug::Terminal::ContinuationLost);
+            DEBUG_ProjectNativeTerminal(request.attachment);
             E_Exit("Native execution lost its continuation");
         }
         Bits result=0;
@@ -5519,7 +5569,9 @@ Bits DEBUG_DispatchNativeExecution(void) {
                 cpuLogFile.open("LOGCPU.TXT");
                 if (!cpuLogFile.is_open()) {
                     DEBUG_ShowMsg("DEBUG: Logfile couldn't be created.\n");
-                    native_execution.settle(0,true,SegValue(cs),reg_eip);
+                    DEBUG_CleanupNativeExecution(request);
+                    native_execution.settle(0,true,SegValue(cs),reg_eip,0,0,0,0,NativeDebug::Terminal::LogOpenError);
+                    DEBUG_ProjectNativeTerminal(request.attachment);
                     if (request.frontend!=NativeDebug::Frontend::Bridge &&
                         !request.retain_result) {
                         native_execution.release(request.attachment,native_execution.result(request.attachment)->operation);
@@ -5600,7 +5652,8 @@ Bits DEBUG_DispatchNativeExecution(void) {
         } catch (...) {
             DEBUG_CleanupNativeExecution(request);
             debugging=true;debug_running=false;runnormal=false;
-            native_execution.settle(native_execution.decoderCalls(),true);
+            native_execution.settle(native_execution.decoderCalls(),true,0,0,0,0,0,0,NativeDebug::Terminal::Exception);
+            DEBUG_ProjectNativeTerminal(request.attachment);
             throw;
         }
         // Sample ceilings after the owned decoder/callback suffix as well as
@@ -5622,7 +5675,10 @@ Bits DEBUG_DispatchNativeExecution(void) {
             !result && (!debugging || debug_running)) return 0;
         DEBUG_CleanupNativeExecution(request);
         calls=native_execution.decoderCalls();
-        native_execution.settle(calls,result!=0,SegValue(cs),reg_eip,reg_ax,reg_bx,reg_cx,reg_dx);
+        const bool target_exit=request.frontend==NativeDebug::Frontend::Agent &&
+            agent_target_exited && request.expected.invocation==agent_target_owner;
+        native_execution.settle(calls,result!=0 && !target_exit,SegValue(cs),reg_eip,reg_ax,reg_bx,reg_cx,reg_dx,
+            target_exit?NativeDebug::Terminal::ProgramExit:NativeDebug::Terminal::Held);
         if (!request.resume && !result) {
             DEBUG_EnterCommonStoppedState();
             CBreakpoint::DeactivateBreakpoints();
@@ -5632,7 +5688,9 @@ Bits DEBUG_DispatchNativeExecution(void) {
 #if defined(C_DOSBOX_AGENT)
         // Publish every held terminal after cleanup/unwind, including a
         // continuing request. The adapter must see it before slot retirement.
-        if (!result)
+        if (request.frontend==NativeDebug::Frontend::Agent)
+            DEBUG_ProjectNativeTerminal(request.attachment);
+        else if (!result)
             dosbox_agent::AGENT_NotifyDebuggerStopped(SegValue(cs),reg_eip);
 #endif
         // Synchronous selected adapters have consumed the held notification.
@@ -6977,6 +7035,10 @@ void DEBUG_CheckExecuteBreakpoint(uint16_t seg, uint32_t off)
 #if !defined(OSFREE)
 # if C_DEBUG
     if (debugger_break_on_exec) {
+        if (agent_target_launch && !agent_target_psp) {
+            agent_target_psp=dos.psp();
+            agent_target_owner=DOSBOX_MachineServiceOwner().token;
+        }
 #  if defined(C_DOSBOX_AGENT)
         // The new entry breakpoint is created at the current CS:IP. The
 		// existing bulk activation intentionally skips that address, so arm

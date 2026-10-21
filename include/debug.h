@@ -70,6 +70,10 @@ const NativeDebug::Result *DEBUG_NativeExecutionResult(NativeDebug::Attachment a
 bool DEBUG_ReleaseNativeExecutionResult(NativeDebug::Attachment attachment, uint64_t operation);
 bool DEBUG_DetachNativeExecution(NativeDebug::Attachment attachment);
 bool DEBUG_AgentResumeAfterTerminate(void);
+uint64_t DEBUG_NativeExecutionOperation(void);
+void DEBUG_AgentBeginTarget(void);
+void DEBUG_AgentTargetTerminated(uint16_t psp);
+bool DEBUG_AgentEndTarget(void);
 bool DEBUG_AgentCanStartTarget(void);
 void DEBUG_MachineOwnerDeparting(uint64_t token);
 // Complete decoder callbacks after debugger request/evaluator unwind.

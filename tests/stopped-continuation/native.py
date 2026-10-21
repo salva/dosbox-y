@@ -51,6 +51,7 @@ static unsigned reg_ax=0,reg_bx=0,reg_cx=0,reg_dx=0;
 static bool skipFirstInstruction=false;
 static int CPU_CycleLeft=0,CPU_Cycles=0,native_calls=0,handled=0,loop_effects=0,host_pumps=0;
 static bool throw_native=false, change_core=false;
+static int native_return=27;
 static unsigned observed_before=0,observed_after=0;
 static void observe(void *,bool before) noexcept {if(before)++observed_before;else ++observed_after;}
 void DEBUG_NativeDecoderEntered();
@@ -59,7 +60,7 @@ static int alternate_decoder(){return 0;}
 Bits DEBUG_NullCPUCore(){return 0;}
 static int decoder();
 static int (*cpudecoder)()=decoder;
-static int decoder(){assert(dosbox_allow_nonrecursive_page_fault);++native_calls;if(change_core)cpudecoder=alternate_decoder;if(throw_native)throw 77;return 27;}
+static int decoder(){assert(dosbox_allow_nonrecursive_page_fault);++native_calls;if(change_core)cpudecoder=alternate_decoder;if(throw_native)throw 77;return native_return;}
 static void SetCodeWinStart(){}
 static constexpr int CB_MAX=100;
 static unsigned int last_callback=9;
@@ -108,6 +109,15 @@ static void ClearInputLine(){input_length=0;}
 static bool logHeavy=false,zeroProtect=false;
 static unsigned logCount=0;
 static char logInst[32];
+#define C_DOSBOX_AGENT 1
+static bool agent_trace_active=false;
+static uint64_t agent_trace_owner=0,agent_trace_remaining=0;
+static std::list<int> agent_trace_events;
+static unsigned projected=0;
+static NativeDebug::Result projected_terminal;
+namespace dosbox_agent {
+static void AGENT_NotifyDebuggerStopped(unsigned, unsigned, const NativeDebug::Result* terminal=nullptr);
+}
 ''' + f(owner,'static void DEBUG_CleanupSessionInstrumentation() {') + r'''
 static NativeDebug::Attachment DEBUG_CommandSession();
 #include <chrono>
@@ -129,6 +139,15 @@ using std::hex;using std::noshowbase;using std::setfill;using std::uppercase;
 static std::ofstream cpuLogFile;
 static int cpuLogType=0,cpuLogCounter=0;
 static bool cpuLog=false;
+namespace dosbox_agent {
+static void AGENT_NotifyDebuggerStopped(unsigned, unsigned, const NativeDebug::Result* terminal) {
+ if (!terminal) return;
+ assert(!cpuLog && !cpuLogFile.is_open());
+ assert(terminal->operation!=0);
+ projected_terminal=*terminal;
+ ++projected;
+}
+}
 struct DebuggerAdapter {
  bool RequireAvailable(std::string *)const{return true;}
  bool Continue(std::string *)const;
@@ -181,6 +200,33 @@ int main(){
    assert(owner.detach(a) && owner.canEnqueue());
   }
  }
+ // Terminal facts cannot be rewritten by a later held notification.
+ {
+  for (auto reason : {NativeDebug::Terminal::Error, NativeDebug::Terminal::LogOpenError,
+       NativeDebug::Terminal::Exception, NativeDebug::Terminal::ContinuationLost,
+       NativeDebug::Terminal::OwnerLost, NativeDebug::Terminal::ProgramExit}) {
+   NativeDebug::Execution owner;
+   const auto a=owner.attach(NativeDebug::Frontend::Agent);
+   const auto context=owner.context(7);
+   NativeDebug::Request r;r.frontend=NativeDebug::Frontend::Agent;
+   r.attachment=a;r.expected=context;
+   assert(owner.enqueue(r,context,true)==NativeDebug::Admission::Accepted);
+   NativeDebug::Request active;assert(owner.activate(7,active));
+   owner.decoderEntered();
+   const bool failed=reason!=NativeDebug::Terminal::ProgramExit;
+   owner.settle(1,failed,0x1234,0x5678,1,2,3,4,reason);
+   const auto result=*owner.result(a);
+   owner.settle(0,false);
+   assert(owner.result(a)->terminal==reason && owner.result(a)->failed==failed);
+   assert(owner.result(a)->end.checkpoint==result.end.checkpoint);
+   assert(owner.result(a)->cs==0x1234 && owner.result(a)->ip==0x5678);
+   assert(!owner.release(a,result.operation+1));
+   assert(!owner.release({a.serial+1},result.operation));
+   assert(!owner.attach(NativeDebug::Frontend::Interactive).serial);
+   assert(owner.release(a,result.operation));
+   assert(owner.detach(a));
+  }
+ }
  // Closing Pending while another resource delays detach must never activate.
  {
   NativeDebug::Execution owner;
@@ -193,8 +239,30 @@ int main(){
   NativeDebug::Request active;
   assert(!owner.activate(1,active) && owner.decoderCalls()==0);
   assert(!owner.attach(NativeDebug::Frontend::Interactive).serial);
+  owner.settle(0,true);
+  assert(owner.result(a)->terminal==NativeDebug::Terminal::AttachmentLost);
+  const auto lost=*owner.result(a);
+  owner.settle(0,false);
+  assert(owner.result(a)->operation==lost.operation && owner.result(a)->failed);
   assert(owner.detach(a));
   assert(owner.attach(NativeDebug::Frontend::Interactive).serial);
+ }
+ {
+  // Actual selected target identity, not foreign/nested PSP or owner unwind.
+  DEBUG_AgentBeginTarget();
+  agent_target_psp=0x1234;
+  agent_target_owner=DOSBOX_MachineServiceOwner().token;
+  DEBUG_AgentTargetTerminated(0x2345);
+  assert(!agent_target_exited);
+  const auto owner=agent_target_owner;
+  agent_target_owner=owner+1;
+  DEBUG_AgentTargetTerminated(0x1234);
+  assert(!agent_target_exited);
+  agent_target_owner=owner;
+  DEBUG_AgentTargetTerminated(0x1234);
+  assert(agent_target_exited);
+  agent_target_launch=false;agent_target_exited=false;
+  agent_target_psp=0;agent_target_owner=0;
  }
  assert(NativeExecution::slice_observer().bind(observe,nullptr));
  throw_native=true;dosbox_allow_nonrecursive_page_fault=false;
@@ -598,6 +666,45 @@ int main(){
  assert(terminal && terminal->failed);
  assert(DEBUG_ReleaseNativeExecutionResult(log.attachment,terminal->operation));
  debugging=true;debug_running=false;
+ // Actual production Agent dispatcher projection consumes immutable terminal
+ // after log cleanup and before automatic result retirement. Fault injection
+ // is local to this extracted seam, not a full-emulator fault claim.
+ assert(DEBUG_DetachNativeExecution(log.attachment));
+ for (int fault=0;fault<7;++fault) {
+  auto attachment=DEBUG_AttachNativeExecution(NativeDebug::Frontend::Agent,0);
+  NativeDebug::Request request;
+  request.frontend=NativeDebug::Frontend::Agent;request.attachment=attachment;
+  request.expected=DEBUG_NativeExecutionContext();
+  request.resume=true;request.log=fault==0;request.log_count=10;
+  request.retain_result=false;request.cycle_budget=1;
+  if (fault==0) {std::filesystem::remove("LOGCPU.TXT");std::filesystem::create_directory("LOGCPU.TXT");}
+  assert(DEBUG_RequestNativeExecution(request)==NativeDebug::Admission::Accepted);
+  const auto before=projected;
+  throw_native=fault==1;native_return=fault==2?-1:27;
+  if (fault==3) assert(DEBUG_DetachNativeExecution(attachment)); // Pending loss cleans/project/disposes synchronously
+  if (fault>=4) {
+   assert(DEBUG_DispatchNativeExecution()==0 && DEBUG_NativeExecutionInFlight());
+   if (fault==4) {debugging=true;debug_running=false;continuation_unavailable=true;}
+   else if (fault==5) DEBUG_ExecutionOwnerDeparting(request.expected.invocation);
+   else assert(!DEBUG_DetachNativeExecution(attachment)); // Active loss defers cleanup
+  }
+  if (fault!=5) {
+   try {DEBUG_DispatchNativeExecution();assert(fault!=1 && fault!=4);}
+   catch(int value) {assert(fault==4 || (fault==1 && value==77));}
+   catch(...) {assert(fault==4);}
+  }
+  continuation_unavailable=false;
+  throw_native=false;native_return=27;
+  if (!(projected==before+1 && projected_terminal.failed)) std::cerr<<"projection fault="<<fault<<" before="<<before<<" after="<<projected<<" failed="<<projected_terminal.failed<<"\\n";
+  assert(projected==before+1 && projected_terminal.failed);
+  assert(projected_terminal.terminal==(fault==0?NativeDebug::Terminal::LogOpenError:
+      fault==1?NativeDebug::Terminal::Exception:fault==2?NativeDebug::Terminal::Error:
+      fault==3 || fault==6?NativeDebug::Terminal::AttachmentLost:fault==4?NativeDebug::Terminal::ContinuationLost:
+      NativeDebug::Terminal::OwnerLost));
+  if (fault==0) std::filesystem::remove("LOGCPU.TXT");
+  if (fault!=3) assert(DEBUG_DetachNativeExecution(attachment));
+  debugging=true;debug_running=false;
+ }
  for(bool thrown:{false,true}) {
   reset();native_calls=handled=loop_effects=host_pumps=0;
   if(thrown)throw_at=1;else decoder_return=27;

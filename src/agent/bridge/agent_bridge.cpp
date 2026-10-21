@@ -162,6 +162,7 @@ namespace {
 
 std::mutex debugger_stop_listener_mutex;
 DebuggerStopListener debugger_stop_listener;
+TargetExitListener target_exit_listener;
 
 } // namespace
 
@@ -179,6 +180,7 @@ void AGENT_BridgeShutdown()
 {
     AGENT_EmulationQueue().Shutdown();
     AGENT_SetDebuggerStopListener(DebuggerStopListener());
+    AGENT_SetTargetExitListener(TargetExitListener());
 }
 
 void AGENT_SetDebuggerStopListener(DebuggerStopListener listener)
@@ -188,7 +190,8 @@ void AGENT_SetDebuggerStopListener(DebuggerStopListener listener)
 }
 
 void AGENT_NotifyDebuggerStopped(const std::uint16_t segment,
-                                 const std::uint32_t instruction_pointer)
+                                 const std::uint32_t instruction_pointer,
+                                 const NativeDebug::Result* terminal)
 {
     DebuggerStopListener listener;
     {
@@ -196,7 +199,23 @@ void AGENT_NotifyDebuggerStopped(const std::uint16_t segment,
         listener = debugger_stop_listener;
     }
     if (listener)
-        listener(segment, instruction_pointer);
+        listener(segment, instruction_pointer, terminal);
+}
+
+void AGENT_SetTargetExitListener(TargetExitListener listener)
+{
+    std::lock_guard<std::mutex> lock(debugger_stop_listener_mutex);
+    target_exit_listener = std::move(listener);
+}
+
+void AGENT_NotifyTargetExited()
+{
+    TargetExitListener listener;
+    {
+        std::lock_guard<std::mutex> lock(debugger_stop_listener_mutex);
+        listener = target_exit_listener;
+    }
+    if (listener) listener();
 }
 
 bool AGENT_RunQueueSelfTest(std::string* error)

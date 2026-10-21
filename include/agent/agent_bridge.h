@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include "native_debug_execution.h"
 
 namespace dosbox_agent {
 
@@ -32,14 +33,18 @@ private:
     Impl* impl;
 };
 
-typedef std::function<void(std::uint16_t segment, std::uint32_t instruction_pointer)> DebuggerStopListener;
+typedef std::function<void(std::uint16_t segment, std::uint32_t instruction_pointer, const NativeDebug::Result*)> DebuggerStopListener;
+typedef std::function<void()> TargetExitListener;
 
 EmulationThreadQueue& AGENT_EmulationQueue();
 void AGENT_BridgeAttachToCurrentThread();
 std::size_t AGENT_BridgePump();
 void AGENT_BridgeShutdown();
 void AGENT_SetDebuggerStopListener(DebuggerStopListener listener);
-void AGENT_NotifyDebuggerStopped(std::uint16_t segment, std::uint32_t instruction_pointer);
+void AGENT_NotifyDebuggerStopped(std::uint16_t segment, std::uint32_t instruction_pointer,
+                                 const NativeDebug::Result* terminal = nullptr);
+void AGENT_SetTargetExitListener(TargetExitListener listener);
+void AGENT_NotifyTargetExited();
 bool AGENT_RunQueueSelfTest(std::string* error);
 
 } // namespace dosbox_agent
