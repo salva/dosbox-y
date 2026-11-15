@@ -1,0 +1,97 @@
+[
+  {
+    "name": "import_file",
+    "arguments": {
+      "file_path": "${OWNED_ROOT}/files/answer32.bin",
+      "language": "x86:LE:32:default",
+      "auto_analyze": false
+    }
+  },
+  {
+    "name": "get_metadata",
+    "arguments": {
+      "program": "/answer32.bin"
+    }
+  },
+  {
+    "name": "disassemble_bytes",
+    "arguments": {
+      "program": "/answer32.bin",
+      "start_address": "00000000",
+      "length": 6
+    }
+  },
+  {
+    "name": "create_function",
+    "arguments": {
+      "program": "/answer32.bin",
+      "address": "00000000",
+      "name": "owned_answer32"
+    }
+  },
+  {
+    "name": "emulate_function",
+    "arguments": {
+      "program": "/answer32.bin",
+      "function": "owned_answer32",
+      "registers": "{}",
+      "memory": "[]",
+      "max_steps": 8,
+      "return_registers": "EAX"
+    }
+  },
+  {
+    "name": "batch_set_comments",
+    "arguments": {
+      "program": "/answer32.bin",
+      "address": "00000000",
+      "disassembly_comments": [
+        {
+          "address": "00000005",
+          "comment": "owned batch return"
+        }
+      ]
+    }
+  },
+  {
+    "name": "set_function_prototype",
+    "arguments": {
+      "program": "/answer32.bin",
+      "function": "owned_answer32",
+      "prototype": "unsigned int owned_answer32(void)"
+    }
+  },
+  {
+    "name": "save_program",
+    "arguments": {
+      "program": "/answer32.bin"
+    }
+  },
+  {
+    "name": "close_program",
+    "arguments": {
+      "name": "/answer32.bin",
+      "save": true
+    }
+  },
+  {
+    "name": "open_program",
+    "arguments": {
+      "path": "/answer32.bin"
+    }
+  },
+  {
+    "name": "get_comment",
+    "arguments": {
+      "program": "/answer32.bin",
+      "address": "00000005"
+    }
+  },
+  {
+    "name": "get_functions",
+    "arguments": {
+      "program": "/answer32.bin",
+      "function": "owned_answer32"
+    }
+  }
+]

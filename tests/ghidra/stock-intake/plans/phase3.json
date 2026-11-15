@@ -1,0 +1,127 @@
+[
+  {
+    "name": "create_enum",
+    "arguments": {
+      "program": "/probe.com",
+      "name": "OwnedEnum",
+      "values": "{\"ANSWER\": 42}",
+      "size": 2
+    }
+  },
+  {
+    "name": "create_struct",
+    "arguments": {
+      "program": "/probe.com",
+      "name": "OwnedPair",
+      "fields": "[{\"name\": \"value\", \"type\": \"word\"}]"
+    }
+  },
+  {
+    "name": "apply_data_type",
+    "arguments": {
+      "program": "/probe.com",
+      "address": "0000:0010",
+      "type_name": "OwnedPair"
+    }
+  },
+  {
+    "name": "create_memory_block",
+    "arguments": {
+      "program": "/probe.com",
+      "name": "owned_overlay",
+      "address": "0000:0000",
+      "bytes_hex": "11223344",
+      "overlay": true
+    }
+  },
+  {
+    "name": "set_function_prototype",
+    "arguments": {
+      "program": "/probe.com",
+      "function": "owned_answer",
+      "prototype": "unsigned short owned_answer(void)"
+    }
+  },
+  {
+    "name": "batch_set_comments",
+    "arguments": {
+      "program": "/probe.com",
+      "address": "0000:0000",
+      "disassembly_comments": "{\"0000:0003\": \"owned return\"}"
+    }
+  },
+  {
+    "name": "analyze_dataflow",
+    "arguments": {
+      "program": "/probe.com",
+      "address": "0000:0000",
+      "max_steps": 8
+    }
+  },
+  {
+    "name": "emulate_function",
+    "arguments": {
+      "program": "/probe.com",
+      "function": "owned_answer",
+      "registers": "{\"AX\":\"0x0\",\"SP\":\"0x8000\",\"SS\":\"0x0\"}",
+      "memory": "[]",
+      "max_steps": 8,
+      "return_registers": "AX"
+    }
+  },
+  {
+    "name": "save_program",
+    "arguments": {
+      "program": "/probe.com"
+    }
+  },
+  {
+    "name": "close_program",
+    "arguments": {
+      "name": "/probe.com",
+      "save": true
+    }
+  },
+  {
+    "name": "open_program",
+    "arguments": {
+      "path": "/probe.com"
+    }
+  },
+  {
+    "name": "get_enum_values",
+    "arguments": {
+      "program": "/probe.com",
+      "enum_name": "OwnedEnum"
+    }
+  },
+  {
+    "name": "get_struct_layout",
+    "arguments": {
+      "program": "/probe.com",
+      "struct_name": "OwnedPair"
+    }
+  },
+  {
+    "name": "get_comment",
+    "arguments": {
+      "program": "/probe.com",
+      "address": "0000:0003"
+    }
+  },
+  {
+    "name": "read_memory",
+    "arguments": {
+      "program": "/probe.com",
+      "address": "owned_overlay:0000",
+      "length": 4
+    }
+  },
+  {
+    "name": "get_functions",
+    "arguments": {
+      "program": "/probe.com",
+      "function": "owned_answer"
+    }
+  }
+]

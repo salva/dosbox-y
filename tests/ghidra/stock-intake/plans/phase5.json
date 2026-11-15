@@ -1,0 +1,78 @@
+[
+  {
+    "name": "rename_function",
+    "arguments": {
+      "program": "/probe.com",
+      "old_name": "owned_answer",
+      "new_name": "owned_constant_answer",
+      "strict_mode": false
+    }
+  },
+  {
+    "name": "add_memory_reference",
+    "arguments": {
+      "program": "/probe.com",
+      "from_address": "0000:0000",
+      "to_address": "0000:0004",
+      "ref_type": "DATA",
+      "operand_index": 0
+    }
+  },
+  {
+    "name": "get_xrefs_to",
+    "arguments": {
+      "program": "/probe.com",
+      "address": "0000:0004"
+    }
+  },
+  {
+    "name": "search_strings",
+    "arguments": {
+      "program": "/probe.com",
+      "search_term": "STOCK-OWNED"
+    }
+  },
+  {
+    "name": "configure_analyzer",
+    "arguments": {
+      "program": "/probe.com",
+      "name": "ASCII Strings",
+      "enabled": false
+    }
+  },
+  {
+    "name": "run_analysis",
+    "arguments": {
+      "program": "/probe.com"
+    }
+  },
+  {
+    "name": "analysis_status",
+    "arguments": {
+      "program": "/probe.com"
+    }
+  },
+  {
+    "name": "save_program",
+    "arguments": {
+      "program": "/probe.com"
+    }
+  },
+  {
+    "name": "diff_functions",
+    "arguments": {
+      "address_a": "0000:0000",
+      "address_b": "00000000",
+      "program_a": "/probe.com",
+      "program_b": "/answer32.bin"
+    }
+  },
+  {
+    "name": "server_status",
+    "arguments": {}
+  },
+  {
+    "name": "server_repositories",
+    "arguments": {}
+  }
+]

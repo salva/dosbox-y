@@ -1,0 +1,95 @@
+[
+  {
+    "name": "search_tools",
+    "arguments": {
+      "query": "call graph strings symbols",
+      "limit": 8
+    }
+  },
+  {
+    "name": "import_file",
+    "arguments": {
+      "file_path": "${OWNED_ROOT}/files/calls32.bin",
+      "language": "x86:LE:32:default",
+      "auto_analyze": false
+    }
+  },
+  {
+    "name": "disassemble_bytes",
+    "arguments": {
+      "program": "/calls32.bin",
+      "start_address": "00000000",
+      "length": 12
+    }
+  },
+  {
+    "name": "create_function",
+    "arguments": {
+      "program": "/calls32.bin",
+      "address": "00000000",
+      "name": "CallOwnedAnswer"
+    }
+  },
+  {
+    "name": "create_function",
+    "arguments": {
+      "program": "/calls32.bin",
+      "address": "00000006",
+      "name": "GetOwnedAnswerValue"
+    }
+  },
+  {
+    "name": "get_functions",
+    "arguments": {
+      "program": "/calls32.bin",
+      "function": "CallOwnedAnswer"
+    }
+  },
+  {
+    "name": "get_functions",
+    "arguments": {
+      "program": "/calls32.bin",
+      "function": "GetOwnedAnswerValue"
+    }
+  },
+  {
+    "name": "get_function_call_graph",
+    "arguments": {
+      "program": "/calls32.bin",
+      "function": "CallOwnedAnswer"
+    }
+  },
+  {
+    "name": "get_xrefs_to",
+    "arguments": {
+      "program": "/calls32.bin",
+      "address": "00000006"
+    }
+  },
+  {
+    "name": "run_analysis",
+    "arguments": {
+      "program": "/calls32.bin"
+    }
+  },
+  {
+    "name": "list_strings",
+    "arguments": {
+      "program": "/calls32.bin",
+      "limit": 5
+    }
+  },
+  {
+    "name": "save_program",
+    "arguments": {
+      "program": "/calls32.bin"
+    }
+  },
+  {
+    "name": "import_file",
+    "arguments": {
+      "file_path": "/etc/hosts",
+      "auto_analyze": false
+    }
+  }
+]

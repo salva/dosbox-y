@@ -1,0 +1,66 @@
+[
+  {
+    "name": "rename_function",
+    "arguments": {
+      "program": "/probe.com",
+      "old_name": "owned_answer",
+      "new_name": "GetOwnedConstantAnswer"
+    }
+  },
+  {
+    "name": "list_program_items",
+    "arguments": {
+      "program": "/probe.com",
+      "kind": "symbols",
+      "limit": 10
+    }
+  },
+  {
+    "name": "save_program",
+    "arguments": {
+      "program": "/probe.com"
+    }
+  },
+  {
+    "name": "close_program",
+    "arguments": {
+      "name": "/probe.com",
+      "save": true
+    }
+  },
+  {
+    "name": "open_program",
+    "arguments": {
+      "path": "/probe.com"
+    }
+  },
+  {
+    "name": "get_functions",
+    "arguments": {
+      "program": "/probe.com",
+      "function": "GetOwnedConstantAnswer"
+    }
+  },
+  {
+    "name": "emulate_function",
+    "arguments": {
+      "program": "/answer32.bin",
+      "function": "owned_answer32",
+      "registers": "{}",
+      "memory": "[]",
+      "max_steps": 8,
+      "return_registers": "EAX"
+    }
+  },
+  {
+    "name": "emulate_function",
+    "arguments": {
+      "program": "/answer32.bin",
+      "function": "owned_answer32",
+      "registers": "{}",
+      "memory": "[]",
+      "max_steps": 8,
+      "return_registers": "EAX"
+    }
+  }
+]
