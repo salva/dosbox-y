@@ -239,7 +239,7 @@ def main():
             put(gates, 'X_AUTH', {'pid': x.pid, 'denied_without_cookie': True, 'authenticated_round_trip': True})
             j = subprocess.Popen(command, env=env, cwd=p['project'], stdout=jlog, stderr=subprocess.STDOUT)
             try:
-                put(gates, 'JVM_SPAWN', {'pid': j.pid, 'command': command})
+                put(gates, 'JVM_SPAWN', {'pid': j.pid})
                 asyncio.run(qualify(d, descriptor, j, gates))
             finally:
                 if not (gates/'after.go').exists():

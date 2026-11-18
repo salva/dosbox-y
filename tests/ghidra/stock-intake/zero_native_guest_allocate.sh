@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Allocate only a fresh private stopped overlay from verified immutable inputs.
 set -euo pipefail
-[[ $# == 5 ]] || { echo 'usage: bash zero_native_guest_allocate.sh NEW_DIR EXACT20 PIN PY_DEBS X_INPUT' >&2; exit 2; }
-root=$1 b=$2 pin=$3 py=$4 x=$5
+[[ $# == 6 ]] || { echo 'usage: bash zero_native_guest_allocate.sh NEW_DIR EXACT20 PIN PY_DEBS X_INPUT FONT_DEBS' >&2; exit 2; }
+root=$1 b=$2 pin=$3 py=$4 x=$5 fonts=$6
 src=$(cd "$(dirname "$0")/../../.."; pwd -P)
 t=$src/tests/ghidra
 name=tea-zero-$(cat /proc/sys/kernel/random/uuid)
@@ -26,6 +26,7 @@ extract() {
 }
 extract "$x/debs" "$x/verified.sha256"
 extract "$py" "$py/verified.sha256"
+extract "$fonts" "$t/stock-intake/zero_native_font_inputs.sha256"
 # No distro startup hook is needed by the original installed entry. Strip this
 # one known package hook from the staged overlay, not from the host or base image.
 if [[ -L $fs/usr/lib/python3.12/sitecustomize.py ]]; then
@@ -41,6 +42,7 @@ cp "$t/routing-replacement/"{qualifier_checks.py,qualifier_process.py} "$fs/proo
 cp "$t/stock-intake/zero_native_guest_entry.sh" "$fs/proof/entry.sh"
 cp "$t/stock-intake/zero_native_guest_binding.py" "$fs/proof/binding.py"
 cp "$t/stock-intake/zero_native_guest_report.py" "$fs/proof/report.py"
+cp "$t/stock-intake/ZeroNativeFontProbe.java" "$fs/proof/ZeroNativeFontProbe.java"
 cc -O2 -Wall -Wextra -Werror '-DWITNESS_DISPLAY=":292"' -DWITNESS_WIDTH=1280 -DWITNESS_HEIGHT=900 "$t/routing-replacement/x_client.c" -lX11 -o "$fs/proof/x-client"
 check 80eda059001d133e4f923569e50bf25a081802be56a080deb0cc7e42187ff85c "$review/package-review-descriptor-v1.json"
 check 694c615e762149fa3516bb56c102f1a4d58a30e3d0d6f4a067a91443bf7d65bb "$retained/artifacts.sha256"

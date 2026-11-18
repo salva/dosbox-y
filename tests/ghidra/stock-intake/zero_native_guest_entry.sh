@@ -17,6 +17,18 @@ case ${1-} in
   /usr/bin/python3.12 -B /proof/exact20/prepare_reviewed.py /proof/pin.json "$c" --nonpublishing
   "$c/installed/bin/python" -B /proof/binding.py "$c/offline-plan.json" > "$c/closure.json"
   chmod 400 "$c/closure.json"
+  "$c/installed/bin/python" -B - "$c" <<'PY'
+import json, subprocess, sys
+from pathlib import Path
+c = Path(sys.argv[1])
+d = json.loads((c/'offline-plan.json').read_bytes())
+env = d['environment'].copy()
+for name in ('DISPLAY', 'XAUTHORITY'):
+    env.pop(name, None)
+subprocess.run([d['paths']['java'], '-Djava.awt.headless=true',
+                '-Duser.home='+d['paths']['java_home'], '/proof/ZeroNativeFontProbe.java'],
+               cwd=c, env=env, check=True, timeout=25)
+PY
   "$c/installed/bin/python" -B /proof/src/stock-intake/prepare_zero_native.py "$c" "$c/closure.json"
   "$c/installed/bin/python" -B "$c/zero-native-inputs/admission_verify.py" --descriptor "$c/zero-native-offline-plan.json"
   "$c/installed/bin/python" -B - "$c" <<'PY'
