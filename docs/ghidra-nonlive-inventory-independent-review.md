@@ -1,126 +1,124 @@
-# Independent NONLIVE inventory adjudication
+# Independent NONLIVE inventory adjudication — repaired candidate
 
-## Verdict and applicability
+## Bounded verdict
 
-Accept the path-diff instrumentation and the **tested, co-located private offline
-composition only**. Do not accept general phase-composition/output-root coverage or
-full startup correction yet. This is review of [[card:card-t-c-e-a]]'s candidate for
-[[card:card-t-c-e]], not WP5–6, runtime admission, diagnosis of unit10, or permission
-to publish/launch anything. No candidate repair was made.
+**Accept F1/F2 corrections and the affected NONLIVE offline gate on the exact
+combined inputs below.** No remaining affected-item finding. This is not full
+Application startup, bridge AT-USE-after-startup, descriptor publication, unit10
+diagnosis, or WP5–6/runtime acceptance for [[card:card-t-c-e]]. No implementation
+repair was made by this reviewer. Original findings and old-input evidence remain
+in commit `00160def4` and accepted reviewer status v1; those findings are closed
+only for the repaired identities, not erased retrospectively.
 
-Independent effects live solely in
-`work:///cards/card-t-c-e-d/shell/independent-nonlive-01/`. Preparation reconstructed
-from the pinned review package/manifests, original retained offline artifacts and
-historical zero-live-final descriptor's artifact identities, not author private02
-or any UNKNOWN target. The preparation verified review descriptor
-`80eda059001d133e4f923569e50bf25a081802be56a080deb0cc7e42187ff85c`, all three package
-manifests, original artifact hashes and exact pip freeze before compilation.
-No GUI/Application initialization, X server, bridge transport, Lua, DOSBox or native
-unit ran. No live descriptor was published. Short-lived offline Python/JVM commands
-completed. Private files remain retained; no shared cleanup or UNKNOWN closure is
-claimed. Original owner v14 remains the authority for historical resource accounting.
+Read owner `record:///status.md?card=card-t-c-e-a&v=15` and updated handoff. Owner
+reports nine passes; these were not inherited acceptance. Independently reconstructed
+fresh private `work:///cards/card-t-c-e-d/shell/independent-fix-01/` from the pinned
+reviewed package/original artifacts and historical zero-live-final artifact identities,
+not from owner fix01 or any UNKNOWN target. Preparation verifies descriptor
+`80eda059001d133e4f923569e50bf25a081802be56a080deb0cc7e42187ff85c`, package manifests,
+original artifacts and exact offline pip freeze; four harness classes compile.
 
-## Exact reviewed inputs
+## Exact combined inputs
 
-SHA256, paths relative to `tests/ghidra/stock-intake/`:
+SHA256, paths relative to `tests/ghidra/stock-intake/` (independently matched handoff):
 
 ```
-677004b95f9edec588c74d25ded46f4d6bfca91875c0669d1c120863343aaf3b admission.py
-2068b9826ccae36288f6a5cf41e7e01780f30f0f6e24e7fdc62af6bb28eba9e0 admission_verify.py
+cf8c9b628824deb601bf3e3388ce11695ab96cca5365f14d5230f761cf0033a5 admission.py
+da36a0d58892ddfb75fd3ff731393e0a71450042d11b67505b9a0bcb9cbbdfe0 admission_verify.py
 399601e3b9b391c480771d182a6584745bd16166cd08596b915785bce6fa713b prepare_reviewed.py
-8966003b777cc329470e76f791d5eae39f2da1a4a1dc2dba1b41f552ecbfb300 test_inventory.py
-9bc9a3750376cc3464beb6f8ed7c59dda8bd21c1eca9a995d06713a8482c0545 test_admission.py
+85ee0ca7246dd115cd30ffbc0693f14ea33f5232b6d2fd4c7efea81b973c8153 test_admission.py
+732367cd72668054581c87be1a70251da1cbcf103a139db6a3f7ce0cf1e38a1c test_inventory.py
 f1460165cef43ff65910a8b357dd24d54f2d3aa5b0291539a326a7df8234a433 LayoutInventoryProbe.java
-96e9c68cf29335d6b8a50cb16d945886d2a59f22c276545bb107771a6bd72bc6 admission_bridge.py
-efc86428fb32a26133b144037d50d270540dc71f74ce753ae8af1b9920b40526 admission_supervisor.py
-bcd84349dcec4e4bf054ce8c37f1a097aced1e07ba619d552b4dad893152987e debugger_supervisor.py
-c5f0f06e9b8abf958e5ba603107231d1b4017c031d886b776bc76905414521eb CombinedInstalledWitness.java
-5c017689f379dfe19354f2ca12952f0968c59ac2d148ef3ca3bf6c6ef660b6c5 DebuggerStartupWitness.java
-25df50ae518a5a24e7f472fc175d34b81f21f1cfb8f6cf25674d9fc84fa367df AdmissionCatalog.java
-9603c28a5dc9883391694f9d95c2f88dc3fffd504dd8acf507b95ea5e23f748a admission_catalog.py
 ```
 
-Independent writable offline plan SHA256:
-`ee20c2b1f9db3ba006864385131d972058ce0e18c1e1ee301b4fd00ce60a7927`;
+Independent writable plan SHA256:
+`97448f84f9c2510eaa3041d80c76effafa69827a60b538b583a006e7e31e8c5f`;
 canonical encoded manifest SHA256:
-`976ca55ba3d90855adcd161f9da27fc9a05204a7c3bf2a81d63a58382d296522`.
-These are new path-dependent identities, not the author's private02 identities or
-inherited acceptance. The ordinary `descriptor.pending` and `descriptor-v2.json`
-were absent; offline-plan remained writable. Static branch inspection confirms
-`--nonpublishing` exits before pending creation/chmod/rename.
+`610337108b8ba4ed9c0af14e871632f6ef119a8874dfc0d260fcdd94d2d38eb7`.
+New path-dependent identities, not owner plan
+`2f9bdcab16bca586e67dc4323e7e858e4aca422e011877bfce139c1aec987e36`.
 
-## Independent checks and findings
+## Independent verification
 
-- `proc-4b2f916f4334` preparation exit0. Complete captured output:
-  `work:///cards/card-t-c-e-d/processes/proc-4b2f916f4334/stdout.log`.
-- `proc-a3dd93b3ce7d`: all seven existing admission/inventory tests passed, no skips;
-  real standalone offline Python import/receipt, ldd, Java schema, installed
-  catalog **222 tools/16 debugger endpoints**, and final inventory passed.
-- `proc-65b7d03cc335`: `review_inventory_checks.py` exit0. Independent exact-path
-  negatives rejected parser code, installed package dependency and session config
-  content changes. Added/removed/mode/dangling-symlink identities and sorted diff
-  categories verified; symlink-directory identity does not traverse target trees.
-  Ancestor/descendant overlap, noncanonical `..`, symlinked output spellings refused.
-  Real offline phases with an injected post-last-subprocess config write refused at
-  final inventory validation. All immutable bytes restored and verified.
-- Inventory has no ignored cache/code/dependency/config subtree. An input-side cache
-  addition is rejected by the delivered test. External mutable receipt self-change
-  does not affect inventory, **as intended**; actual Python receipt mismatches are
-  rejected by existing receipt-content tests. Do not confuse receipt mutability
-  with permission to exempt immutable inputs.
+- `proc-5c067f2fa362` preparation exit0, nonpublishing only. Full output:
+  `work:///cards/card-t-c-e-d/processes/proc-5c067f2fa362/stdout.log`.
+- `proc-511099c7f1b8` exit0: all **9** admission/inventory tests pass, no skips,
+  with both ADMISSION_TEST_DESCRIPTOR and INVENTORY_TEST_PLAN set to reviewer
+  independent-fix-01/offline-plan.json. Real offline Python+mcp import/receipt,
+  loader listing, Java schema and installed full catalog222/16 run unchanged and
+  in injected-effect trials, with final input inventory checks.
+- Same process: independent `review_inventory_checks.py` passes. It reproduces old
+  counterexamples with corrected refusal expectations and retains immutable code,
+  dependency, config, mode/link/add/remove and output-canonicality/overlap negatives.
+  After the last real subprocess, config mutation is still rejected by full inventory;
+  external plan manifest replacement now rejects separately. All private mutations
+  restored; final full inventory passes. External mutable receipt self-change remains
+  intentionally outside immutable inventory, not a new exemption.
+- `proc-08b88b7432be` independently compares exact prior private source to current
+  source and reconfirms hashes. Diff capture:
+  `work:///cards/card-t-c-e-d/processes/proc-08b88b7432be/stdout.log`.
 
-### F1 — Medium: debugger output base differs from validated base
+Reproduce on a fresh private nonpublishing reconstruction:
+```
+ADMISSION_TEST_DESCRIPTOR=<private>/offline-plan.json \
+INVENTORY_TEST_PLAN=<private>/offline-plan.json \
+ python3 -B -m unittest discover -s tests/ghidra/stock-intake -p 'test_*.py' -v
+python3 -B tests/ghidra/stock-intake/review_inventory_checks.py <private>/offline-plan.json
+```
 
-`admission.py:verify_output_roots` derives tmp/cache/settings from **gates.parent**.
-`debugger_supervisor.py:8,13–16` and `DebuggerStartupWitness.java` instead use
-**project.parent** for those directories, logs, generated config and receipts.
-No enforced co-location invariant exists. Independent minimal counterexample sets
-project to `<other>/project`, roots to `<other>/tmp`, and gates elsewhere: the output
-validator accepts even though debugger Java's planned tmp is immutable. Current
-prepared plan co-locates them, so this does **not** invalidate its offline pass or
-establish the unknown unit10 mutation. It does reject the general output-placement
-claim. Implementation owner should use the same output-owner derivation or enforce
-the co-location contract and test alternate layouts; review did not author a fix.
-The combined supervisor uses gates.parent and matches the validator for these three
-roots. Debugger's additional outer-root receipts/logs also need explicit ownership
-analysis if differing layouts are supported.
+## F1 closed: enforced co-location, not alternate-layout support
 
-### F2 — Qualification: external plan/manifest self-change is not sealed
+Shared output validation now rejects project.parent != gates.parent before
+subprocesses. Both supervisors therefore use the same base for tmp/cache/settings
+on admitted layouts. Alternate project base with immutable tmp refuses; the earlier
+minimal counterexample no longer passes. Canonicality and both-direction immutable
+overlap checks remain. This deliberately rejects differing layouts rather than
+pretending to support them. Combined gates outputs and debugger outer-root logs,
+configs and receipts are on the owned outer mutable base on the prepared layout;
+project files remain in project, settings FrontEndTool.xml in private settings,
+socket ownership in XDG_RUNTIME_DIR. No immutable exclusion introduced.
 
-The phase verifier retains `d` in memory; final validation re-inventories against
-that old object, not the external descriptor/plan bytes. After the last real
-subprocess, the review replaced the writable plan with a different manifest digest;
-`admission_verify.verify(d, plan)` returned successfully. Restored the plan exactly.
-This is a demonstrated limit, not proof that stock offline tools modify the plan.
-The diagnostic plan deliberately is writable and outside immutable roots. Therefore
-accept offline input-tree immutability, **not** descriptor/manifest self-integrity
-or publication safety from this check. A live handoff needs the owner to define and
-verify the exact consumed descriptor identity across phases (or explicitly justify
-an external sealing mechanism). The CLI's final path hash alone is not comparison
-with its initial bytes. No live admission was attempted here.
+Ownership-negative fixture change is justified: it now co-locates project/gates
+and java_home, then makes gates 0755. It still specifically asserts 'exclusively
+owned' refusal, instead of letting the new earlier co-location error accidentally
+satisfy a generic refusal. Owner's earlier failed expectation is not a current
+passing result, but its cause is addressed without weakening the ownership check.
 
-## Full composition analysis and remaining startup qualification
+## F2 closed: initial equality and retained exact bytes
 
-Independent exact private installed Utility/Project source audit
-(`proc-3ec809d88e92`) confirms application.cachedir/settingsdir properties,
-java.io.tmpdir, and FrontEndTool's TOOL_FILE under Application settings. Constructor
-run `proc-132d1194c12a` uses independent classes and actual private JDK/classpath;
-it reported settings/cache/temp under private settings/cache/tmp and full immutable
-inventory unchanged. This is **constructor-only**, not Application startup.
+Verifier canonicalizes the document path, retains bytes, parses with duplicate-key
+rejection, and requires equality with supplied d **before any subprocess**. After
+unchanged existing output/inventory verification it compares exact current bytes
+with retained bytes; no reload/rebaseline of manifest. Independent nine-test run
+checks initial parsed mismatch with subprocess mock assert_not_called, then actual
+offline subprocesses with injected manifest and whitespace-only document changes
+both refuse. Reviewer separately reproduces manifest replacement after catalog.
+Thus both semantic manifest drift and byte-only drift persistently present at the
+final comparison are detected. It is not hostile-writer isolation, transient-change
+detection, or an atomic seal across later publication/startup. No such stronger
+claim is accepted. Missing/deleted document fails rather than reporting success.
 
-Combined harness sends application/script logs, generated Debugger config and
-ready/go/abort/closure receipts to gates; debugger harness sends analogous writes to
-its outer root. FrontEndTool.xml goes under settings, projects under project;
-Python checks use -B and PYTHONDONTWRITEBYTECODE. Harness socket parent comes from
-owned XDG_RUNTIME_DIR; this review has not exercised transport/socket writes.
-All installed code, dependencies, JDK, consumer, config/session, harness/classes,
-loader extraction, catalogs and original artifacts remain inventoried. None was
-reclassified as disposable to obtain a pass.
+## Preserved settled evidence / remaining startup limit
 
-The exact unit10 changed member remains **unknown**; no refused target/log was
-opened. Offline/catalog/constructor proof cannot establish all Application startup
-branches or actual bridge AT-USE behavior after startup. Static review confirms
-`admission_bridge.py` loads and verifies before importing/starting the bridge; a real
-post-startup AT-USE pass remains untested. Hand F1 and F2 to the implementation owner
-through parent. Parent retains any later fresh startup-replica decision and all
-strict live/WP5–6 gates. All prior UNKNOWNs persist untouched.
+No validation weakening: exact source diff adds co-location and document checks;
+full deterministic sorted added/removed/changed identities still include SHA256,
+full mode and symlink target, with no ignored cache/code/dependency/config. Existing
+refusals, environment and ownership checks are preserved. Nonpublishing preparation
+is unchanged; reviewer again asserts writable offline plan and absence of pending
+or live descriptor. No publication branch ran.
+
+Earlier independent exact source audit (`proc-3ec809d88e92`) and constructor-only
+probe (`proc-132d1194c12a`) retain their narrow applicability: layout/probe code and
+pinned consumer/JDK inputs did not change. They established private settings/cache/tmp
+and no immutable constructor mutation, **not Application initialization**. No need to
+rerun a GUI or transport to adjudicate these two offline corrections. Prior inventory
+negative claims were rerun on current inputs rather than inherited wholesale.
+
+Exact unit10 changed member remains **unknown**. No prohibited UNKNOWN target,
+resource or log was accessed. No startup, bridge transport, X server, Lua/DOSBox,
+native unit or immutable live descriptor was run/published. Offline subprocesses
+completed; both reviewer private roots remain retained. This is no application/channel
+closure claim, cleanup or settlement of any inherited UNKNOWN. Parent retains the
+separate fresh startup-replica decision and all strict actual-supervisor, loaded
+identity and original finite WP5–6/runtime gates. Full startup mutation correction
+is not proven by this accepted offline gate.

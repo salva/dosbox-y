@@ -71,8 +71,11 @@ with tempfile.TemporaryDirectory(dir=base, prefix='review-negative-') as tmp:
     mismatch=copy.deepcopy(small);mismatch['paths']['project']=str(other/'project')
     mismatch['environment']['GHIDRA_MCP_FILE_ROOT']=str(other/'project/files')
     mismatch['roots']=[str(other/'tmp')]
-    a.verify_output_roots(mismatch)
-    print('FINDING_OUTPUT_BASE_MISMATCH_ACCEPTED',str(other/'tmp'))
+    try:a.verify_output_roots(mismatch)
+    except ValueError as error:
+        assert 'output base mismatch' in str(error)
+    else:raise AssertionError('alternate output base accepted')
+    print('F1_OUTPUT_BASE_MISMATCH_REJECTED')
 
 # Run the real offline phase, injecting a private effect only AFTER the last subprocess.
 real_run=subprocess.run
@@ -101,9 +104,13 @@ def plan_mutation(*args, **kwargs):
         plan.write_bytes(a.encode(changed))
     return result
 try:
-    with patch.object(av.subprocess,'run',side_effect=plan_mutation):av.verify(d,plan)
+    with patch.object(av.subprocess,'run',side_effect=plan_mutation):
+        try:av.verify(d,plan)
+        except ValueError as error:
+            assert 'descriptor changed during phase A' in str(error)
+        else:raise AssertionError('external manifest change accepted')
     assert plan.read_bytes()!=original_plan
-    print('FINDING_EXTERNAL_PLAN_SELF_CHANGE_NOT_DETECTED')
+    print('F2_EXTERNAL_PLAN_SELF_CHANGE_REJECTED')
 finally:plan.write_bytes(original_plan)
 receipt=Path(d['paths']['gates'])/'REVIEW_PRIVATE.receipt'
 try:
