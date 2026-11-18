@@ -38,6 +38,8 @@ class Client:
                 url='http://127.0.0.1:8089', project='debugger-only', project_path=IDENTITY['locator'])]}),
             'get_project_info': reply(dict(has_project=True, project_name='debugger-only',
                 open_programs=['/marker'], open_program_count=1, running_tools=['Debugger'])),
+            'get_comment': reply(dict(address='0100', plate='owned-plate', comment='owned-plate',
+                has_comment=True, pre=None, eol=None, post=None, repeatable=None)),
             'debugger_status': reply(dict(debugger_active=True, trace_active=False, open_traces=0)),
         }
         self.calls = []
@@ -72,7 +74,9 @@ class GateTests(unittest.IsolatedAsyncioTestCase):
             def catalog(model):
                 self.assertEqual(model.value, {'tools': ['inert catalog']})
 
-            kwargs = dict(catalog_check=catalog, witness=receipts, programs=['/marker'], tool_names=['Debugger'])
+            marker_args = {'program': '/marker', 'address': '0x100'}
+            kwargs = dict(catalog_check=catalog, witness=receipts, programs=['/marker'], tool_names=['Debugger'],
+                          marker_program='/marker', marker_query='0x100', marker_address='0100', marker='owned-plate')
             if update or omit or body is not None:
                 with self.assertRaises(ValueError):
                     await gate.run(client, **kwargs)
@@ -82,7 +86,8 @@ class GateTests(unittest.IsolatedAsyncioTestCase):
                     gate.permit_close(client_exit=0, installed_identity_verified=True)
             else:
                 await gate.run(client, **kwargs)
-                self.assertEqual(client.calls, [('load_tool_group', {'group': 'all'}), *((n, {}) for n in CALLS)])
+                self.assertEqual(client.calls, [('load_tool_group', {'group': 'all'}),
+                    *((n, marker_args if n == 'get_comment' else {}) for n in CALLS)])
                 self.assertFalse(permit.exists())
                 for code, installed in ((1, True), (False, True), (0, False)):
                     with self.assertRaises(ValueError):
@@ -120,6 +125,14 @@ class GateTests(unittest.IsolatedAsyncioTestCase):
                       {'content': [{'type': 'text', 'text': '{bad'}]}):
             await self.exercise(body=value)
         await self.exercise(body=reply({'error': 'not connected'}).value, target='load_tool_group')
+
+    async def test_right_receipt_wrong_marker(self):
+        valid = Client().results['get_comment'].value
+        for mutation in ({'address': '0200'}, {'plate': 'different'}, {'has_comment': 1},
+                         {'comment': 'owned-plate suffix'}, {'pre': 'unexpected'}):
+            body = json.loads(valid['content'][0]['text']) | mutation
+            with self.subTest(mutation=mutation):
+                await self.exercise(body=reply(body).value, target='get_comment')
 
 
 if __name__ == '__main__':

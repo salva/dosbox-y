@@ -7,8 +7,10 @@ import hashlib
 import json
 from pathlib import Path
 
+from qualifier_checks import require_marker
 
-CALLS = ('list_instances', 'get_project_info', 'debugger_status')
+
+CALLS = ('list_instances', 'get_project_info', 'get_comment', 'debugger_status')
 IDENTITY = {'run', 'phase', 'pid', 'start', 'server', 'scanner', 'provider',
             'project', 'locator', 'inner_tool'}
 
@@ -34,7 +36,7 @@ class Qualification:
         self.started = False
         self.complete = False
 
-    async def run(self, client, *, catalog_check, witness, programs, tool_names):
+    async def run(self, client, *, catalog_check, witness, programs, tool_names, marker_program, marker_query, marker_address, marker):
         if self.started:
             raise ValueError('qualification cannot be replayed')
         self.started = True
@@ -46,7 +48,8 @@ class Qualification:
         self.raw('catalog', catalog)
         catalog_check(catalog)
         for number, tool in enumerate(CALLS, 1):
-            result = await client.call_tool(tool, {})
+            args = {'program': marker_program, 'address': marker_query} if tool == 'get_comment' else {}
+            result = await client.call_tool(tool, args)
             self.raw(str(number), result)
             wire = result.model_dump(by_alias=True)
             body = self.semantic.positive_object(wire)
@@ -61,6 +64,8 @@ class Qualification:
             elif tool == 'get_project_info':
                 self.semantic.require_project_info(body, project=self.identity['project'],
                                                    programs=programs, tool_names=tool_names)
+            elif tool == 'get_comment':
+                require_marker(body, address=marker_address, marker=marker)
             else:
                 self.semantic.require_debugger(body, trace_active=False)
             with (self.root / f'verified-{number}.json').open('x') as f:
