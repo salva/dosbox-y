@@ -133,8 +133,14 @@ async def qualify(d, descriptor, jvm, gates):
             return application(await raw(tag, tool, args))
         await call('GROUP', 'load_tool_group', {'group': 'all'})
         tools = await client.list_tools()
-        put(gates, 'LIVE_CATALOG', tools.model_dump(mode='json'))
         exact_live_catalog(tools, Path(expected['path']), expected['sha256'])
+        definitions = sorted(tools.model_dump(mode='json')['tools'], key=lambda item: item['name'])
+        put(gates, 'LIVE_CATALOG_MATCH', {
+            'expected_sha256': expected['sha256'], 'exact_equal': True, 'next_cursor': tools.nextCursor,
+            'tools': len(definitions), 'debugger_tools': sum(item['name'].startswith('debugger_') for item in definitions),
+            'definitions_sha256': a.digest(json.dumps(definitions, sort_keys=True, separators=(',', ':'),
+                                                      allow_nan=False).encode()),
+        })
         async def routed(tag):
             identity(await call(tag+'-instance', 'list_instances', {}),
                      await call(tag+'-project', 'get_project_info', {}),
@@ -147,6 +153,7 @@ async def qualify(d, descriptor, jvm, gates):
             raise ValueError('wrong exact imported bytes')
         await comment('BEFORE-seed', seed)
         require_wrong_selector(await raw('NEGATIVE-selector', 'get_comment', dict(selected, program=missing)), missing)
+        put(gates, 'SELECTOR_REFUSED', {'selector': missing, 'reason': 'Program not found'})
         body = await call('BEFORE-write', 'set_comment', dict(selected, comment=written, type='plate', dry_run=False))
         if body.get('status') != 'success':
             raise ValueError('marker write did not report success')
@@ -268,6 +275,7 @@ def main():
         raise RuntimeError('Xvfb did not exit normally')
     auth.unlink()
     a.verify(d)
+    put(gates, 'FINAL_INVENTORY_MATCH', {'descriptor_sha256': a.digest(descriptor.read_bytes())})
 
 
 if __name__ == '__main__':

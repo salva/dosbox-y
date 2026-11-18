@@ -12,7 +12,8 @@ files = [Path(x) for x in ('/usr/bin/Xvfb', '/usr/bin/xauth', '/usr/bin/xkbcomp'
 files += [java, java.parent/'javac', java.parent.parent/'lib/libawt_xawt.so', lib/'libXtst.so.6']
 files += sorted((stdlib/'lib-dynload').glob('*.so'))
 files += sorted(Path(p['python']).parent.parent.glob('lib/python3.12/site-packages/**/*.so'))
-roots = {stdlib, Path('/usr/bin/xauth'), Path('/usr/bin/xkbcomp'), Path('/usr/share/X11/xkb'), Path('/proof/x-client')}
+roots = {stdlib, Path('/usr/bin/xauth'), Path('/usr/bin/xkbcomp'), Path('/usr/share/X11/xkb'), Path('/proof/x-client'),
+         Path('/proof/report.py')}
 env = {'LC_ALL': 'C', 'LD_LIBRARY_PATH': str(lib)+':'+str(java.parent.parent/'lib/server')}
 installed = Path(p['python']).parent.parent
 for file in files:

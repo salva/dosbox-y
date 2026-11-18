@@ -37,6 +37,9 @@ public class CombinedInstalledWitness {
    j.addProperty("url","http://"+endpoint.getAddress().getHostAddress()+":"+endpoint.getPort());j.addProperty("nonce",nonce);
    j.addProperty("address",fixture.getMinAddress().toString());
    if(c.getTrace()!=null||!m.getOpenTraces().isEmpty())throw new IllegalStateException("unexpected open or active trace");
+   j.addProperty("frontendRegistrations",registrations.size());
+   var roster=new JsonArray();roster.add(tools[0].getName());j.add("runningTools",roster);
+   j.addProperty("openTraces",m.getOpenTraces().size());j.addProperty("traceActive",false);
    receipt("ROUTE_"+phase,j.toString());return null;
   });
  }

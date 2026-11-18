@@ -17,6 +17,8 @@ case $mode in
   (set -o noclobber; g "$id" /usr/bin/head -c 8000001 /tmp/qualification/zero-native-offline-plan.json > "$root/plan.json")
   [[ $(wc -c < "$root/plan.json") -le 8000000 ]]
   sha256sum "$root/plan.json"
+  (set -o noclobber; entry report </dev/null > "$root/pre-effect.json")
+  [[ $(wc -c < "$root/pre-effect.json") -le 16384 ]]
   ;;
  run)
   [[ $# == 4 && $4 =~ ^[a-f0-9]{64}$ ]]
