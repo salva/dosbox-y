@@ -46,8 +46,12 @@ public class CombinedInstalledWitness {
  static void fixtureWriteReadback(String milestone, boolean dirty)throws Exception {
   edt(()->{
    String actual=fixture.getListing().getComment(ghidra.program.model.listing.CommentType.PLATE,fixture.getMinAddress());
-   if(!("Owned write "+nonce).equals(actual)||fixture.isChanged()!=dirty||fixture.getCurrentTransactionInfo()!=null)
-    throw new IllegalStateException("wrong retained marker, dirty state or active transaction at "+milestone);
+   if(!("Owned write "+nonce).equals(actual))
+    throw new IllegalStateException("wrong retained marker at "+milestone);
+   if(fixture.getCurrentTransactionInfo()!=null)
+    throw new IllegalStateException("active fixture transaction at "+milestone);
+   if(fixture.isChanged()!=dirty)
+    throw new IllegalStateException("wrong retained dirty state at "+milestone);
    receipt(milestone,actual);return null;
   });
  }
@@ -111,7 +115,20 @@ public class CombinedInstalledWitness {
   fixture=program;nonce=UUID.randomUUID().toString();
   try{program.setName("routing.com");program.getListing().setComment(program.getMinAddress(),ghidra.program.model.listing.CommentType.PLATE,"Owned seed "+nonce);ghidra.program.util.GhidraProgramUtilities.markProgramNotToAskToAnalyze(program);}finally{program.endTransaction(tx,true);}
   project.saveAs(program,"/","routing.com",false);
-  edt(()->{debugger.getService(ProgramManager.class).openProgram(program);return null;});
+  edt(()->{
+   var manager=debugger.getService(ProgramManager.class);
+   manager.openProgram(program);
+   if(Arrays.stream(manager.getAllOpenPrograms()).noneMatch(p->p==program))
+    throw new IllegalStateException("tool did not retain the exact fixture");
+   // GhidraProject.saveAs opens a wrapper-owned editing transaction. Release
+   // that consumer before publication; ProgramManager retains the same object.
+   project.close(program);
+   if(program.isClosed()||program.isChanged()||program.getCurrentTransactionInfo()!=null||
+      !program.getDomainFile().getPathname().equals("/routing.com")||
+      !("Owned seed "+nonce).equals(program.getListing().getComment(ghidra.program.model.listing.CommentType.PLATE,program.getMinAddress())))
+    throw new IllegalStateException("fixture not clean and retained after wrapper release");
+   return null;
+  });
   receipt("STATIC_FIXTURE","/routing.com bytes="+sha(Path.of(paths.get("fixture").getAsString()))+" language="+program.getLanguageID());
  }
  static void run(String[] a)throws Exception {
