@@ -12,10 +12,14 @@ from mcp import ClientSession, types
 from mcp.shared.message import SessionMessage
 
 
-async def run_installed_bridge(descriptor, descriptor_path, operation, errlog):
+async def run_installed_bridge(descriptor, descriptor_path, operation, errlog, *, installed_launcher=False, observe=None):
     paths = descriptor['paths']
-    command = [paths['python'], '-B', paths['bridge'], '--descriptor', str(descriptor_path)]
-    if any(not Path(p).is_absolute() for p in (command[0], command[2], command[4], paths['project'])):
+    if installed_launcher:
+        launcher = str(Path(paths['python']).with_name('bridge-mcp-ghidra'))
+        command = [launcher, '--project', 'combined']
+    else:
+        command = [paths['python'], '-B', paths['bridge'], '--descriptor', str(descriptor_path)]
+    if any(not Path(p).is_absolute() for p in (command[0], paths['project'])):
         raise ValueError('installed bridge requires absolute descriptor paths')
     process = await anyio.open_process(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                        stderr=errlog, cwd=paths['project'], env=descriptor['environment'])
@@ -51,7 +55,10 @@ async def run_installed_bridge(descriptor, descriptor_path, operation, errlog):
                 tasks.start_soon(receive)
                 tasks.start_soon(send)
                 async with ClientSession(reads, writes) as session:
-                    value = await operation(session)
+                    if observe is not None:
+                        value = await operation(session, lambda: observe(process.pid, command))
+                    else:
+                        value = await operation(session)
                 await writes.aclose()
                 # Wait for the writer before sending EOF; do not race a final frame.
                 # Session exit closes its write stream, so the writer exits its loop.

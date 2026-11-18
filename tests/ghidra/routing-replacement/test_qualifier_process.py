@@ -45,6 +45,37 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ChildProcessError):
             os.waitpid(receipt['pid'], os.WNOHANG)
 
+    async def test_absolute_console_and_observed_identity(self):
+        import os
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            entry = root / 'bridge-mcp-ghidra'
+            entry.write_text('#!' + sys.executable + '\n' +
+                             'import os, sys\nassert sys.argv[1:] == ["--project", "combined"]\n'
+                             'assert os.environ == {"LC_ALL": "C.UTF-8", "SENTINEL": "owned"}\n'
+                             'assert os.getcwd() == ' + repr(tmp) + '\n' + CHILD)
+            entry.chmod(0o700)
+            (root/'python').symlink_to(sys.executable)
+            paths = dict(python=str(root/'python'), project=tmp)
+            async def operation(session, observe):
+                await session.initialize()
+                identity = observe()
+                await session.list_tools()
+                self.assertEqual(identity, observe())
+                return identity
+            def observe(pid, command):
+                self.assertEqual(command, [str(entry), '--project', 'combined'])
+                self.assertTrue(Path(f'/proc/{pid}').is_dir())
+                return pid
+            with (root/'err').open('w') as err:
+                pid, receipt = await run_installed_bridge(dict(paths=paths, environment={
+                    'LC_ALL': 'C.UTF-8', 'SENTINEL': 'owned'}), None, operation, err,
+                    installed_launcher=True, observe=observe)
+            self.assertEqual(pid, receipt['pid'])
+            self.assertEqual(receipt['wait'], 0)
+            with self.assertRaises(ChildProcessError):
+                os.waitpid(pid, os.WNOHANG)
+
     async def test_nonzero_exit(self):
         with self.assertRaises(ExceptionGroup) as caught:
             await self.exercise('sys.exit(7)\n')
