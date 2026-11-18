@@ -15,6 +15,46 @@ from qualifier_process import run_installed_bridge
 from runtime_replies import application, identity
 
 
+def require_positive_save(body):
+    if body.get('success') is not True or body.get('saved') is not True:
+        raise ValueError('named dirty fixture did not report a positive save; no replay')
+
+
+def verify_console_search_path(d, launcher):
+    """Bound CPython 3.12 startup with the original absolute console script.
+
+    The descriptor inventory is checked before use. The guest composition must
+    additionally bind the system interpreter, stdlib and dependency closure.
+    """
+    p = d['paths']
+    venv = launcher.parent.parent
+    system = Path('/usr/lib/python3.12')
+    site = venv/'lib/python3.12/site-packages'
+    if any(k.startswith('PYTHON') for k in d['environment'] if k != 'PYTHONDONTWRITEBYTECODE'):
+        raise ValueError('unexpected Python startup environment')
+    config = (venv/'pyvenv.cfg').read_text().splitlines()
+    if [line for line in config if line.startswith(('home ', 'include-system-site-packages ', 'version '))] != [
+            'home = /usr/bin', 'include-system-site-packages = false', 'version = 3.12.3']:
+        raise ValueError('unexpected venv startup configuration')
+    if Path(p['python']).resolve(strict=True) != Path('/usr/bin/python3.12') or os.path.lexists('/usr/lib/python312.zip'):
+        raise ValueError('unexpected interpreter or higher priority zip import path')
+    if any(site.glob('*.pth')) or any(site.glob('*.egg-link')):
+        raise ValueError('unexpected venv startup hook or path extension')
+    for root in (launcher.parent, system, system/'lib-dynload', site):
+        if root.resolve(strict=True) != root or str(root) not in d['manifest']:
+            raise ValueError('unbound console search root: ' + str(root))
+        forbidden = ('sitecustomize', 'usercustomize') if root == site else (
+            'sitecustomize', 'usercustomize', 'bridge_mcp_ghidra', 'mcp')
+        from importlib.machinery import all_suffixes
+        if any((root / name).is_dir() or any(os.path.lexists(root / (name + suffix))
+                for suffix in all_suffixes()) for name in forbidden):
+            raise ValueError('startup hook or package shadow: ' + str(root))
+    for name in ('bridge_mcp_ghidra', 'mcp'):
+        package = site/name
+        if package.resolve(strict=True) != package or not (package/'__init__.py').is_file() or any(q.is_symlink() for q in package.rglob('*')):
+            raise ValueError('nonlocal package resolution: ' + name)
+
+
 def put(gates, name, value):
     with (gates / (name + '.json')).open('x') as f:
         json.dump({'monotonic_ns': time.monotonic_ns(), 'value': value}, f)
@@ -71,8 +111,20 @@ async def qualify(d, descriptor, jvm, gates):
 
     async def operation(client, observe):
         put(gates, 'INITIALIZE', (await client.initialize()).model_dump(mode='json'))
+        async def milestone(name, value):
+            async with asyncio.timeout(30):
+                path = gates / (name + '.receipt')
+                while not path.exists() or not path.stat().st_size:
+                    if jvm.poll() is not None:
+                        raise RuntimeError('JVM exited before ' + name)
+                    await asyncio.sleep(.1)
+                if path.read_text() != value:
+                    raise ValueError('wrong retained JVM receipt: ' + name)
+
         actual = observe()
-        put(gates, 'ACTIVE_CLIENT', actual)
+        put(gates, 'ACTIVE_CLIENT', dict(actual, nonce=before['nonce']))
+        (gates/'before.go').touch(exist_ok=False)
+        await milestone('ACTIVE_CLIENT_BOUND', f"{actual['pid']}:{actual['start_ticks']}")
         async def raw(tag, tool, args):
             result = await client.call_tool(tool, args)
             put(gates, tag, {'tool': tool, 'args': args, 'result': result.model_dump(mode='json')})
@@ -99,17 +151,23 @@ async def qualify(d, descriptor, jvm, gates):
         if body.get('status') != 'success':
             raise ValueError('marker write did not report success')
         await comment('BEFORE-readback', written)
-        await call('BEFORE-save', 'save_program', {'program': selected['program']})
-        (gates/'before.go').touch(exist_ok=False)
+        (gates/'write.go').touch(exist_ok=False)
+        await milestone('FIXTURE_DIRTY', written)
+        saved = await call('BEFORE-save', 'save_program', {'program': selected['program']})
+        require_positive_save(saved)
+        (gates/'save.go').touch(exist_ok=False)
+        await milestone('FIXTURE_CLEAN', written)
         after = await gate('after')
-        if before != after or (gates/'FIXTURE_WRITE_CONFIRMED.receipt').read_text() != written:
-            raise ValueError('same owning JVM fixture write not confirmed')
+        if before != after:
+            raise ValueError('same owning JVM route not confirmed')
         await routed('AFTER')
         await comment('AFTER-readback', written)
         if observe() != actual:
             raise ValueError('active bridge process changed')
         return actual
 
+    # Normal closure supports quiescent stdout after the SDK receiver retires.
+    # Late frames fail closed; no normal permit is emitted in that case.
     with (gates/'active-client.stderr').open('xb') as err:
         actual, reap = await run_installed_bridge(d, descriptor, operation, err,
                                                  installed_launcher=True,
@@ -144,6 +202,9 @@ def main():
     launcher = Path(p['python']).with_name('bridge-mcp-ghidra')
     if str(launcher) not in d['manifest'] or launcher.read_bytes().splitlines()[0] != b'#!' + os.fsencode(p['python']):
         raise ValueError('wrong installed console script')
+    verify_console_search_path(d, launcher)
+    if display != ':292' or not {'/usr/bin/xauth', '/usr/bin/xkbcomp', '/usr/share/X11/xkb', '/proof/x-client'} <= d['manifest'].keys():
+        raise ValueError('guest X closure missing')
     put(gates, 'ZERO_NATIVE_MODE', {'descriptor_sha256': a.digest(descriptor.read_bytes())})
     fd = os.open(auth, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     os.close(fd)
@@ -154,7 +215,7 @@ def main():
         (root/name).mkdir(mode=0o700)
     props = ['-Djava.io.tmpdir='+str(root/'tmp'), '-Dapplication.cachedir='+str(root/'cache'), '-Dapplication.settingsdir='+str(root/'settings')]
     command = [p['java'], *props, '-Duser.home='+p['java_home'], '-Djava.awt.headless=false', '-Dghidra.install.dir='+p['consumer'],
-               '-Downed.zero.native=true', '-cp', a.classpath([p['java_classes']]+d['classpath']), 'CombinedInstalledWitness', '--descriptor', str(descriptor)]
+               '-cp', a.classpath([p['java_classes']]+d['classpath']), 'CombinedInstalledWitness', '--descriptor', str(descriptor)]
     with (gates/'xvfb.out').open('xb') as xlog, (gates/'jvm.out').open('xb') as jlog:
         x = subprocess.Popen([p['xvfb'], display, '-screen', '0', '1280x900x24', '-auth', str(auth), '-nolisten', 'tcp', '-noreset'], env=env, stdout=xlog, stderr=subprocess.STDOUT)
         try:
@@ -165,6 +226,10 @@ def main():
                 time.sleep(.05)
             if int(lock.read_text()) != x.pid or socket.stat().st_uid != os.getuid():
                 raise RuntimeError('X endpoint ownership mismatch')
+            for mode, authority in [('deny', '/dev/null'), ('allow', str(auth))]:
+                subprocess.run(['/proof/x-client', mode], env=dict(env, XAUTHORITY=authority),
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=10)
+            put(gates, 'X_AUTH', {'pid': x.pid, 'denied_without_cookie': True, 'authenticated_round_trip': True})
             j = subprocess.Popen(command, env=env, cwd=p['project'], stdout=jlog, stderr=subprocess.STDOUT)
             try:
                 put(gates, 'JVM_SPAWN', {'pid': j.pid, 'command': command})

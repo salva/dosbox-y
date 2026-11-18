@@ -1,0 +1,30 @@
+"""Generate the guest loader closure and ensure admitted console startup paths."""
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+p = json.loads(Path(sys.argv[1]).read_bytes())['paths']
+java = Path(p['java']).resolve()
+lib = Path(p['native_libs'])
+stdlib = Path('/usr/lib/python3.12')
+files = [Path(x) for x in ('/usr/bin/Xvfb', '/usr/bin/xauth', '/usr/bin/xkbcomp', '/proof/x-client', '/usr/bin/python3.12')]
+files += [java, java.parent/'javac', java.parent.parent/'lib/libawt_xawt.so', lib/'libXtst.so.6']
+files += sorted((stdlib/'lib-dynload').glob('*.so'))
+files += sorted(Path(p['python']).parent.parent.glob('lib/python3.12/site-packages/**/*.so'))
+roots = {stdlib, Path('/usr/bin/xauth'), Path('/usr/bin/xkbcomp'), Path('/usr/share/X11/xkb'), Path('/proof/x-client')}
+env = {'LC_ALL': 'C', 'LD_LIBRARY_PATH': str(lib)+':'+str(java.parent.parent/'lib/server')}
+installed = Path(p['python']).parent.parent
+for file in files:
+    output = subprocess.check_output(['/usr/bin/ldd', str(file)], env=env, text=True)
+    for line in output.splitlines():
+        parts = line.split()
+        if not parts or line.strip() == 'statically linked' or parts[0].startswith('linux-vdso.so'):
+            continue
+        path = Path(parts[2] if len(parts) >= 3 and parts[1] == '=>' else parts[0])
+        if not path.is_absolute():
+            raise ValueError(f'unresolved loader input: {file}: {line}')
+        path = path.resolve(strict=True)
+        if not path.is_relative_to(java.parent.parent) and not path.is_relative_to(installed) and not path.is_relative_to(lib.parents[2]):
+            roots.add(path)
+print(json.dumps(sorted(map(str, roots))))

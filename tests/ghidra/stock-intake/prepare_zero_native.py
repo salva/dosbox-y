@@ -11,8 +11,8 @@ import sys
 
 
 def main():
-    if len(sys.argv) != 2:
-        raise SystemExit('required: ABSOLUTE_FRESH_COMBINED_ROOT')
+    if len(sys.argv) not in (2, 3):
+        raise SystemExit('required: ABSOLUTE_FRESH_COMBINED_ROOT [ABSOLUTE_GUEST_CLOSURE_ROOTS_JSON]')
     root = Path(sys.argv[1])
     if not root.is_absolute() or root.resolve(strict=True) != root:
         raise ValueError('expected a canonical fresh root')
@@ -53,6 +53,17 @@ def main():
     p.update(java_classes=str(classes), supervisor=str(dest/'zero_native_supervisor.py'), harness=str(dest/'CombinedInstalledWitness.java'),
              parser=str(dest/'admission.py'), verifier=str(dest/'admission_verify.py'))
     d['roots'].append(str(dest))
+    # On the host this remains a diagnostic plan. The actual guest plan binds
+    # these paths and the independently reviewed rootfs closure manifest.
+    if len(sys.argv) == 3:
+        closure = Path(sys.argv[2])
+        closure = a.absolute(str(closure))
+        paths = json.loads(closure.read_bytes(), object_pairs_hook=a.unique)
+        required = {'/usr/lib/python3.12', '/usr/bin/xauth', '/usr/bin/xkbcomp', '/usr/share/X11/xkb', '/proof/x-client'}
+        if type(paths) is not list or not required <= set(paths):
+            raise ValueError('missing guest Python/X closure roots')
+        d['roots'] += [str(closure), *paths]
+        d['manifest'].update(a.inventory([str(closure), *paths]))
     d['manifest'].update(a.inventory([str(dest)]))
     output = root/'zero-native-offline-plan.json'
     with output.open('xb') as f:
