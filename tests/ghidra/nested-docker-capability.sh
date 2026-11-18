@@ -2,7 +2,12 @@
 set -euo pipefail
 
 # One predeclared inert allocation. No lookup or adoption on name conflict.
-root="$SAIVAGE_CARD_SHELL_ROOT/docker-capability-lb-684e"
+case ${1-} in
+    candidate-volume) name=tea-volume-51f2; payload_bytes=1500000000; scratch=$name ;;
+    '') name=tea-capability-lb-684e; payload_bytes=0; scratch=docker-capability-lb-684e ;;
+    *) exit 2 ;;
+esac
+root="$SAIVAGE_CARD_SHELL_ROOT/$scratch"
 image=ubuntu:24.04@sha256:73b999393d07f2bf65a40373778a44dc9a6d54ad7718d29247d8ff9413c4d6a8
 d() { env -i PATH=/usr/bin:/bin /usr/bin/sudo -n /usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/docker -H unix:///var/run/docker.sock "$@"; }
 mkdir -m 700 "$root"
@@ -11,6 +16,14 @@ cc -static -O2 -Wall -Wextra -Werror tests/ghidra/nested-docker-loopback.c -o "$
 sha256sum tests/ghidra/nested-docker-loopback.c "$root/capability/loopback"
 read -r binary_hash _ < <(sha256sum "$root/capability/loopback")
 tar -C "$root" -cf "$root/ingress.tar" capability
+payload_hash=none
+if ((payload_bytes)); then
+    # Allocated non-sparse payload. Only its digest/length may cross back.
+    dd if=/dev/urandom of="$root/capability/payload" bs=1000000 count="$((payload_bytes / 1000000))" status=none
+    read -r payload_hash _ < <(sha256sum "$root/capability/payload")
+    tar -C "$root" -rf "$root/ingress.tar" capability/payload
+fi
+stat -c 'archive %s bytes' "$root/ingress.tar"
 sha256sum "$root/ingress.tar"
 d image inspect --format '{{.Id}} {{.Os}}/{{.Architecture}} {{range .RepoDigests}}{{.}} {{end}}' "$image" | tee "$root/image.txt"
 read -r image_id os digest_lines < "$root/image.txt"
@@ -31,12 +44,17 @@ id=$(d create --name tea-capability-lb-684e --pull never --network none --ipc pr
     done
     printf "%s  /capability/loopback\n" "$1" | sha256sum -c
     {
+        if [[ $2 != 0 ]]; then
+            [[ -f /capability/payload && ! -L /capability/payload && $(stat -c %s /capability/payload) == "$2" ]]
+            printf "%s  /capability/payload\n" "$3" | sha256sum -c
+            printf "payload %s bytes sha256 %s\n" "$2" "$3"
+        fi
         for ns in net pid mnt ipc; do printf "guest %s %s\n" "$ns" "$(readlink "/proc/self/ns/$ns")"; done
         printf "only lo; empty IPv4 route table; private writable tmpfs; uid/gid 65534; CapEff0; NoNewPrivs1; no inherited channels\n"
         /capability/loopback
     } > /capability/receipt.txt
     cat /capability/receipt.txt
-    ' -- "$binary_hash")
+    ' -- "$binary_hash" "$payload_bytes" "$payload_hash")
 [[ $id =~ ^[a-f0-9]{64}$ ]]
 trap 'd rm -f "$id"' EXIT
 printf 'owned %s\n' "$id"
