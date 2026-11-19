@@ -68,7 +68,23 @@ final class GuardedNativeSequence {
         void markerAbsentAfter() throws Exception;
     }
 
+    // Separate offline-review entry. The current CombinedGates cannot supply
+    // this gate; its log and absence checks are not sufficient.
+    interface NoMotionGates extends Gates {
+        void armIndependentDisposal(NativeLoadReceipt receipt) throws Exception;
+        void requireIndependentNormalDisposal() throws Exception;
+    }
+
     Facts run(ghidra.program.model.listing.Program image, String nonce, Gates gates) throws Exception {
+        return run(image, nonce, gates, null);
+    }
+
+    void runNoMotion(ghidra.program.model.listing.Program image, String nonce, NoMotionGates gates) throws Exception {
+        run(image, nonce, java.util.Objects.requireNonNull(gates), gates);
+    }
+
+    private Facts run(ghidra.program.model.listing.Program image, String nonce, Gates gates,
+            NoMotionGates noMotion) throws Exception {
         if (!nonce.matches("[0-9a-f]{32}")) throw new IllegalArgumentException("invalid qualification nonce");
         if (javax.swing.SwingUtilities.isEventDispatchThread() || used)
             throw new IllegalStateException("require one off-EDT sequence");
@@ -89,15 +105,25 @@ final class GuardedNativeSequence {
         gui(() -> { requireHeld(image, reopened, held); return null; });
         gates.releaseDuring(receipt);
         gui(() -> { requireHeld(image, reopened, held); return null; });
-        var facts = execute(reopened, receipt, gates);
+        if (noMotion != null && (held.state() != TraceExecutionState.STOPPED ||
+            !"UNKNOWN".equals(held.knowledge()) || !"UNKNOWN".equals(held.operation()) || held.result() != null))
+            throw new IllegalStateException("initial STOPPED/UNKNOWN Wait required");
+        var facts = noMotion == null ? execute(reopened, receipt, gates) : null;
         await(gui(witness::saveOwnedTrace));
-        gates.armNormalDisposalReceipt();
+        var saved = noMotion == null ? null : gui(witness::savedTraceFile);
+        if (noMotion == null) gates.armNormalDisposalReceipt();
+        else noMotion.armIndependentDisposal(receipt);
         gates.checkNativeBinding("dispose-before", receipt);
+        if (noMotion != null) gui(() -> { requireHeld(image, reopened, held); return null; });
         gui(witness::issueDisposeWithoutSelection);
-        // The post-disposal join is absence of the named owners and channels,
-        // not a second live sample or a claim of native terminal truth.
-        gates.normalOwnerReapAndChannels();
-        gui(() -> { witness.verifyTracePersistence(facts.stop()); return null; });
+        if (noMotion == null) {
+            // Legacy motion review path; absence is not a normal-disposal proof.
+            gates.normalOwnerReapAndChannels();
+            gui(() -> { witness.verifyTracePersistence(facts.stop()); return null; });
+        } else {
+            noMotion.requireIndependentNormalDisposal();
+            gui(() -> { witness.verifyInitialTracePersistence(saved, held, receipt); return null; });
+        }
         gates.nativeAbsentMarkerPresentAfter();
         gui(() -> { witness.removeMarker(); return null; });
         gates.markerAbsentAfter();

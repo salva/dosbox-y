@@ -452,6 +452,63 @@ final class GuardedNativeWitness {
     // Only after normal disposal and external reap verification. Reopen the
     // actual saved DomainFile, never another similarly named open trace.
     void verifyTracePersistence(ExecutionFact stop) {
+        verifyPersisted(reopened -> {
+            var process = reopened.getObjectManager().getObjectByCanonicalPath(
+                ghidra.trace.model.target.path.KeyPath.parse("Processes[guest]"));
+            var saved = reopened.getStaticMappingManager().getAllEntries();
+            var mapping = saved.size() == 1 ? saved.iterator().next() : null;
+            if (process == null || !Long.valueOf(stop.load()).equals(value(process, stop.snap(), "LoadIdentity")) ||
+                !Objects.equals(stop.operation(), value(process, stop.snap(), "WaitOperation")) ||
+                !Objects.equals(stop.result(), value(process, stop.snap(), "WaitResult")) ||
+                !"KNOWN".equals(value(process, stop.snap(), "WaitKnowledge")) ||
+                mapping == null || !mapping.getTraceAddressRange().equals(mappedImage) ||
+                !mapping.getLifespan().equals(mappedLifespan) ||
+                !mapping.getStaticAddress().equals(mappedStaticAddress) ||
+                !mapping.getStaticProgramURL().equals(mappedStaticUrl))
+                throw new IllegalStateException("wrong persisted mapping or stop");
+        });
+    }
+
+    ghidra.framework.model.DomainFile savedTraceFile() {
+        var stamp = live();
+        var file = stamp.trace().getDomainFile();
+        if (!traceSaveIssued || file == null || file.getParent() == null || file.isChanged() ||
+                stamp.trace().getCurrentTransactionInfo() != null)
+            throw new IllegalStateException("no settled exact saved DomainFile");
+        return file;
+    }
+
+    void verifyInitialTracePersistence(ghidra.framework.model.DomainFile saved, ExecutionFact held,
+            NativeLoadReceipt load) {
+        if (!Objects.equals(saved, owned.trace().getDomainFile()))
+            throw new IllegalStateException("saved DomainFile changed across disposal");
+        verifyPersisted(reopened -> {
+            long snap = held.snap();
+            var objects = reopened.getObjectManager();
+            var process = objects.getObjectByCanonicalPath(
+                ghidra.trace.model.target.path.KeyPath.parse("Processes[guest]"));
+            var module = objects.getObjectByCanonicalPath(
+                ghidra.trace.model.target.path.KeyPath.parse("Processes[guest].Modules[COM]"));
+            var threads = reopened.getThreadManager().getAllThreads();
+            var thread = threads.size() == 1 ? threads.iterator().next() : null;
+            var stack = thread == null ? null : reopened.getStackManager().getLatestStack(thread, snap);
+            var frame = stack == null ? null : stack.getFrame(snap, 0, false);
+            if (reopened.getTimeManager().getSnapshot(snap, false) == null || process == null ||
+                !Long.valueOf(held.load()).equals(value(process, snap, "LoadIdentity")) ||
+                !"UNKNOWN".equals(value(process, snap, "WaitKnowledge")) ||
+                !"UNKNOWN".equals(value(process, snap, "WaitOperation")) || value(process, snap, "WaitResult") != null ||
+                thread == null || !thread.getObject().getCanonicalPath().toString().equals("Processes[guest].Threads[cpu0]") ||
+                thread.getObject().getExecutionState(snap) != TraceExecutionState.STOPPED || frame == null ||
+                module == null || !Long.valueOf(load.identity()).equals(value(module, snap, "LoadIdentity")) ||
+                !(value(module, snap, "_range") instanceof ghidra.program.model.address.AddressRange range) ||
+                !range.getAddressSpace().getName().equals("ram") || range.getMinAddress().getOffset() != load.start() ||
+                range.getLength() != load.length() || !range.getMinAddress().equals(frame.getProgramCounter(snap)) ||
+                !reopened.getStaticMappingManager().getAllEntries().isEmpty())
+                throw new IllegalStateException("wrong persisted initial STOPPED load or unexpected Wait/mapping");
+        });
+    }
+
+    private void verifyPersisted(java.util.function.Consumer<ghidra.trace.model.Trace> verify) {
         edt();
         var original = Objects.requireNonNull(owned).trace();
         var file = original.getDomainFile();
@@ -466,19 +523,7 @@ final class GuardedNativeWitness {
         if (reopened == null || reopened == original)
             throw new IllegalStateException("no persisted trace reopen");
         try {
-            var process = reopened.getObjectManager().getObjectByCanonicalPath(
-                ghidra.trace.model.target.path.KeyPath.parse("Processes[guest]"));
-            var saved = reopened.getStaticMappingManager().getAllEntries();
-            var mapping = saved.size() == 1 ? saved.iterator().next() : null;
-            if (process == null || !Long.valueOf(stop.load()).equals(value(process, stop.snap(), "LoadIdentity")) ||
-                !Objects.equals(stop.operation(), value(process, stop.snap(), "WaitOperation")) ||
-                !Objects.equals(stop.result(), value(process, stop.snap(), "WaitResult")) ||
-                !"KNOWN".equals(value(process, stop.snap(), "WaitKnowledge")) ||
-                mapping == null || !mapping.getTraceAddressRange().equals(mappedImage) ||
-                !mapping.getLifespan().equals(mappedLifespan) ||
-                !mapping.getStaticAddress().equals(mappedStaticAddress) ||
-                !mapping.getStaticProgramURL().equals(mappedStaticUrl))
-                throw new IllegalStateException("wrong persisted mapping or stop");
+            verify.accept(reopened);
         } finally {
             manager.closeTraceNoConfirm(reopened);
         }
