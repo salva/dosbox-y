@@ -8,6 +8,7 @@ local protocol = require('dosbox.managed_protocol')
 local limits = {input_bytes=4096,values_bytes=4096,diagnostic_bytes=256,
  max_depth=16,worker_bytes=4096,response_bytes=4096,output_bytes=8192}
 local function run(dir, opt, case)
+ local step_case=case:match('^step%-')~=nil
  local events, got, lines = {}, {}, {}
  local function event(s) events[#events+1]=s end
  local clock, close_at, kill_at, stopped, armed, stop_at = 0, nil, nil, false, false, nil
@@ -47,6 +48,11 @@ local function run(dir, opt, case)
    return 0
   end}
  local modules={
+  ['teardown_sink']=function(path,q,report)
+   assert(path=='/tmp/guarded-combined/receipts/teardown.sock' and not got.sink)
+   assert(events[#events]=='trace-close');got.sink=q;assert(report==got.result[3])
+   if case=='step-sink-loss' then error('synthetic lost sink') end
+  end,
   ['posix.unistd']=u,
   ['posix.fcntl']={F_GETFL=1,F_SETFL=2,O_NONBLOCK=4,fcntl=function() return 0 end},
   ['posix.errno']={EINTR=1,EAGAIN=2,EINPROGRESS=3},
@@ -54,7 +60,7 @@ local function run(dir, opt, case)
   ['posix.poll']={poll=function(fds,timeout)
    if fds[0] then
     assert(timeout==0)
-    if not stopped and (case=='no-owner' or got.ready and case~='pending' and case~='reverse'
+    if not stopped and (case=='no-owner' or got.ready and (not step_case or got.step_end) and case~='pending' and case~='reverse'
         or case=='pending' and got.registers and not answer) then
      fds[0].revents=case=='byte' and {IN=true} or {HUP=true}
      return 1
@@ -83,15 +89,20 @@ local function run(dir, opt, case)
       for k in ('ax bx cx dx cs ds es ss fs gs ip eip flags eax ebx ecx edx esi edi ebp esp'):gmatch('%S+') do regs[k]=0 end
       response(v,'ok',regs)
      end
+    elseif v.type=='start_step' and step_case then
+     response(v,'ok',true)
+    elseif v.type=='wait' and step_case then
+     response(v,'ok',{state='stopped',reason='step'})
     elseif v.type=='observation' then
+     got.observations=(got.observations or 0)+1
      local segments={};for i=1,6 do segments[i]={selector=0,base=0,limit=0,expand_down=false} end
-     response(v,'ok',{ordinary_real=false,protected_mode=true,virtual_8086=false,code_big=false,
+     response(v,'ok',{ordinary_real=step_case,protected_mode=not step_case,virtual_8086=false,code_big=false,
       stack_big=false,read_cap=1,invocation=1,checkpoint=1,ram={},breakpoints={},segments=segments,
-      com={valid=false,identity=0,psp=0,entry_cs=0,entry_ip=0,start=0,length=0},
+      com={valid=step_case,identity=step_case and ((case=='step-other-load' and got.observations>1) and 8 or 7) or 0,psp=0,entry_cs=0,entry_ip=0,start=0,length=step_case and 1 or 0},
       mz={valid=false,identity=0,psp=0,entry_cs=0,entry_ip=0,start=0,length=0,load_segment=0,
        relocation_segment=0,relocations={}}})
     else
-     assert(v.type=='close' and v.generation==3)
+     assert(v.type=='close' and v.generation==(step_case and 7 or 3))
      if case=='refused' then response(v,'error',{code='binding_error',message='fixture refusal'})
      elseif case=='mismatch' then response(v,'ok',true,v.generation+1)
      elseif case=='unreceived' then eof=true
@@ -119,16 +130,45 @@ local function run(dir, opt, case)
   trace_wire={load=function() end,new=function()
    trace={reverse={},send_slice=function() return '' end,want=function() return 64 end,
     request=function(t,kind,_,_,cb) assert(not t.pending);t.pending={request=kind,cb=cb} end,
-    reply=function(t) assert(table.remove(t.reverse,1));event('reverse-reply');stopped=true;stop_at=clock end,
+    reply=function(t)
+     local name=assert(table.remove(t.reverse,1));event('reverse-reply')
+     if name=='terminate' then stopped=true;stop_at=clock end
+    end,
     feed=function(t)
-     local p=assert(t.pending);t.pending=nil;p.cb({})
+     local p=assert(t.pending);t.pending=nil
+     if case=='step-conflict' and p.request=='request_end_tx' and got.observations==2 then
+      t.reverse[1]='step_into'
+     end
+     p.cb({})
+     if step_case and p.request=='request_activate' and not got.step_offer then
+      got.step_offer=true;t.reverse[1]='step_into'
+     elseif step_case and p.request=='request_end_tx' and got.observations==2 then
+      got.step_end=true
+     end
      if case=='reverse' and got.ready then t.reverse[1]='terminate' end
     end}
    return trace
   end},
   actions={methods=function() return {} end, validate=function(req) return req,{},true end},
-  projection={stopped=function() return {{'request_fixture','reply_fixture',{}}} end},
-  safe_read={},launch_config={argv=function() return {'unused'} end},
+  projection=(function()
+   local p={snap=0,tx=0}
+   local function tx()
+    p.tx=p.tx+1
+    return {{'request_end_tx','reply_end_tx',{txid={id=p.tx}}}}
+   end
+   p.stopped=function(_,_,initial)
+    if step_case then
+     if not initial then p.snap=p.snap+1 end
+     local q=tx()
+     if initial then q[#q+1]={'request_activate','reply_activate',{}} end
+     return q
+    end
+    return {{'request_fixture','reply_fixture',{}}}
+   end
+   p.execution=function() p.snap=p.snap+1;return tx() end
+   return p
+  end)(),
+  safe_read={read=function(_,_,_,_,cb) cb({}) end},launch_config={argv=function() return {'unused'} end},
  }
  local out={write=function(_,s)
    lines[#lines+1]=s
@@ -136,11 +176,14 @@ local function run(dir, opt, case)
   end,flush=function() end}
  local env=setmetatable({arg={'/inert-fixture','unused','1234'},
   io={stdout=out,stderr=out,open=function() return {read=function() return '' end,close=function() return true end} end},
-  os={getenv=function(k) return k=='DOSBOX_STARTUP_REMAINING_MS' and '500' or nil end,
+  os={getenv=function(k)
+    if k=='DOSBOX_STARTUP_REMAINING_MS' then return '500' end
+    if step_case and k=='DOSBOX_VALIDATED_GUARD_ID' then return 'dosbox-selection-guard/1/ghidra-12.2' end
+   end,
    exit=function(code) got.exit=code;error('test launcher exit',0) end}}, {__index=_G})
  env.loadfile=function(path,mode,scope)
   assert(path=='/inert-fixture' and mode=='t' and next(scope)==nil)
-  return function() return {limits=limits,descriptor='unused',schema='unused',qualification_teardown=opt} end
+  return function() return {limits=limits,descriptor='unused',schema='unused',qualification_teardown=opt,qualification_single_step=opt and step_case} end
  end
  env.require=function(name)
   if not modules[name] then
@@ -219,4 +262,23 @@ for _,c in ipairs(cases) do
   end
  end
  print('PASS stock/default-off/opt-in '..name)
+end
+local retained=io.open(overlay..'/teardown_sink.lua','r')
+if retained then
+ retained:close()
+ for _,case in ipairs({'step-ok','step-other-load','step-conflict','step-sink-loss'}) do
+  local stock,events,out=run(base,nil,case)
+  for _,opt in ipairs({false,true}) do
+   local obs,e,o=run(overlay,opt or nil,case)
+   assert(stock.result[1] and obs.result[1] and e==events and o==out,case..': behavior')
+   assert((obs.sink~=nil)==opt,case..': sink call')
+   if opt then
+    local s=obs.sink.step
+    if case=='step-other-load' or case=='step-conflict' then assert(not s) else
+     assert(s and s.admission==3 and s.consumed==4 and s.load==7 and s.before==0 and s.snap==2 and s.tx==3)
+    end
+   end
+  end
+  print('PASS '..case)
+ end
 end
