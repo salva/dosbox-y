@@ -40,7 +40,11 @@ public final class GuardedInstalledWitness extends CombinedInstalledWitness {
             return com.google.gson.JsonParser.parseString(new String(bytes, java.nio.charset.StandardCharsets.UTF_8))
                 .getAsJsonObject();
         } finally {
-            if (process.isAlive()) { process.destroyForcibly(); process.waitFor(); }
+            if (process.isAlive()) {
+                process.destroyForcibly();
+                if (!process.waitFor(10, TimeUnit.SECONDS))
+                    throw new IllegalStateException("descriptor verifier reap UNKNOWN; no replay");
+            }
         }
     }
 
