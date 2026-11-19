@@ -131,6 +131,27 @@ final class GuardedNativeWitness {
         return stamp;
     }
 
+    // Independent expected roster, from the exact bound trace, not the SDK reply.
+    String nativeRoster() {
+        var stamp = live();
+        var result = Objects.requireNonNull(owned);
+        if (manager.getCurrentTrace() != result.trace() || marker == null ||
+            !manager.getOpenTraces().contains(marker) || manager.getOpenTraces().size() != 2 ||
+            !stamp.states().equals(List.of(TraceExecutionState.STOPPED)) ||
+            !Objects.equals(settledPresent(), stamp.liveSnap()))
+            throw new IllegalStateException("wrong retained DURING roster or unsettled stop");
+        var trace = stamp.trace();
+        int modules = trace.getModuleManager().getAllModules().size();
+        int threads = trace.getThreadManager().getAllThreads().size();
+        if (modules < 1 || threads != 1 || trace.getName().equals(marker.getName()))
+            throw new IllegalStateException("invalid independent native roster");
+        var facts = new com.google.gson.JsonObject();
+        facts.addProperty("native", trace.getName());
+        facts.addProperty("modules", modules);
+        facts.addProperty("threads", threads);
+        return facts.toString();
+    }
+
     // Separate positive readback on the actual live trace; snap-local only.
     long markStoppedThread(String token) {
         var stamp = live();
