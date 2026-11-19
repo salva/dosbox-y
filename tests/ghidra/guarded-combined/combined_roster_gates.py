@@ -50,6 +50,8 @@ class CombinedRosterGates:
         result = await client.call_tool('debugger_traces', {})
         require_traces(result, **expected)
         await validate_phase(phase, result)
+        if os.path.lexists(self.gates / 'scenario.abort'):
+            raise ValueError('scenario aborted before permit; no replay')
         pending = self.gates / (phase + '.permit')
         with pending.open('xb') as f:
             f.write(f'{self.nonce} {phase}\n'.encode('ascii'))

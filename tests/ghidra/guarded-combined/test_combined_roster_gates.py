@@ -38,6 +38,22 @@ class TestGates(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ValueError):
                 await gates.qualify('POST_MARKER', client, verify)
 
+    async def test_abort_before_permit_is_terminal(self):
+        with TemporaryDirectory() as d:
+            root = Path(d)
+            nonce = 'c' * 32
+            (root / 'PRE_MARKER.ready').write_text(nonce + '\n')
+            gates = CombinedRosterGates(root, nonce)
+            client = Client([])
+            async def aborted(*_):
+                (root / 'scenario.abort').touch()
+            with self.assertRaisesRegex(ValueError, 'aborted before permit'):
+                await gates.qualify('PRE_MARKER', client, aborted)
+            self.assertFalse((root / 'PRE_MARKER.go').exists())
+            with self.assertRaisesRegex(ValueError, 'no replay'):
+                await gates.qualify('PRE_MARKER', client, aborted)
+            self.assertEqual(len(client.calls), 1)
+
     async def test_readback_refusal_cannot_publish_or_replay(self):
         with TemporaryDirectory() as d:
             root = Path(d)
