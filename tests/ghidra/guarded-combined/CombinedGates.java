@@ -74,7 +74,12 @@ final class CombinedGates implements GuardedNativeSequence.Gates {
         nativeReceipts.requireFresh();
     }
     @Override public NativeLoadReceipt bindIndependentOwnerAndLoad(LaunchResult result) throws IOException {
-        return nativeReceipts.bind(result);
+        var receipt = nativeReceipts.bind(result);
+        var address = (java.net.InetSocketAddress)result.acceptor().getAddress();
+        Files.writeString(gates.resolve("NATIVE_OWNER.receipt"),
+            receipt.luaPid() + " " + receipt.childPid() + " " + address.getPort() + "\n",
+            StandardOpenOption.CREATE_NEW);
+        return receipt;
     }
     @Override public Program staticDuring() throws Exception {
         exchange("DURING", witness.nativeRoster());

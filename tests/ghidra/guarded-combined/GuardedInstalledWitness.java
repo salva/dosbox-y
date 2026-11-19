@@ -16,9 +16,32 @@ public final class GuardedInstalledWitness extends CombinedInstalledWitness {
     }
 
     private static void qualify(String[] args) throws Exception {
-        // Deliberately inert until a separate independently reviewed ingress
-        // binds the descriptor, launcher properties, and supervisor at use.
-        throw new IllegalStateException("combined ingress not admitted");
+        if (!Arrays.equals(args, new String[]{"--descriptor", ROOT.resolve("effect-plan.json").toString()}))
+            throw new IllegalArgumentException("combined successor descriptor required");
+        runCombined(boot(args, GuardedInstalledWitness::verifyEffectDescriptor));
+    }
+
+    // Interpreter and parser paths never come from unverified JSON.
+    private static com.google.gson.JsonObject verifyEffectDescriptor(String[] args) throws Exception {
+        var builder = new ProcessBuilder(ROOT.resolve("installed/bin/python").toString(), "-IB",
+            ROOT.resolve("inputs/effect_admission.py").toString(), "--jvm", args[1]);
+        builder.directory(ROOT.toFile());
+        builder.environment().clear();
+        builder.environment().put("LANG", "C.UTF-8");
+        builder.redirectError(ProcessBuilder.Redirect.INHERIT);
+        var process = builder.start();
+        process.getOutputStream().close();
+        try (var in = process.getInputStream()) {
+            if (!process.waitFor(30, TimeUnit.SECONDS) || process.exitValue() != 0)
+                throw new IllegalStateException("combined descriptor refused");
+            var bytes = in.readNBytes(16385);
+            if (bytes.length > 16384)
+                throw new IllegalStateException("combined descriptor refused");
+            return com.google.gson.JsonParser.parseString(new String(bytes, java.nio.charset.StandardCharsets.UTF_8))
+                .getAsJsonObject();
+        } finally {
+            if (process.isAlive()) { process.destroyForcibly(); process.waitFor(); }
+        }
     }
 
     static void runCombined(Owners owners) throws Exception {

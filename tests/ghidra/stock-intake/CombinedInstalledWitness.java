@@ -136,7 +136,11 @@ public class CombinedInstalledWitness {
  }
  record Owners(GhidraProject project,FrontEndTool front,OwnedClosure.McpOwner mcp) {}
  static Owners boot(String[] a)throws Exception {
- var d=descriptor(a);var paths=d.getAsJsonObject("paths");
+ return boot(a, CombinedInstalledWitness::descriptor);
+ }
+ @FunctionalInterface interface DescriptorReader { JsonObject read(String[] args) throws Exception; }
+ static Owners boot(String[] a,DescriptorReader reader)throws Exception {
+ var d=reader.read(a);var paths=d.getAsJsonObject("paths");
  gates=Path.of(paths.get("gates").getAsString());
  if(!Path.of(System.getProperty("java.home")).toRealPath().equals(Path.of(paths.get("java").getAsString()).getParent().getParent().toRealPath()))throw new IllegalStateException("actual Java home mismatch");
  if(!Path.of(System.getProperty("user.home")).toRealPath().equals(Path.of(paths.get("java_home").getAsString())))throw new IllegalStateException("actual Java user.home mismatch");
@@ -173,7 +177,7 @@ public class CombinedInstalledWitness {
  if(debugger==null)throw new AssertionError("no Debugger template");
  staticFixture(project,paths);
  // Match the qualified startup route: no partial-tool publication.
- descriptor(a);
+ reader.read(a);
  edt(()->{front.addPlugin("com.xebyte.GhidraMCPPlugin");return null;});
  return new Owners(project,front,new OwnedClosure.McpOwner());
  }
