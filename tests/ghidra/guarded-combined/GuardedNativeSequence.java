@@ -61,6 +61,7 @@ final class GuardedNativeSequence {
         NativeLoadReceipt bindIndependentOwnerAndLoad(ghidra.debug.api.tracermi.TraceRmiLaunchOffer.LaunchResult result) throws Exception;
         ghidra.program.model.listing.Program staticDuring() throws Exception;
         void releaseDuring(NativeLoadReceipt receipt) throws Exception;
+        void checkNativeBinding(String checkpoint, NativeLoadReceipt receipt) throws Exception;
         void armNormalDisposalReceipt() throws Exception;
         void normalOwnerReapAndChannels() throws Exception;
         void nativeAbsentMarkerPresentAfter() throws Exception;
@@ -88,10 +89,13 @@ final class GuardedNativeSequence {
         gui(() -> { requireHeld(image, reopened, held); return null; });
         gates.releaseDuring(receipt);
         gui(() -> { requireHeld(image, reopened, held); return null; });
-        var facts = execute(reopened, receipt.identity());
+        var facts = execute(reopened, receipt, gates);
         await(gui(witness::saveOwnedTrace));
         gates.armNormalDisposalReceipt();
+        gates.checkNativeBinding("dispose-before", receipt);
         gui(witness::issueDisposeWithoutSelection);
+        // The post-disposal join is absence of the named owners and channels,
+        // not a second live sample or a claim of native terminal truth.
         gates.normalOwnerReapAndChannels();
         gui(() -> { witness.verifyTracePersistence(facts.stop()); return null; });
         gates.nativeAbsentMarkerPresentAfter();
@@ -109,22 +113,29 @@ final class GuardedNativeSequence {
             throw new IllegalStateException("distinct reopened Program or held native load changed");
     }
 
-    private Facts execute(ghidra.program.model.listing.Program image, long independentlyVerifiedLoad) throws Exception {
+    private Facts execute(ghidra.program.model.listing.Program image, NativeLoadReceipt receipt, Gates gates) throws Exception {
         var initial = gui(witness::executionFact);
-        gui(() -> { witness.mapCom(image, independentlyVerifiedLoad); return null; });
+        gui(() -> { witness.mapCom(image, receipt.identity()); return null; });
+        gates.checkNativeBinding("place-before", receipt);
         await(gui(witness::placeLoopBreakpoint));
         selectNewer(initial.snap());
         var registration = gui(witness::bindBreakpoint);
         var placed = gui(witness::executionFact);
+        gates.checkNativeBinding("place-after", receipt);
+        gates.checkNativeBinding("remove-before", receipt);
         await(gui(witness::deleteOwnedBreakpoint));
         selectNewer(placed.snap());
         long removed = gui(witness::verifyBreakpointRemoved);
+        gates.checkNativeBinding("remove-after", receipt);
         var beforeStep = gui(witness::executionFact);
+        gates.checkNativeBinding("step-before", receipt);
         await(gui(() -> witness.issueExecution(ActionName.STEP_INTO)));
         // A RUNNING publication can be visible before terminal consumption. Read
         // until a newer settled STOPPED appears; it must match this operation.
         var step = terminal(beforeStep, "step", "step");
         gui(() -> { witness.requireLoopPC(); return null; });
+        gates.checkNativeBinding("step-after", receipt);
+        gates.checkNativeBinding("continue-before", receipt);
         await(gui(() -> witness.issueExecution(ActionName.RESUME)));
         selectNewer(step.snap());
         var running = gui(witness::executionFact);
@@ -133,12 +144,15 @@ final class GuardedNativeSequence {
             running.result() != null ||
             !"Execution outstanding; native activation unconfirmed".equals(running.description()))
             throw new IllegalStateException("no matching unconfirmed execution publication");
+        gates.checkNativeBinding("continue-running", receipt);
+        gates.checkNativeBinding("break-before", receipt);
         await(gui(() -> witness.issueExecution(ActionName.INTERRUPT)));
         // Read the historical acknowledgement snap by exact owned reference.
         // The stop may already be visible by the time the future is delivered.
         var ack = gui(() -> witness.breakAcknowledgement(running));
         var stop = terminal(running, "continue", "requested_break");
         gui(() -> { witness.requireLoopPC(); return null; });
+        gates.checkNativeBinding("break-and-continue-stop", receipt);
         return new Facts(placed.snap(), registration.toString(), removed, step, running, ack, stop);
     }
 

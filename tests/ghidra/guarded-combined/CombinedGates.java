@@ -24,6 +24,8 @@ final class CombinedGates implements GuardedNativeSequence.Gates {
     private final String nonce;
     private final GuardedNativeReceipts nativeReceipts;
     private final Witness witness;
+    private String releasedNativeBinding;
+    private Path releasedFd3;
 
     CombinedGates(Path gates, long deadline, String nonce, GuardedNativeReceipts nativeReceipts, Witness witness) {
         if (!nonce.matches("[0-9a-f]{32}")) throw new IllegalArgumentException("invalid qualification nonce");
@@ -98,12 +100,24 @@ final class CombinedGates implements GuardedNativeSequence.Gates {
         requireNotAborted("DURING");
         witness.anchor("DURING_CHECKED");
         String binding = nativeReceipts.heldBinding(receipt);
+        Path fd3 = nativeReceipts.fd3Link();
         witness.awaitRelease("DURING", binding, deadline);
-        if (!binding.equals(nativeReceipts.heldBinding(receipt)))
+        if (!binding.equals(nativeReceipts.heldBinding(receipt)) || !fd3.equals(nativeReceipts.fd3Link()))
             throw new IOException("held binding changed at consumption; no replay");
         if (System.nanoTime() - deadline >= 0) throw new TimeoutException("DURING release expired; no replay");
         witness.anchor("DURING_CONSUMED");
         requireNotAborted("DURING");
+        releasedNativeBinding = binding;
+        releasedFd3 = fd3;
+    }
+
+    // Metadata correlation, not an authorization packet or a native acknowledgement.
+    @Override public void checkNativeBinding(String checkpoint, NativeLoadReceipt receipt) throws IOException {
+        requireNotAborted(checkpoint);
+        if (System.nanoTime() - deadline >= 0 || releasedNativeBinding == null ||
+            !releasedNativeBinding.equals(nativeReceipts.heldBinding(receipt)) ||
+            !releasedFd3.equals(nativeReceipts.fd3Link()))
+            throw new IOException("native owner/load changed at " + checkpoint + "; no replay");
     }
 
     @Override public void armNormalDisposalReceipt() throws IOException { nativeReceipts.armTerminalCheck(log); }

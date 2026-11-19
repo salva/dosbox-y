@@ -58,13 +58,23 @@ final class GuardedNativeReceipts {
             throw new IOException("held load receipt changed");
         var lua = processes.lua();
         var child = processes.child();
-        if (!lua.equals(NativeProcessReceipt.ProcessIdentity.read(lua.pid())) ||
-            !child.equals(NativeProcessReceipt.ProcessIdentity.read(child.pid())))
-            throw new IOException("held native process changed");
         var address = (InetSocketAddress)result.acceptor().getAddress();
+        var luaArgv = new ArrayList<>(luaPrefix);
+        luaArgv.add("127.0.0.1");
+        luaArgv.add(Integer.toString(address.getPort()));
+        lua.require(ProcessHandle.current().pid(), luaPrefix.getFirst(), luaArgv);
+        child.require(lua.pid(), childArgv.getFirst(), childArgv);
         return lua.pid() + " " + child.pid() + " " + address.getPort() + " " +
             lua.startTicks() + " " + child.startTicks() + " " + load.identity() + " " +
             load.psp() + " " + load.cs() + " " + load.ip() + " " + load.start() + " " + load.length();
+    }
+
+    Path fd3Link() throws IOException {
+        if (processes == null) throw new IOException("no bound native process");
+        Path link = java.nio.file.Files.readSymbolicLink(Path.of("/proc", Long.toString(processes.child().pid()), "fd", "3"));
+        if (!link.toString().matches("socket:\\[[1-9][0-9]*\\]"))
+            throw new IOException("bound child FD3 is not a socket");
+        return link;
     }
 
     void armTerminalCheck(Path log) throws IOException {
