@@ -6,7 +6,7 @@ import sys
 import tarfile
 
 
-def validate(stream, allocation):
+def validate(stream, allocation, nested='no'):
     if not re.fullmatch('[a-f0-9]{64}', allocation):
         raise ValueError('invalid allocation ID')
     data = stream.read(16385)
@@ -23,6 +23,12 @@ def validate(stream, allocation):
         if archive.next() is not None or len(data) < end + 1024 or any(data[end:]):
             raise ValueError('unexpected archive trailer')
     expected = {'allocation': allocation, 'kind': 'INERT_FIXTURE', 'child_wait': 0}
+    if nested == 'yes':
+        expected.update(kind='INERT_NESTED_CHANNELS',
+                        checks=['stable', 'duplicate_refused', 'transient_not_excluded', 'replacement_refused'],
+                        waits=['inner', 'middle', 'outer'])
+    elif nested != 'no':
+        raise ValueError('unknown inert receipt kind')
     wire = json.dumps(expected, sort_keys=True, separators=(',', ':')).encode() + b'\n'
     if body != wire:
         raise ValueError('semantic receipt mismatch; no replay')
@@ -31,6 +37,6 @@ def validate(stream, allocation):
 
 if __name__ == '__main__':
     try:
-        sys.stdout.buffer.write(validate(sys.stdin.buffer, sys.argv[1]))
+        sys.stdout.buffer.write(validate(sys.stdin.buffer, *sys.argv[1:]))
     except (ValueError, tarfile.TarError) as exc:
         sys.exit(str(exc))
