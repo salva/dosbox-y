@@ -71,7 +71,7 @@ public final class GuardedInstalledWitness extends CombinedInstalledWitness {
         var gatesAdapter = new CombinedGates(gates, deadline, nonce, nativeReceipts,
             new CombinedGates.Witness() {
                 public void anchor(String phase) throws Exception {
-                    String base = phase.replace("_READBACK", "");
+                    String base = phase.replaceFirst("_(READBACK|CHECKED|CONSUMED)$", "");
                     int count = switch (base) {
                         case "PRE_MARKER", "POST_MARKER" -> 0;
                         case "BEFORE", "AFTER" -> 1;
@@ -82,9 +82,11 @@ public final class GuardedInstalledWitness extends CombinedInstalledWitness {
                     if (during) nativeRoster();
                     routeAnchor(phase, owners.front(), owners.project().getProject(), owners.mcp(), count, during);
                 }
-                public void awaitBeforeRelease(long deadline) throws Exception {
+                public void awaitRelease(String phase, String binding, long deadline) throws Exception {
                     var verifier = new ProcessBuilder(ROOT.resolve("installed/bin/python").toString(), "-IB",
-                        ROOT.resolve("inputs/effect_admission.py").toString(), "--jvm-before", nonce);
+                        ROOT.resolve("inputs/effect_admission.py").toString(),
+                        phase.equals("BEFORE") ? "--jvm-before" : "--jvm-during", nonce);
+                    if (phase.equals("DURING")) verifier.command().add(binding);
                     verifier.directory(ROOT.toFile());
                     verifier.environment().clear();
                     verifier.environment().put("LANG", "C.UTF-8");

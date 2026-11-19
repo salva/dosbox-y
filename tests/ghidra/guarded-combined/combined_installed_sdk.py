@@ -98,16 +98,16 @@ def put(gates, tag, value):
     path.unlink()
 
 
-async def qualify(d, descriptor, jvm, gates, run_installed_bridge, observe_installed, exact_live_catalog, release_before):
+async def qualify(d, descriptor, jvm, gates, run_installed_bridge, observe_installed, exact_live_catalog, release_before, release_during):
     try:
-        await _qualify(d, descriptor, jvm, gates, run_installed_bridge, observe_installed, exact_live_catalog, release_before)
+        await _qualify(d, descriptor, jvm, gates, run_installed_bridge, observe_installed, exact_live_catalog, release_before, release_during)
     except BaseException:
         # This is a refusal, not proof that the in-flight SDK call did not act.
         (gates / 'scenario.abort').touch(exist_ok=True)
         raise
 
 
-async def _qualify(d, descriptor, jvm, gates, run_installed_bridge, observe_installed, exact_live_catalog, release_before):
+async def _qualify(d, descriptor, jvm, gates, run_installed_bridge, observe_installed, exact_live_catalog, release_before, release_during):
     async def await_file(name):
         path = gates / name
         async with asyncio.timeout(90):
@@ -124,7 +124,7 @@ async def _qualify(d, descriptor, jvm, gates, run_installed_bridge, observe_inst
     require((attach['pid'], attach['locator'], attach['url'], attach['address']) ==
             (jvm.pid, locator, d['environment']['GHIDRA_MCP_URL'], ADDRESS) and bool(attach['start']), 'wrong JVM route')
     nonce = attach['nonce']
-    require(callable(release_before), 'protected BEFORE release required')
+    require(callable(release_before) and callable(release_during), 'protected releases required')
     roster = CombinedRosterGates(gates, nonce, release_before)
 
     async def operation(client, observe):
@@ -175,6 +175,8 @@ async def _qualify(d, descriptor, jvm, gates, run_installed_bridge, observe_inst
             for phase in roster.phases:
                 await await_file(phase + '.ready')
                 await roster.qualify(phase, client, phase_callback)
+                if phase == 'DURING':
+                    release_during(nonce, observe, actual)
             require(observe() == actual, 'final SDK process changed')
         return actual
 

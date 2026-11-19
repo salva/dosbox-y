@@ -26,16 +26,14 @@ class Handoff(unittest.TestCase):
                 (frame+frame, supervisor, False), (frame[:-3]+b'97\n', supervisor, False),
                 (frame, dict(supervisor, pid=os.getpid()+1), False),
             ):
-                writer, reader = socket.socketpair()
+                writer, reader = socket.socketpair(type=socket.SOCK_SEQPACKET)
                 with writer, reader:
-                    writer.sendall(wire)
+                    reader.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+                    if wire:
+                        a.send_packet(writer, wire)
                     writer.shutdown(socket.SHUT_WR)
-                    if accepted or wire == frame+frame:
+                    if accepted:
                         a.consume_handoff(reader, owner, peer, digest, allocation)
-                        if wire == frame+frame:
-                            with self.assertRaises(ValueError):
-                                a.consume_exact(reader, a.before_frame('a'*32), 1, final=True)
-                            continue
                     with self.assertRaises(ValueError):
                         a.consume_handoff(reader, owner, peer, digest, allocation)
 

@@ -1,4 +1,5 @@
 """Canonical review plan and authorized JVM handshake; sealing never starts effects."""
+import array
 import os
 import socket
 import struct
@@ -60,44 +61,81 @@ def require_supervisor_peer(channel, supervisor):
 def consume_handoff(channel, owner, supervisor, digest, allocation):
     require_supervisor_peer(channel, supervisor)
     expected = f"{allocation} {digest} {supervisor['pid']} {supervisor['start_ticks']} {owner['pid']} {owner['start_ticks']}\n".encode('ascii')
-    consume_exact(channel, expected, 2)
+    consume_packet(channel, expected, time.monotonic() + 2, sender=supervisor['pid'])
 
 
-def consume_exact(channel, expected, seconds, final=False):
-    deadline = time.monotonic() + seconds
-    offset = 0
-    while offset < len(expected) or final:
-        left = deadline - time.monotonic()
-        c.require(left > 0, 'private frame deadline expired; no replay')
-        channel.settimeout(left)
-        part = channel.recv(max(1, len(expected) - offset))
-        if not part and offset == len(expected):
-            return
-        c.require(part and part == expected[offset:offset + len(part)],
-                  'missing or mismatched private frame; no replay')
-        offset += len(part)
+def recv_packet(channel, cap):
+    data, ancillary, flags, _ = channel.recvmsg(cap, socket.CMSG_SPACE(12), socket.MSG_CMSG_CLOEXEC)
+    for level, kind, payload in ancillary:
+        if (level, kind) == (socket.SOL_SOCKET, socket.SCM_RIGHTS):
+            fds = array.array('i')
+            fds.frombytes(payload[:len(payload) - len(payload) % fds.itemsize])
+            for fd in fds:
+                os.close(fd)
+    # MSG_CMSG_CLOEXEC is echoed by Linux, not a message property.
+    return data, ancillary, flags & ~socket.MSG_CMSG_CLOEXEC
 
 
-def before_frame(nonce):
-    c.require(len(nonce) == 32 and all(ch in '0123456789abcdef' for ch in nonce), 'wrong BEFORE nonce')
-    return f'release BEFORE {nonce}\n'.encode('ascii')
+def consume_packet(channel, expected, deadline, sender=None):
+    c.require(channel.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE) == socket.SOCK_SEQPACKET,
+              'wrong private release socket type')
+    left = deadline - time.monotonic()
+    c.require(left > 0, 'private frame deadline expired; no replay')
+    channel.settimeout(left)
+    channel.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+    frame, ancillary, flags = recv_packet(channel, len(expected) + 1)
+    c.require(not flags and frame == expected and len(ancillary) == 1 and
+              ancillary[0][:2] == (socket.SOL_SOCKET, socket.SCM_CREDENTIALS) and len(ancillary[0][2]) == 12,
+              'missing or mismatched private frame; no replay')
+    pid, uid, gid = struct.unpack('3i', ancillary[0][2])
+    c.require((uid, gid) == (c.UID, c.UID) and (sender is None or pid == sender), 'wrong packet writer')
+    return pid
 
 
-def consume_before(nonce, millis):
-    c.require(0 < millis <= 150_000, 'wrong BEFORE deadline')
+def send_packet(channel, frame):
+    c.require(channel.send(frame) == len(frame), 'uncertain private send; no replay')
+
+
+def release_frame(phase, nonce, binding=''):
+    c.require(c.re.fullmatch('[0-9a-f]{32}', nonce), 'wrong release nonce')
+    if phase == 'BEFORE':
+        c.require(not binding, 'unexpected BEFORE binding')
+        return f'release BEFORE {nonce}\n'.encode('ascii')
+    c.require(phase == 'DURING' and c.re.fullmatch(r'[1-9][0-9]{0,15}( [1-9][0-9]{0,15}){10}', binding),
+              'wrong DURING owner/load binding')
+    return f'release DURING {nonce} {binding}\n'.encode('ascii')
+
+
+def consume_release(phase, nonce, millis, binding=''):
+    c.require(0 < millis <= 150_000, 'wrong release deadline')
     owner = lineage(os.getppid())
     supervisor = lineage(owner['parent'])
     c.require(supervisor['parent'] == 0, 'release supervisor is not guest init')
+    deadline = time.monotonic() + millis / 1000
+    frame = release_frame(phase, nonce, binding)
     with socket.socket(fileno=0) as channel:
         require_supervisor_peer(channel, supervisor)
-        consume_exact(channel, before_frame(nonce), millis / 1000, final=True)
+        if phase == 'DURING':
+            channel.settimeout(millis / 1000)
+            send_packet(channel, b'checked ' + frame)
+        consume_packet(channel, frame, deadline, sender=supervisor['pid'])
+        if phase == 'DURING':
+            consume_packet(channel, b'commit ' + frame, deadline, sender=supervisor['pid'])
+            left = deadline - time.monotonic()
+            c.require(left > 0, 'private release completion expired')
+            channel.settimeout(left)
+            data, ancillary, flags = recv_packet(channel, 1)
+            c.require(not (data or ancillary or flags), 'unexpected packet after DURING commit')
     c.require(owner == lineage(owner['pid']) and supervisor == lineage(owner['parent']),
-              'BEFORE release lineage shifted')
+              'release lineage shifted')
 
 
 def main(args):
     if len(args) == 3 and args[0] == '--jvm-before':
-        consume_before(args[1], int(args[2]))
+        consume_release('BEFORE', args[1], int(args[2]))
+        return
+    if len(args) == 4 and args[0] == '--jvm-during':
+        consume_release('DURING', args[1], int(args[3]), args[2])
         return
     if args == ['--seal']:
         # An inert sealing guest receives no authorize.json; stdout is a bounded

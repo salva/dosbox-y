@@ -8,6 +8,7 @@ import os
 import socket
 import subprocess
 import sys
+import time
 import unittest
 
 import effect_admission as a
@@ -26,10 +27,12 @@ public final class InertBefore {
         System.out.println("startup accepted");
         BeforeRelease.await(new ProcessBuilder(args[0], "-B", args[1], "before"),
             System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(Long.parseLong(args[2])));
+        BeforeRelease.await(new ProcessBuilder(args[0], "-B", args[1], "during"),
+            System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(Long.parseLong(args[2])));
         System.out.println("inert release accepted");
-        // A second reader must refuse; it sees EOF, not a reusable permit.
+        // A second reader cannot obtain another matching packet.
         try {
-            BeforeRelease.await(new ProcessBuilder(args[0], "-B", args[1], "before"),
+            BeforeRelease.await(new ProcessBuilder(args[0], "-B", args[1], "during"),
                 System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(2));
         } catch (IllegalStateException expected) {
             System.out.println("duplicate consumption refused");
@@ -52,28 +55,38 @@ if sys.argv[1] == 'startup':
     with socket.socket(fileno=0) as sock:
         a.consume_handoff(sock, owner, a.lineage(owner['parent']), 'c'*64, 'b'*64)
 else:
-    a.consume_before('a'*32, int(sys.argv[2]))
+    a.consume_release(sys.argv[1].upper(), 'a'*32, int(sys.argv[2]), BINDING if sys.argv[1] == 'during' else '')
 '''
 
 
 class InertRelease(unittest.TestCase):
     def test_process_cases(self):
+        a.c.UID = os.getuid()  # host fixture, not the restricted guest identity
         src = Path(__file__).resolve().parent
         helper = out / 'inert_verifier.py'
-        helper.write_text(f'SOURCE = {str(src)!r}\nSUPERVISOR = {os.getpid()}\n' + HELPER)
+        binding = '101 102 103 104 105 106 4096 4096 256 65792 5'
+        helper.write_text(f'SOURCE = {str(src)!r}\nSUPERVISOR = {os.getpid()}\nBINDING = {binding!r}\n' + HELPER)
         main = out / 'InertBefore.java'
         main.write_text(JAVA)
         subprocess.run([java.with_name('javac'), '-d', out, main, src/'BeforeRelease.java'], check=True, timeout=15)
-        expected = a.before_frame('a'*32)
-        for mode, release, eof in [('exact', expected, True), ('missing_with_go', b'', True),
-                                   ('wrong_nonce', a.before_frame('b'*32), True),
-                                   ('duplicate', expected * 2, True), ('no_eof', expected, False)]:
+        before = a.release_frame('BEFORE', 'a'*32)
+        expected = a.release_frame('DURING', 'a'*32, binding)
+        for mode, release, eof in [
+            ('exact', expected, True), ('missing_with_go', b'', True),
+            ('wrong_nonce', a.release_frame('DURING', 'b'*32, binding), True),
+            ('swapped_load', a.release_frame('DURING', 'a'*32, binding.replace(' 106 ', ' 107 ')), True),
+            ('swapped_phase', before, True), ('duplicate', expected, True),
+            ('uncertain_close', expected, False), ('no_eof', expected, False),
+            ('wrong_writer', expected, True), ('bad_before', b'', True),
+        ]:
             with self.subTest(mode=mode):
                 case = out / mode
                 case.mkdir()
                 if mode == 'missing_with_go':
-                    (case / 'BEFORE.go').write_text('a'*32 + ' BEFORE\n')
-                writer, reader = socket.socketpair()
+                    (case / 'DURING.go').write_text('a'*32 + ' DURING\n')
+                writer, reader = socket.socketpair(type=socket.SOCK_SEQPACKET)
+                for endpoint in (writer, reader):
+                    endpoint.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
                 with writer, reader, (case/'stderr').open('wb') as err:
                     j = subprocess.Popen([java, '-cp', out, 'InertBefore', sys.executable, helper,
                                           '600' if not eof else '5000'],
@@ -83,9 +96,24 @@ class InertRelease(unittest.TestCase):
                         own = a.lineage(os.getpid())
                         child = a.lineage(j.pid)
                         writer.settimeout(2)
-                        writer.sendall(f"{'b'*64} {'c'*64} {own['pid']} {own['start_ticks']} {j.pid} {child['start_ticks']}\n".encode())
-                        writer.sendall(release)
-                        if eof:
+                        a.send_packet(writer, f"{'b'*64} {'c'*64} {own['pid']} {own['start_ticks']} {j.pid} {child['start_ticks']}\n".encode())
+                        if mode != 'bad_before':
+                            a.send_packet(writer, before)
+                            self.assertGreater(a.consume_packet(writer, b'checked ' + expected,
+                                                               time.monotonic() + 3), 0)
+                        if mode == 'wrong_writer':
+                            subprocess.run([sys.executable, '-c',
+                                'import socket,sys; socket.socket(fileno=int(sys.argv[1])).send(bytes.fromhex(sys.argv[2]))',
+                                str(writer.fileno()), release.hex()], pass_fds=(writer.fileno(),), check=True, timeout=2)
+                        elif release:
+                            a.send_packet(writer, release)
+                        if mode == 'duplicate':
+                            a.send_packet(writer, release)
+                        elif mode in ('exact', 'no_eof'):
+                            a.send_packet(writer, b'commit ' + release)
+                        if mode == 'uncertain_close':
+                            writer.close()
+                        elif eof:
                             writer.shutdown(socket.SHUT_WR)
                         stdout, _ = j.communicate(timeout=12)
                     finally:

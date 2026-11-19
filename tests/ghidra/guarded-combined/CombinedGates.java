@@ -14,7 +14,7 @@ import ghidra.program.model.listing.Program;
 final class CombinedGates implements GuardedNativeSequence.Gates {
     interface Witness {
         void anchor(String phase) throws Exception;
-        void awaitBeforeRelease(long deadline) throws Exception;
+        void awaitRelease(String phase, String binding, long deadline) throws Exception;
         String nativeRoster() throws Exception;
         Program readBackReopenedProgram() throws Exception;
     }
@@ -47,7 +47,7 @@ final class CombinedGates implements GuardedNativeSequence.Gates {
             StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
         Files.createLink(gates.resolve(phase + ".ready"), pending);
         if (phase.equals("BEFORE")) {
-            witness.awaitBeforeRelease(deadline);
+            witness.awaitRelease("BEFORE", "", deadline);
             if (System.nanoTime() - deadline >= 0) throw new TimeoutException("BEFORE release expired; no replay");
             witness.anchor("BEFORE_READBACK");
             requireNotAborted(phase);
@@ -93,6 +93,19 @@ final class CombinedGates implements GuardedNativeSequence.Gates {
         exchange("DURING", witness.nativeRoster());
         return witness.readBackReopenedProgram();
     }
+    // DURING.go acknowledges SDK work only. It cannot release native effects.
+    @Override public void releaseDuring(NativeLoadReceipt receipt) throws Exception {
+        requireNotAborted("DURING");
+        witness.anchor("DURING_CHECKED");
+        String binding = nativeReceipts.heldBinding(receipt);
+        witness.awaitRelease("DURING", binding, deadline);
+        if (!binding.equals(nativeReceipts.heldBinding(receipt)))
+            throw new IOException("held binding changed at consumption; no replay");
+        if (System.nanoTime() - deadline >= 0) throw new TimeoutException("DURING release expired; no replay");
+        witness.anchor("DURING_CONSUMED");
+        requireNotAborted("DURING");
+    }
+
     @Override public void armNormalDisposalReceipt() throws IOException { nativeReceipts.armTerminalCheck(log); }
     @Override public void normalOwnerReapAndChannels() throws Exception { nativeReceipts.awaitTerminal(log, deadline); }
     @Override public void nativeAbsentMarkerPresentAfter() throws Exception { exchange("AFTER", ""); }

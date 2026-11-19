@@ -60,6 +60,7 @@ final class GuardedNativeSequence {
         void requireFreshNativeReceipt() throws Exception;
         NativeLoadReceipt bindIndependentOwnerAndLoad(ghidra.debug.api.tracermi.TraceRmiLaunchOffer.LaunchResult result) throws Exception;
         ghidra.program.model.listing.Program staticDuring() throws Exception;
+        void releaseDuring(NativeLoadReceipt receipt) throws Exception;
         void armNormalDisposalReceipt() throws Exception;
         void normalOwnerReapAndChannels() throws Exception;
         void nativeAbsentMarkerPresentAfter() throws Exception;
@@ -78,11 +79,15 @@ final class GuardedNativeSequence {
         var launch = await(gui(witness::issueLaunch));
         gui(() -> { witness.bindLaunch(launch); return null; });
         var receipt = java.util.Objects.requireNonNull(gates.bindIndependentOwnerAndLoad(launch));
-        gui(() -> { witness.verifyInitialLoad(receipt); return null; });
-        // The static gate closes/reopens the Program; never map the stale object.
+        var held = gui(() -> {
+            witness.verifyInitialLoad(receipt);
+            return witness.executionFact();
+        });
+        // The SDK acknowledgement is sequencing only, never the effect release.
         var reopened = java.util.Objects.requireNonNull(gates.staticDuring());
-        if (reopened == image || !image.isClosed() || reopened.isClosed())
-            throw new IllegalStateException("static gate did not return a distinct reopened Program");
+        gui(() -> { requireHeld(image, reopened, held); return null; });
+        gates.releaseDuring(receipt);
+        gui(() -> { requireHeld(image, reopened, held); return null; });
         var facts = execute(reopened, receipt.identity());
         await(gui(witness::saveOwnedTrace));
         gates.armNormalDisposalReceipt();
@@ -97,6 +102,13 @@ final class GuardedNativeSequence {
 
     // No effect is retried after timeout or refusal. Caller owns the independent
     // disposal path. No FD3 commands or extra native consumers here.
+    private void requireHeld(ghidra.program.model.listing.Program image,
+            ghidra.program.model.listing.Program reopened, GuardedNativeWitness.ExecutionFact held) {
+        if (reopened == image || !image.isClosed() || reopened.isClosed() || reopened.isChanged() ||
+            reopened.getCurrentTransactionInfo() != null || !held.equals(witness.executionFact()))
+            throw new IllegalStateException("distinct reopened Program or held native load changed");
+    }
+
     private Facts execute(ghidra.program.model.listing.Program image, long independentlyVerifiedLoad) throws Exception {
         var initial = gui(witness::executionFact);
         gui(() -> { witness.mapCom(image, independentlyVerifiedLoad); return null; });

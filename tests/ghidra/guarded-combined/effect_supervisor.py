@@ -11,7 +11,7 @@ import time
 
 sys.path.append(str(Path(__file__).parent))
 import effect_contract as c
-from effect_admission import admission, before_frame
+from effect_admission import admission, consume_packet, release_frame, send_packet
 from effect_channels import exact_fd_owners, rmi_pair, unix_pair
 from effect_terminal import terminal
 
@@ -125,7 +125,7 @@ def handoff(j, writer, spec, supervisor, digest, allocation):
     frame = f"{allocation} {digest} {supervisor['pid']} {supervisor['start_ticks']} {j.pid} {actual['start_ticks']}\n".encode('ascii')
     c.require(len(frame) <= 256, 'oversize JVM handoff')
     writer.settimeout(1)
-    writer.sendall(frame)
+    send_packet(writer, frame)
     return actual
 
 
@@ -163,7 +163,7 @@ def channel_owners():
     return snapshot
 
 
-def native_owner(specs, jvm, x):
+def native_owner(specs, jvm):
     raw = c.read(c.GATES/'NATIVE_OWNER.receipt', 96).decode('ascii')
     c.require(c.re.fullmatch(r'[1-9][0-9]{0,9} [1-9][0-9]{0,9} [1-9][0-9]{0,4}\n', raw), 'wrong native owner receipt')
     lp, dp, port = map(int, raw.split())
@@ -185,9 +185,13 @@ def native_owner(specs, jvm, x):
               c.process(lp, specs['lua'], parent=jvm, lua_port=port) == lua and
               c.process(dp, specs['dos'], parent=lp) == dos,
               'native channel identity changed during observation')
-    evidence = dict(lua=lua, dosbox=dos, fd3_pair=unix, rmi_pair=rmi, x_fds=fds(x))
-    record('NATIVE_PROCESS.json', evidence)
-    return evidence
+    load = c.read(c.R/'receipts/native-load', 128).decode('ascii')
+    c.require(c.re.fullmatch(r'dosbox-com-load-v1( (0|[1-9][0-9]{0,15})){8}\n', load),
+              'invalid native load receipt')
+    load_pids = list(map(int, load.split()[1:]))
+    c.require(load_pids[:2] == [lp, dp], 'native owner and load receipts disagree')
+    binding = ' '.join(map(str, [lp, dp, port, lua['start_ticks'], dos['start_ticks'], *load_pids[2:]]))
+    return dict(lua=lua, dosbox=dos, fd3_pair=unix, rmi_pair=rmi, binding=binding, load=load)
 
 
 def native_channels_absent(evidence, snapshot, tables):
@@ -250,7 +254,10 @@ def main():
                 'socket:['+r[6]+']' in fds(x.pid).values() for r in xt['unix']), 'unexpected X channels')
             record('X_AUTH.json', dict(process=xfacts, auth_helpers=auth_helpers, probe_helpers=probe_helpers,
                                        wrong_and_missing_denied=True, round_trip=True, channels=xt))
-            writer, reader = socket.socketpair()
+            writer, reader = socket.socketpair(type=socket.SOCK_SEQPACKET)
+            for endpoint in (writer, reader):
+                endpoint.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+            reader_link = f'socket:[{os.fstat(reader.fileno()).st_ino}]'
             with writer, reader, (c.GATES/'jvm.out').open('xb') as out:
                 j = child(specs['jvm'],stdin=reader,stdout=out,stderr=sp.STDOUT)
                 reader.close()
@@ -281,7 +288,8 @@ def main():
                         c.require(c.process(x.pid, specs['x'], parent=os.getpid()) == xfacts,
                                   'owned X identity changed at console checkpoint')
                         if native is None and (c.GATES/'DURING.ready').is_file():
-                            native = native_owner(specs, j.pid, x.pid)
+                            native = native_owner(specs, j.pid)
+                            record('NATIVE_PROCESS.json', native)
                         if not teardown and (c.GATES/'AFTER.ready').is_file():
                             c.require(native is not None, 'missing DURING channel evidence')
                             native_channels_absent(native, channel_owners(), sockets())
@@ -294,9 +302,36 @@ def main():
                     def release_before(nonce):
                         c.require(c.process(j.pid, specs['jvm'], parent=os.getpid()) == jfacts and
                                   not os.path.lexists(c.GATES/'scenario.abort'), 'BEFORE release owner changed')
-                        writer.sendall(before_frame(nonce))
+                        send_packet(writer, release_frame('BEFORE', nonce))
+                    def release_during(nonce, observe_sdk, expected_sdk):
+                        c.require(native is not None, 'missing first owner sample')
+                        frame = release_frame('DURING', nonce, native['binding'])
+                        end = time.monotonic() + 5
+                        pid = consume_packet(writer, b'checked ' + frame, end)
+                        argv = c.read(Path('/proc')/str(pid)/'cmdline', 4096).split(b'\0')
+                        c.require(len(argv) == 8 and c.re.fullmatch(rb'[1-9][0-9]{0,5}', argv[-2]) and
+                                  int(argv[-2]) <= 150_000, 'wrong checked verifier budget')
+                        spec = c.command([c.PY, '-IB', c.INPUT/'effect_admission.py',
+                            '--jvm-during', nonce, native['binding'], argv[-2].decode('ascii')],
+                            {'LANG':'C.UTF-8'})
+                        helper = c.process(pid, spec, parent=j.pid)
+                        c.require(helper['parent'] == j.pid and
+                                  fds(pid).get('0') == reader_link, 'wrong checked request owner')
+                        exact_fd_owners(os.fstat(writer.fileno()).st_ino, channel_owners(),
+                                        os.getpid(), str(writer.fileno()))
+                        c.require(observe_sdk() == expected_sdk and native_owner(specs, j.pid) == native and
+                                  c.process(j.pid, specs['jvm'], parent=os.getpid()) == jfacts and
+                                  c.process(pid, spec, parent=j.pid) == helper and time.monotonic() < end and
+                                  not os.path.lexists(c.GATES/'scenario.abort'), 'DURING release owner changed')
+                        record('NATIVE_RELEASE_CHECK.json', native)
+                        writer.settimeout(max(0, min(1, end - time.monotonic())))
+                        send_packet(writer, frame)
+                        c.require(time.monotonic() < end and not os.path.lexists(c.GATES/'scenario.abort'),
+                                  'DURING commit expired or aborted')
+                        send_packet(writer, b'commit ' + frame)
                         writer.shutdown(socket.SHUT_WR)
-                    asyncio.run(qualify(d,c.PLAN,j,c.GATES,run_bridge,observe,exact_live_catalog,release_before))
+                    asyncio.run(qualify(d,c.PLAN,j,c.GATES,run_bridge,observe,exact_live_catalog,
+                                        release_before,release_during))
                     c.require(teardown, 'missing native channel teardown checkpoint')
                 finally:
                     writer.close()

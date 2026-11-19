@@ -53,6 +53,20 @@ final class GuardedNativeReceipts {
         return load;
     }
 
+    String heldBinding(NativeLoadReceipt load) throws IOException {
+        if (processes == null || result.connection().isClosed() || !load.equals(NativeLoadReceipt.read(receiptPath)))
+            throw new IOException("held load receipt changed");
+        var lua = processes.lua();
+        var child = processes.child();
+        if (!lua.equals(NativeProcessReceipt.ProcessIdentity.read(lua.pid())) ||
+            !child.equals(NativeProcessReceipt.ProcessIdentity.read(child.pid())))
+            throw new IOException("held native process changed");
+        var address = (InetSocketAddress)result.acceptor().getAddress();
+        return lua.pid() + " " + child.pid() + " " + address.getPort() + " " +
+            lua.startTicks() + " " + child.startTicks() + " " + load.identity() + " " +
+            load.psp() + " " + load.cs() + " " + load.ip() + " " + load.start() + " " + load.length();
+    }
+
     void armTerminalCheck(Path log) throws IOException {
         if (processes == null || disposalLogOffset >= 0) throw new IllegalStateException("one disposal window only");
         var attrs = attributes(log);

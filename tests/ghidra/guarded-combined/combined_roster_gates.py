@@ -1,7 +1,7 @@
 """One-shot roster gates for the already-owned installed SDK session.
 
-The caller owns admission, lifecycle, deadlines and static assertions. The
-DURING permit must not be published until those assertions and readbacks pass.
+The caller owns admission, lifecycle, deadlines and static assertions. DURING.go
+is an SDK acknowledgement; the supervisor releases effects separately.
 """
 import json
 import os
