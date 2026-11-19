@@ -73,6 +73,15 @@ assert(child.closes == 1 and #child.signals == 2 and wire.requests == 1)
 print('ack plus TERM/KILL: structured signal reap, not clean')
 
 owner, wire, dispose, ack = begin()
+dispose(false); wire.deliver('ok')
+now = 5100; assert(owner:tick() == nil and child.signals[1] == 15)
+child.result = {true, 271, 'exit', 0}
+r = assert(owner:tick())
+assert(ack() and r.state == 'reaped' and r.pid == 271 and r.kind == 'exit' and r.value == 0)
+assert(child.closes == 1 and #child.signals == 1 and wire.requests == 1)
+print('ack plus TERM: same exit-0 report can hide an escalation decision')
+
+owner, wire, dispose, ack = begin()
 dispose(true)
 child.result = table.pack(nil, 'synthetic wait failure')
 r = assert(owner:tick())
