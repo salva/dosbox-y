@@ -5,6 +5,8 @@ local function at(path) return root .. path end
 assert(host.descriptor == at('/runtime/share/dosbox-ghidra/trace.pb'))
 assert(host.schema == at('/runtime/share/dosbox-ghidra/schema.xml'))
 assert(host.guard_id == nil and host.restore == nil and host.stop_requested == nil)
+local receipts = assert(arg[3] == nil or arg[3] == 'qualification')
+assert(host.qualification_initial_com_receipt == (arg[3] and receipts))
 assert(table.concat(host.argv, '\n') == table.concat({at('/runtime/bin/dosbox-x'),
     '-conf', at('/session/dosbox.conf'), '-lua-driver-session', '-lua-driver-program',
     'C:/TINY.COM'}, '\n'))
@@ -27,6 +29,6 @@ for key, value in env.LUA_REPL_MCP_LIMITS:gmatch('"([a-z_]+)":(%d+)') do
 end
 assert(count == 7)
 local profile = assert(io.open(assert(arg[2]), 'r'))
-assert(profile:read('a'):match('%[autoexec%]\n(.*)$') == 'mount c "' .. at('/drive') .. '"\nc:\n')
+assert(profile:read('a'):match('%[autoexec%]\n(.*)$') == 'mount c "' .. at('/drive') .. '"\nc:\nTINY.COM\n')
 assert(profile:close())
 print('guarded combined inert configuration: PASS')

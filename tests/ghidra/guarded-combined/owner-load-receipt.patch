@@ -1,0 +1,52 @@
+--- a/contrib/ghidra/lua/host.lua
++++ b/contrib/ghidra/lua/host.lua
+@@ -17,6 +17,21 @@
+ local function readfile(path)
+  local f=assert(io.open(path,'rb'));local s=f:read('a');assert(f:close());return s
+ end
++-- Qualification only. The supervisor owns the fresh private parent directory.
++-- Exclusive creation: never reuse, append, follow a final symlink or replay.
++local function record_initial_com(pid,o)
++ if not o.ordinary_real or not o.com.valid or o.mz.valid then return end
++ local u=require('posix.unistd')
++ local c=o.com
++ local line=string.format('dosbox-com-load-v1 %d %d %d %d %d %d %d %d\n',
++  u.getpid(),pid,c.identity,c.psp,c.entry_cs,c.entry_ip,c.start,c.length)
++ local path='/tmp/guarded-combined/receipts/native-load'
++ local fd=fcntl.open(path,fcntl.O_WRONLY|fcntl.O_CREAT|fcntl.O_EXCL,384)
++ if not fd then return end
++ local n=u.write(fd,line)
++ local closed=u.close(fd)
++ if n~=#line or closed~=0 then u.unlink(path) end
++end
+ function M.run(c)
+  -- Reset diagnostic facts at the session boundary, never reuse module history.
+  for _,key in ipairs({'last_wait','last_admission','last_break','last_registers','last_observation','last_effect','last_pc_read_error','read_error'}) do M[key]=nil end
+@@ -30,6 +46,7 @@
+  assert(ok or e==errno.EINPROGRESS,why)
+  local t=trace.new();local m=managed.new(c.limits)
+  local owner,childfd,armed,setup_done,registered,queue,disposing,report,ready
++ local pid
+  local trace_deadline,managed_deadline,trace_pending,managed_pending,reverse_refresh,close_replied,fd_closed
+  local deadline=lifecycle.now_ms()+c.startup_ms
+  local failure
+@@ -55,6 +72,10 @@
+    assert(r,e);M.last_registers=r
+    native('observation',{},function(o,e)
+     assert(o,e);assert(o.read_cap==m.read_cap,'native read cap changed after ready');M.last_observation=o
++    if initial and c.qualification_initial_com_receipt==true then
++     -- Sink failure must not affect native ownership or projection.
++     pcall(record_initial_com,pid,o)
++    end
+     local function publish(bytes)
+      queue=projection.stopped(r,o,initial,initial and readfile(c.schema) or nil,bytes,result,wait_operation)
+     end
+@@ -72,7 +93,7 @@
+   version='12.2',methods=actions.methods(),description='DOSBox R1 native segmented target'},function(v,e)
+   assert(v,e)
+   owner=assert(lifecycle.spawn(argv,c.environment))
+-  local pid;pid,childfd=owner:fds()
++  pid,childfd=owner:fds()
+   io.stdout:write('child_created '..pid..'\n');io.stdout:flush()
+  end)
+  local function turn()

@@ -57,8 +57,10 @@ final class GuardedNativeSequence {
     interface Gates {
         void markerAbsentBefore() throws Exception;
         void markerPresentBefore() throws Exception;
-        long bindIndependentOwnerAndLoad(ghidra.debug.api.tracermi.TraceRmiLaunchOffer.LaunchResult result) throws Exception;
+        void requireFreshNativeReceipt() throws Exception;
+        NativeLoadReceipt bindIndependentOwnerAndLoad(ghidra.debug.api.tracermi.TraceRmiLaunchOffer.LaunchResult result) throws Exception;
         ghidra.program.model.listing.Program staticDuring() throws Exception;
+        void armNormalDisposalReceipt() throws Exception;
         void normalOwnerReapAndChannels() throws Exception;
         void nativeAbsentMarkerPresentAfter() throws Exception;
         void markerAbsentAfter() throws Exception;
@@ -71,15 +73,18 @@ final class GuardedNativeSequence {
         gates.markerAbsentBefore();
         gui(() -> { witness.publishMarker(image.getCompilerSpec(), nonce); return null; });
         gates.markerPresentBefore();
+        gates.requireFreshNativeReceipt();
         var launch = await(gui(witness::issueLaunch));
         gui(() -> { witness.bindLaunch(launch); return null; });
-        long load = gates.bindIndependentOwnerAndLoad(launch);
+        var receipt = java.util.Objects.requireNonNull(gates.bindIndependentOwnerAndLoad(launch));
+        gui(() -> { witness.verifyInitialLoad(receipt); return null; });
         // The static gate closes/reopens the Program; never map the stale object.
         var reopened = java.util.Objects.requireNonNull(gates.staticDuring());
         if (reopened == image || !image.isClosed() || reopened.isClosed())
             throw new IllegalStateException("static gate did not return a distinct reopened Program");
-        var facts = execute(reopened, load);
+        var facts = execute(reopened, receipt.identity());
         await(gui(witness::saveOwnedTrace));
+        gates.armNormalDisposalReceipt();
         gui(witness::issueDisposeWithoutSelection);
         gates.normalOwnerReapAndChannels();
         gui(() -> { witness.verifyTracePersistence(facts.stop()); return null; });

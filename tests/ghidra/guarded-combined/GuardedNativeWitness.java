@@ -154,6 +154,27 @@ final class GuardedNativeWitness {
     private ghidra.trace.model.target.path.KeyPath registration;
     private boolean removalIssued;
 
+    private NativeLoadReceipt loadReceipt;
+
+    // Called after independent PID/ancestry binding, before any action or map.
+    void verifyInitialLoad(NativeLoadReceipt receipt) {
+        var stamp = live();
+        var stop = executionFact();
+        var objects = stamp.trace().getObjectManager();
+        var module = objects.getObjectByCanonicalPath(ghidra.trace.model.target.path.KeyPath.parse(
+            "Processes[guest].Modules[COM]"));
+        var frame = objects.getObjectByCanonicalPath(ghidra.trace.model.target.path.KeyPath.parse(
+            "Processes[guest].Threads[cpu0].Stack[0]"));
+        if (loadReceipt != null || stop.state() != TraceExecutionState.STOPPED || stop.load() != receipt.identity() ||
+            module == null || frame == null ||
+            !Long.valueOf(receipt.identity()).equals(value(module, stop.snap(), "LoadIdentity")) ||
+            !(value(module, stop.snap(), "_range") instanceof ghidra.program.model.address.AddressRange range) ||
+            !range.getAddressSpace().getName().equals("ram") || range.getMinAddress().getOffset() != receipt.start() ||
+            range.getLength() != receipt.length() || !range.getMinAddress().equals(value(frame, stop.snap(), "_pc")))
+            throw new IllegalStateException("initial STOPPED projection disagrees with independent COM receipt");
+        loadReceipt = receipt;
+    }
+
     // Map only the exact current observed COM range at the current stopped snap.
     // The caller separately matches the immutable Program and native load receipt.
     void mapCom(ghidra.program.model.listing.Program image, long load) throws Exception {
@@ -161,10 +182,12 @@ final class GuardedNativeWitness {
         var stamp = live();
         var module = stamp.trace().getObjectManager().getObjectByCanonicalPath(
             ghidra.trace.model.target.path.KeyPath.parse("Processes[guest].Modules[COM]"));
-        if (s.state() != TraceExecutionState.STOPPED || s.load() != load || module == null ||
+        if (loadReceipt == null || loadReceipt.identity() != load ||
+            s.state() != TraceExecutionState.STOPPED || s.load() != load || module == null ||
             !Long.valueOf(load).equals(value(module, s.snap(), "LoadIdentity")) ||
             !(value(module, s.snap(), "_range") instanceof ghidra.program.model.address.AddressRange range) ||
-            !range.getAddressSpace().getName().equals("ram") || range.getLength() != 5 ||
+            !range.getAddressSpace().getName().equals("ram") ||
+            range.getMinAddress().getOffset() != loadReceipt.start() || range.getLength() != loadReceipt.length() ||
             image.isClosed() || image.getMemory().getNumAddresses() != 5)
             throw new IllegalStateException("missing exact owned COM load and image");
         var from = new ghidra.trace.model.DefaultTraceLocation(stamp.trace(), null,
