@@ -14,6 +14,7 @@ import ghidra.program.model.listing.Program;
 final class CombinedGates implements GuardedNativeSequence.Gates {
     interface Witness {
         void anchor(String phase) throws Exception;
+        void awaitBeforeRelease(long deadline) throws Exception;
         String nativeRoster() throws Exception;
         Program readBackReopenedProgram() throws Exception;
     }
@@ -45,6 +46,13 @@ final class CombinedGates implements GuardedNativeSequence.Gates {
         Files.writeString(pending, nonce + "\n" + facts,
             StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
         Files.createLink(gates.resolve(phase + ".ready"), pending);
+        if (phase.equals("BEFORE")) {
+            witness.awaitBeforeRelease(deadline);
+            if (System.nanoTime() - deadline >= 0) throw new TimeoutException("BEFORE release expired; no replay");
+            witness.anchor("BEFORE_READBACK");
+            requireNotAborted(phase);
+            return;
+        }
         while (System.nanoTime() - deadline < 0) {
             requireNotAborted(phase);
             if (!Files.notExists(response, LinkOption.NOFOLLOW_LINKS)) {

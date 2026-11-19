@@ -82,6 +82,14 @@ public final class GuardedInstalledWitness extends CombinedInstalledWitness {
                     if (during) nativeRoster();
                     routeAnchor(phase, owners.front(), owners.project().getProject(), owners.mcp(), count, during);
                 }
+                public void awaitBeforeRelease(long deadline) throws Exception {
+                    var verifier = new ProcessBuilder(ROOT.resolve("installed/bin/python").toString(), "-IB",
+                        ROOT.resolve("inputs/effect_admission.py").toString(), "--jvm-before", nonce);
+                    verifier.directory(ROOT.toFile());
+                    verifier.environment().clear();
+                    verifier.environment().put("LANG", "C.UTF-8");
+                    BeforeRelease.await(verifier, deadline);
+                }
                 public String nativeRoster() throws Exception { return edt(nativeWitness::nativeRoster); }
                 public Program readBackReopenedProgram() throws Exception {
                     return edt(() -> fixture = reopened(initial));

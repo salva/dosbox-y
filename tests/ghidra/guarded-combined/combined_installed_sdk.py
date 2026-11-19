@@ -98,16 +98,16 @@ def put(gates, tag, value):
     path.unlink()
 
 
-async def qualify(d, descriptor, jvm, gates, run_installed_bridge, observe_installed, exact_live_catalog):
+async def qualify(d, descriptor, jvm, gates, run_installed_bridge, observe_installed, exact_live_catalog, release_before):
     try:
-        await _qualify(d, descriptor, jvm, gates, run_installed_bridge, observe_installed, exact_live_catalog)
+        await _qualify(d, descriptor, jvm, gates, run_installed_bridge, observe_installed, exact_live_catalog, release_before)
     except BaseException:
         # This is a refusal, not proof that the in-flight SDK call did not act.
         (gates / 'scenario.abort').touch(exist_ok=True)
         raise
 
 
-async def _qualify(d, descriptor, jvm, gates, run_installed_bridge, observe_installed, exact_live_catalog):
+async def _qualify(d, descriptor, jvm, gates, run_installed_bridge, observe_installed, exact_live_catalog, release_before):
     async def await_file(name):
         path = gates / name
         async with asyncio.timeout(90):
@@ -124,7 +124,8 @@ async def _qualify(d, descriptor, jvm, gates, run_installed_bridge, observe_inst
     require((attach['pid'], attach['locator'], attach['url'], attach['address']) ==
             (jvm.pid, locator, d['environment']['GHIDRA_MCP_URL'], ADDRESS) and bool(attach['start']), 'wrong JVM route')
     nonce = attach['nonce']
-    roster = CombinedRosterGates(gates, nonce)
+    require(callable(release_before), 'protected BEFORE release required')
+    roster = CombinedRosterGates(gates, nonce, release_before)
 
     async def operation(client, observe):
         put(gates, 'INITIALIZE', (await client.initialize()).model_dump(mode='json'))
@@ -167,6 +168,8 @@ async def _qualify(d, descriptor, jvm, gates, run_installed_bridge, observe_inst
             else:
                 prefix = 'Owned seed ' if phase in ('PRE_MARKER', 'BEFORE') else 'Owned write '
                 marker(await call(phase + '-plate', 'get_comment', SELECTED), prefix + nonce)
+            if phase == 'BEFORE':
+                require(observe() == actual, 'SDK owner changed before launch release')
 
         async with asyncio.timeout(140):
             for phase in roster.phases:

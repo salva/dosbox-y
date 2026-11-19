@@ -11,7 +11,7 @@ import time
 
 sys.path.append(str(Path(__file__).parent))
 import effect_contract as c
-from effect_admission import admission
+from effect_admission import admission, before_frame
 from effect_channels import exact_fd_owners, rmi_pair, unix_pair
 from effect_terminal import terminal
 
@@ -126,7 +126,6 @@ def handoff(j, writer, spec, supervisor, digest, allocation):
     c.require(len(frame) <= 256, 'oversize JVM handoff')
     writer.settimeout(1)
     writer.sendall(frame)
-    writer.shutdown(socket.SHUT_WR)
     return actual
 
 
@@ -251,17 +250,16 @@ def main():
                 'socket:['+r[6]+']' in fds(x.pid).values() for r in xt['unix']), 'unexpected X channels')
             record('X_AUTH.json', dict(process=xfacts, auth_helpers=auth_helpers, probe_helpers=probe_helpers,
                                        wrong_and_missing_denied=True, round_trip=True, channels=xt))
-            with (c.GATES/'jvm.out').open('xb') as out:
-                writer, reader = socket.socketpair()
-                with writer, reader:
-                    j = child(specs['jvm'],stdin=reader,stdout=out,stderr=sp.STDOUT)
-                    reader.close()
-                    try:
-                        jfacts = handoff(j, writer, specs['jvm'], ourselves, digest, d['guest'])
-                    except BaseException:
-                        writer.close()
-                        finish_jvm(j)
-                        raise
+            writer, reader = socket.socketpair()
+            with writer, reader, (c.GATES/'jvm.out').open('xb') as out:
+                j = child(specs['jvm'],stdin=reader,stdout=out,stderr=sp.STDOUT)
+                reader.close()
+                try:
+                    jfacts = handoff(j, writer, specs['jvm'], ourselves, digest, d['guest'])
+                except BaseException:
+                    writer.close()
+                    finish_jvm(j)
+                    raise
                 try:
                     async def run_bridge(*args, **kwargs):
                         actual = c.process(j.pid,specs['jvm'],parent=os.getpid())
@@ -293,9 +291,15 @@ def main():
                                 fd3_inodes=native['fd3_pair']['inodes'], rmi_inodes=native['rmi_pair']['inodes']))
                             teardown = True
                         return console
-                    asyncio.run(qualify(d,c.PLAN,j,c.GATES,run_bridge,observe,exact_live_catalog))
+                    def release_before(nonce):
+                        c.require(c.process(j.pid, specs['jvm'], parent=os.getpid()) == jfacts and
+                                  not os.path.lexists(c.GATES/'scenario.abort'), 'BEFORE release owner changed')
+                        writer.sendall(before_frame(nonce))
+                        writer.shutdown(socket.SHUT_WR)
+                    asyncio.run(qualify(d,c.PLAN,j,c.GATES,run_bridge,observe,exact_live_catalog,release_before))
                     c.require(teardown, 'missing native channel teardown checkpoint')
                 finally:
+                    writer.close()
                     finish_jvm(j)
         finally:
             finish_x(x, specs['x'], xfacts)

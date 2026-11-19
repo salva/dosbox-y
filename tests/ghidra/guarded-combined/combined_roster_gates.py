@@ -15,13 +15,16 @@ from trace_replies import _unique, require_traces
 class CombinedRosterGates:
     phases = ('PRE_MARKER', 'BEFORE', 'DURING', 'AFTER', 'POST_MARKER')
 
-    def __init__(self, gates, nonce):
+    def __init__(self, gates, nonce, release_before):
+        if not callable(release_before):
+            raise ValueError('protected BEFORE release required')
         if not re.fullmatch(r'[0-9a-f]{32}', nonce):
             raise ValueError('wrong qualification nonce')
         self.gates = Path(gates)
         self.nonce = nonce
         self.index = 0
         self.used = False
+        self.release_before = release_before
 
     async def qualify(self, phase, client, validate_phase):
         if self.index == len(self.phases) or self.phases[self.index] != phase or self.used:
@@ -52,9 +55,12 @@ class CombinedRosterGates:
         await validate_phase(phase, result)
         if os.path.lexists(self.gates / 'scenario.abort'):
             raise ValueError('scenario aborted before permit; no replay')
-        pending = self.gates / (phase + '.permit')
-        with pending.open('xb') as f:
-            f.write(f'{self.nonce} {phase}\n'.encode('ascii'))
-        os.link(pending, self.gates / (phase + '.go'), follow_symlinks=False)
+        if phase == 'BEFORE':
+            self.release_before(self.nonce)
+        else:
+            pending = self.gates / (phase + '.permit')
+            with pending.open('xb') as f:
+                f.write(f'{self.nonce} {phase}\n'.encode('ascii'))
+            os.link(pending, self.gates / (phase + '.go'), follow_symlinks=False)
         self.index += 1
         self.used = False

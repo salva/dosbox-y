@@ -30,8 +30,12 @@ class Handoff(unittest.TestCase):
                 with writer, reader:
                     writer.sendall(wire)
                     writer.shutdown(socket.SHUT_WR)
-                    if accepted:
+                    if accepted or wire == frame+frame:
                         a.consume_handoff(reader, owner, peer, digest, allocation)
+                        if wire == frame+frame:
+                            with self.assertRaises(ValueError):
+                                a.consume_exact(reader, a.before_frame('a'*32), 1, final=True)
+                            continue
                     with self.assertRaises(ValueError):
                         a.consume_handoff(reader, owner, peer, digest, allocation)
 
