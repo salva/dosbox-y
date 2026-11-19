@@ -36,6 +36,7 @@ final class CombinedGates implements GuardedNativeSequence.Gates {
 
     private void exchange(String phase, String facts) throws Exception {
         if (javax.swing.SwingUtilities.isEventDispatchThread()) throw new IllegalStateException("off EDT only");
+        requireNotAborted(phase);
         witness.anchor(phase);
         if (System.nanoTime() - deadline >= 0) throw new TimeoutException(phase + " budget expired before publication");
         Path response = gates.resolve(phase + ".go");
@@ -45,6 +46,7 @@ final class CombinedGates implements GuardedNativeSequence.Gates {
             StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
         Files.createLink(gates.resolve(phase + ".ready"), pending);
         while (System.nanoTime() - deadline < 0) {
+            requireNotAborted(phase);
             if (!Files.notExists(response, LinkOption.NOFOLLOW_LINKS)) {
                 try (var in = Files.newInputStream(response, LinkOption.NOFOLLOW_LINKS)) {
                     byte[] expected = (nonce + " " + phase + "\n").getBytes(java.nio.charset.StandardCharsets.US_ASCII);
@@ -52,6 +54,7 @@ final class CombinedGates implements GuardedNativeSequence.Gates {
                         throw new IOException("wrong " + phase + " permit");
                 }
                 witness.anchor(phase + "_READBACK");
+                requireNotAborted(phase);
                 return;
             }
             Thread.sleep(25);
@@ -61,7 +64,15 @@ final class CombinedGates implements GuardedNativeSequence.Gates {
 
     @Override public void markerAbsentBefore() throws Exception { exchange("PRE_MARKER", ""); }
     @Override public void markerPresentBefore() throws Exception { exchange("BEFORE", ""); }
-    @Override public void requireFreshNativeReceipt() throws Exception { nativeReceipts.requireFresh(); }
+    private void requireNotAborted(String phase) throws IOException {
+        if (!Files.notExists(gates.resolve("scenario.abort"), LinkOption.NOFOLLOW_LINKS))
+            throw new IOException("supervisor aborted " + phase + "; no replay");
+    }
+
+    @Override public void requireFreshNativeReceipt() throws Exception {
+        requireNotAborted("launch");
+        nativeReceipts.requireFresh();
+    }
     @Override public NativeLoadReceipt bindIndependentOwnerAndLoad(LaunchResult result) throws IOException {
         return nativeReceipts.bind(result);
     }

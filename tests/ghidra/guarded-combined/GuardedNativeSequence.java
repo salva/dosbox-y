@@ -7,13 +7,13 @@ import ghidra.trace.model.TraceExecutionState;
 /** Reviewable one-shot GUI sequence; the surrounding admitted JVM must supply the
  * retained tool, verified load and static Program, DURING gate and teardown. */
 final class GuardedNativeSequence {
-    private static final long LIFETIME_NS = TimeUnit.SECONDS.toNanos(40);
     private final GuardedNativeWitness witness;
-    private final long deadline = System.nanoTime() + LIFETIME_NS;
+    private final long deadline;
     private boolean used;
 
-    GuardedNativeSequence(GuardedNativeWitness witness) {
+    GuardedNativeSequence(GuardedNativeWitness witness, long deadline) {
         this.witness = witness;
+        this.deadline = deadline;
     }
 
     private <T> T gui(Callable<T> call) throws Exception {

@@ -1,0 +1,101 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+import java.nio.file.*;
+import java.util.*;
+import java.util.concurrent.*;
+import ghidra.app.services.ProgramManager;
+import ghidra.program.model.listing.*;
+import ghidra.program.model.data.Structure;
+
+/** Combined JVM half. This class is not an admission verifier. */
+public final class GuardedInstalledWitness extends CombinedInstalledWitness {
+    private static final Path ROOT = Path.of("/tmp/guarded-combined");
+
+    public static void main(String[] args) {
+        try { qualify(args); }
+        catch (Throwable error) { error.printStackTrace(); System.exit(1); }
+    }
+
+    private static void qualify(String[] args) throws Exception {
+        // Deliberately inert until a separate independently reviewed ingress
+        // binds the descriptor, launcher properties, and supervisor at use.
+        throw new IllegalStateException("combined ingress not admitted");
+    }
+
+    static void runCombined(Owners owners) throws Exception {
+        String lua = ROOT.resolve("runtime/bin/lua5.4").toString();
+        String entry = ROOT.resolve("runtime/share/dosbox-ghidra/lua/5.4/launch.lua").toString();
+        String config = ROOT.resolve("session/host.lua").toString();
+        if (!lua.equals(System.getProperty("dosbox.lua")) || !entry.equals(System.getProperty("dosbox.launch.entry")) ||
+            !config.equals(System.getProperty("dosbox.launch.config"))) throw new IllegalStateException("wrong launcher properties");
+        var nativeReceipts = new GuardedNativeReceipts(ROOT.resolve("receipts/native-load"), List.of(lua, entry, config),
+            List.of(ROOT.resolve("runtime/bin/dosbox-x").toString(), "-conf", ROOT.resolve("session/dosbox.conf").toString(),
+                "-lua-driver-session", "-lua-driver-program", "C:/TINY.COM"));
+        var nativeWitness = edt(() -> new GuardedNativeWitness(debugger));
+        routeAnchor("ATTACH", owners.front(), owners.project().getProject(), owners.mcp(), 0, false);
+        gate("attach");
+        bindClient();
+        var initial = fixture;
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(150);
+        var gatesAdapter = new CombinedGates(gates, deadline, nonce, nativeReceipts,
+            new CombinedGates.Witness() {
+                public void anchor(String phase) throws Exception {
+                    String base = phase.replace("_READBACK", "");
+                    int count = switch (base) {
+                        case "PRE_MARKER", "POST_MARKER" -> 0;
+                        case "BEFORE", "AFTER" -> 1;
+                        case "DURING" -> 2;
+                        default -> throw new IllegalArgumentException(phase);
+                    };
+                    boolean during = base.equals("DURING");
+                    if (during) nativeRoster();
+                    routeAnchor(phase, owners.front(), owners.project().getProject(), owners.mcp(), count, during);
+                }
+                public String nativeRoster() throws Exception { return edt(nativeWitness::nativeRoster); }
+                public Program readBackReopenedProgram() throws Exception {
+                    return edt(() -> fixture = reopened(initial));
+                }
+            });
+        var sequence = new GuardedNativeSequence(nativeWitness, deadline);
+        try {
+            var facts = sequence.run(initial, nonce, gatesAdapter);
+            receipt("GUARDED_SEQUENCE", facts.toString());
+        } catch (Exception failure) {
+            // Containment only; never retry Dispose or claim a normal reap.
+            try {
+                var result = edt(nativeWitness::reserveClose);
+                if (result.connection() == null || !result.connection().isClosed()) result.close();
+            } catch (Exception containment) { failure.addSuppressed(containment); }
+            receipt("GUARDED_UNKNOWN", "ordered proof incomplete; named cleanup not established; no replay");
+            throw failure;
+        }
+        gate("client_closed");
+        consumeClient(gates, nonce, clientPid, clientStart);
+        closeOwned(owners.project(), owners.front(), owners.mcp());
+    }
+
+    private static Program reopened(Program initial) throws Exception {
+        var manager = debugger.getService(ProgramManager.class);
+        var programs = manager.getAllOpenPrograms();
+        if (!initial.isClosed() || programs.length != 1) throw new IllegalStateException("original fixture not closed or roster not exclusive");
+        var program = programs[0];
+        var start = program.getMinAddress();
+        var first = program.getListing().getInstructionAt(start);
+        var second = program.getListing().getInstructionAt(start.add(3));
+        var fn = program.getFunctionManager().getFunctionAt(start);
+        var type = program.getDataTypeManager().getDataType("/OwnedPair");
+        byte[] bytes = new byte[5];
+        if (program == initial || program.isClosed() || program.isChanged() || program.getCurrentTransactionInfo() != null ||
+            !ghidra.program.util.GhidraProgramUtilities.isAnalyzed(program) ||
+            !"/routing.com".equals(program.getDomainFile().getPathname()) ||
+            program.getMemory().getBytes(start, bytes) != 5 || !"b83412ebfe".equals(HexFormat.of().formatHex(bytes)) ||
+            !Objects.equals("Owned write " + nonce, program.getListing().getComment(CommentType.PLATE, start)) ||
+            first == null || first.getLength() != 3 || !"MOV".equalsIgnoreCase(first.getMnemonicString()) ||
+            second == null || second.getLength() != 2 || !"JMP".equalsIgnoreCase(second.getMnemonicString()) ||
+            fn == null || !"owned_entry".equals(fn.getName()) || !(type instanceof Structure pair) ||
+            pair.getNumDefinedComponents() != 2 || !"value".equals(pair.getDefinedComponents()[0].getFieldName()) ||
+            !"flag".equals(pair.getDefinedComponents()[1].getFieldName()))
+            throw new IllegalStateException("distinct reopened fixture semantics not established");
+        receipt("STATIC_REOPENED", "/routing.com distinct clean Program; bytes/MOV/JMP/function/structure/plate retained");
+        return program;
+    }
+}

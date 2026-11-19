@@ -19,10 +19,13 @@ public class CombinedInstalledWitness {
  static String nonce;
  static Object provider, tcp, scanner, traceManager;
  static void routeAnchor(String phase,FrontEndTool front,ghidra.framework.model.Project project,OwnedClosure.McpOwner owner)throws Exception {
+  routeAnchor(phase,front,project,owner,0,false);
+ }
+ static void routeAnchor(String phase,FrontEndTool front,ghidra.framework.model.Project project,OwnedClosure.McpOwner owner,int count,boolean active)throws Exception {
   edt(()->{
    Object s=OwnedClosure.McpOwner.field(owner.server,"scanner"), p=OwnedClosure.McpOwner.field(s,"programProvider"), t=OwnedClosure.McpOwner.field(owner.server,"tcp");
    var m=debugger.getService(DebuggerTraceManagerService.class);
-   if(phase.equals("BEFORE")){scanner=s;provider=p;tcp=t;traceManager=m;}
+   if(traceManager==null){scanner=s;provider=p;tcp=t;traceManager=m;}
    var registrations=(Map<?,?>)OwnedClosure.McpOwner.field(owner.manager,"tools");
    var tools=project.getToolManager().getRunningTools();
    if(OwnedClosure.McpOwner.field(owner.manager,"server")!=owner.server||s!=scanner||p!=provider||t!=tcp||m==null||m!=traceManager||
@@ -36,10 +39,10 @@ public class CombinedInstalledWitness {
    j.addProperty("locator",Path.of(project.getProjectLocator().getLocation(),project.getProjectLocator().getName()).toString());
    j.addProperty("url","http://"+endpoint.getAddress().getHostAddress()+":"+endpoint.getPort());j.addProperty("nonce",nonce);
    j.addProperty("address",fixture.getMinAddress().toString());
-   if(c.getTrace()!=null||!m.getOpenTraces().isEmpty())throw new IllegalStateException("unexpected open or active trace");
+   if((c.getTrace()!=null)!=active||m.getOpenTraces().size()!=count)throw new IllegalStateException("unexpected open or active trace at "+phase);
    j.addProperty("frontendRegistrations",registrations.size());
    var roster=new JsonArray();roster.add(tools[0].getName());j.add("runningTools",roster);
-   j.addProperty("openTraces",m.getOpenTraces().size());j.addProperty("traceActive",false);
+   j.addProperty("openTraces",m.getOpenTraces().size());j.addProperty("traceActive",active);
    receipt("ROUTE_"+phase,j.toString());return null;
   });
  }
@@ -112,7 +115,7 @@ public class CombinedInstalledWitness {
   // The seed is saved before MCP publication; suppress only first-open analysis.
   // This witness does not analyze or claim analysis coverage.
   int tx=program.startTransaction("owned explicit analysis policy");
-  fixture=program;nonce=UUID.randomUUID().toString();
+  fixture=program;nonce=UUID.randomUUID().toString().replace("-", "");
   try{program.setName("routing.com");program.getListing().setComment(program.getMinAddress(),ghidra.program.model.listing.CommentType.PLATE,"Owned seed "+nonce);ghidra.program.util.GhidraProgramUtilities.markProgramNotToAskToAnalyze(program);}finally{program.endTransaction(tx,true);}
   project.saveAs(program,"/","routing.com",false);
   edt(()->{
@@ -131,7 +134,8 @@ public class CombinedInstalledWitness {
   });
   receipt("STATIC_FIXTURE","/routing.com bytes="+sha(Path.of(paths.get("fixture").getAsString()))+" language="+program.getLanguageID());
  }
- static void run(String[] a)throws Exception {
+ record Owners(GhidraProject project,FrontEndTool front,OwnedClosure.McpOwner mcp) {}
+ static Owners boot(String[] a)throws Exception {
  var d=descriptor(a);var paths=d.getAsJsonObject("paths");
  gates=Path.of(paths.get("gates").getAsString());
  if(!Path.of(System.getProperty("java.home")).toRealPath().equals(Path.of(paths.get("java").getAsString()).getParent().getParent().toRealPath()))throw new IllegalStateException("actual Java home mismatch");
@@ -171,7 +175,10 @@ public class CombinedInstalledWitness {
  // Match the qualified startup route: no partial-tool publication.
  descriptor(a);
  edt(()->{front.addPlugin("com.xebyte.GhidraMCPPlugin");return null;});
- var mcpOwner=new OwnedClosure.McpOwner();
+ return new Owners(project,front,new OwnedClosure.McpOwner());
+ }
+ static void run(String[] a)throws Exception {
+ var owners=boot(a);var project=owners.project();var front=owners.front();var mcpOwner=owners.mcp();
  routeAnchor("BEFORE",front,project.getProject(),mcpOwner);
  gate("before");bindClient();gate("write");
  fixtureWriteReadback("FIXTURE_DIRTY",true);gate("save");
