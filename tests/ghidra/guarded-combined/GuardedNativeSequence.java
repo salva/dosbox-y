@@ -67,11 +67,12 @@ final class GuardedNativeSequence {
     }
 
     Facts run(ghidra.program.model.listing.Program image, String nonce, Gates gates) throws Exception {
+        if (!nonce.matches("[0-9a-f]{32}")) throw new IllegalArgumentException("invalid qualification nonce");
         if (javax.swing.SwingUtilities.isEventDispatchThread() || used)
             throw new IllegalStateException("require one off-EDT sequence");
         used = true;
         gates.markerAbsentBefore();
-        gui(() -> { witness.publishMarker(image.getCompilerSpec(), nonce); return null; });
+        gui(() -> { witness.publishMarker(image.getCompilerSpec(), "owned-" + nonce); return null; });
         gates.markerPresentBefore();
         gates.requireFreshNativeReceipt();
         var launch = await(gui(witness::issueLaunch));
