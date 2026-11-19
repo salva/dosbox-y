@@ -111,10 +111,12 @@ async def _qualify(d, descriptor, jvm, gates, run_installed_bridge, observe_inst
     async def await_file(name):
         path = gates / name
         async with asyncio.timeout(90):
-            while not path.is_file():
-                require(jvm.poll() is None and not (gates / 'scenario.abort').exists(), 'JVM unavailable before ' + name)
+            while True:
+                require(jvm.poll() is None and not os.path.lexists(gates / 'scenario.abort'),
+                        'JVM unavailable before ' + name)
+                if path.is_file():
+                    return path
                 await asyncio.sleep(.05)
-        return path
 
     await await_file('attach.ready')
     attach = json.loads((gates / 'ROUTE_ATTACH.receipt').read_bytes(), object_pairs_hook=_unique)
