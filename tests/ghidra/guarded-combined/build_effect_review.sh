@@ -20,9 +20,14 @@ af8712b0883c73d0b3528e5a4f6784c8442d92371c73dfb6d4133f866d7d9be4  qualifier_chec
 997e1022953c562c8f67eb4845255d728045904ae98cb253274433ee272dafa2  qualifier_process.py
 SHA
 )
-cp "$a/inputs/"*.java "$out/src/"
-cp "$stock/CombinedInstalledWitness.java" "$guard/GuardedInstalledWitness.java" "$out/src/"
-cp "$out/src/"*.java "$guard/"effect_*.py "$inputs/"
+guard_java=(CheckNativeLoadReceipt CombinedGates GuardedInstalledWitness GuardedNativeReceipts
+            GuardedNativeSequence GuardedNativeWitness NativeLoadReceipt NativeProcessReceipt)
+for name in "${guard_java[@]}"; do
+  cp "$guard/$name.java" "$out/src/"
+done
+cp "$a/inputs/OwnedClosure.java" "$stock/CombinedInstalledWitness.java" "$out/src/"
+(cd "$out/src"; sha256sum -- *.java) > "$out/java-sources.sha256"
+cp "$out/src/"*.java "$guard/"effect_{contract,admission,supervisor,xprobe,bridge}.py "$inputs/"
 cp "$guard/seal_effect_review.sh" "$out/patch/proof/combined-effect/seal.sh"
 find "$a/consumer/Ghidra" -name '*.jar' | sort > "$out/classpath-build.txt"
 [[ $(wc -l < "$out/classpath-build.txt") == 203 ]]

@@ -51,13 +51,18 @@ def child(spec, **kwargs):
 
 
 def helper(spec, payload=None):
-    with child(spec, stdin=sp.PIPE if payload is not None else sp.DEVNULL,
-               stdout=sp.DEVNULL, stderr=sp.DEVNULL) as p:
-        try:
-            p.communicate(payload, timeout=10)
-        except sp.TimeoutExpired:
-            p.kill(); p.wait(); raise
+    p = child(spec, stdin=sp.PIPE if payload is not None else sp.DEVNULL,
+              stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+    try:
+        p.communicate(payload, timeout=10)
         c.require(p.returncode == 0, 'X helper refused')
+    finally:
+        try:
+            if p.poll() is None:
+                force_reap(p, 'X_HELPER')
+        finally:
+            if p.stdin is not None:
+                p.stdin.close()
 
 
 def record(name, value):
@@ -67,16 +72,49 @@ def record(name, value):
         stream.write(data)
 
 
+def force_reap(p, name):
+    code = None
+    try:
+        try:
+            p.kill()
+        finally:
+            code = p.wait(timeout=10)
+    finally:
+        try:
+            record(name+'_CONTAINMENT.json', {'pid':p.pid, 'wait':code,
+                   'owned_child_reap': 'UNKNOWN' if code is None else 'CONFIRMED'})
+        except OSError:
+            pass  # do not mask the original failure with a diagnostic failure
+
+
+def finish_jvm(j):
+    try:
+        if not (c.GATES/'client_closed.go').is_file():
+            (c.GATES/'scenario.abort').touch(exist_ok=True)
+    finally:
+        wait_owned(j,45,'JVM')
+
+
 def wait_owned(p, seconds, name):
     try:
         code = p.wait(timeout=seconds)
     except sp.TimeoutExpired:
-        record(name+'_CONTAINMENT.json', {'pid':p.pid, 'cleanup':'UNKNOWN'})
-        p.kill()
-        p.wait(timeout=10)
+        force_reap(p, name)
         raise
     record(name+'_WAIT.json', {'pid':p.pid, 'wait':code})
     c.require(code == 0, name+' nonnormal wait')
+
+
+def finish_x(x, spec, expected):
+    try:
+        c.require(expected is not None and x.poll() is None, 'X absent before ordered termination')
+        c.require(c.process(x.pid, spec, parent=os.getpid()) == expected, 'X identity changed')
+        x.terminate()
+    except BaseException:
+        if x.poll() is None:
+            force_reap(x, 'X')
+        raise
+    wait_owned(x,15,'X')
 
 
 def native_owner(specs, jvm, x):
@@ -110,7 +148,7 @@ def main():
     record('EFFECT_CLAIM.json', dict(plan_sha256=digest, supervisor_pid=os.getpid(), guest=d['guest']))
     record('SUPERVISOR.json', ourselves)
     from qualifier_checks import exact_live_catalog
-    from qualifier_process import run_installed_bridge
+    from effect_bridge import run_installed_bridge
     from combined_installed_sdk import qualify
     wrong = c.AUTH.with_name('.wrong-authority')
     for auth in (c.AUTH, wrong):
@@ -122,6 +160,7 @@ def main():
         c.require(info.st_uid == c.UID and stat.S_IMODE(info.st_mode) == 0o600, 'nonprivate Xauthority')
     with (c.GATES/'x.out').open('xb') as out:
         x = child(specs['x'],stdin=sp.DEVNULL,stdout=out,stderr=sp.STDOUT)
+        xfacts = None
         try:
             end = time.monotonic()+15
             while not SOCKET.is_socket() or not LOCK.is_file():
@@ -157,16 +196,12 @@ def main():
                         return c.process(pid,specs['bridge'],parent=os.getpid(),console=True)
                     asyncio.run(qualify(d,c.PLAN,j,c.GATES,run_bridge,observe,exact_live_catalog))
                 finally:
-                    if not (c.GATES/'client_closed.go').is_file():
-                        (c.GATES/'scenario.abort').touch(exist_ok=True)
-                    wait_owned(j,45,'JVM')
+                    finish_jvm(j)
             for name in ('ACTIVE_CLIENT_REAP_CONSUMED.json','GUARDED_SEQUENCE.receipt','TOOL_CLOSED_NORMAL.receipt',
                          'PROJECT_CLOSED_NORMAL.receipt','MCP_CLOSED_NORMAL.receipt','FRONTEND_CLOSED_NORMAL.receipt'):
                 c.require(bool(c.read(c.GATES/name,32768)), 'missing ordered closure: '+name)
         finally:
-            if x.poll() is None:
-                x.terminate()
-            wait_owned(x,15,'X')
+            finish_x(x, specs['x'], xfacts)
     after = sockets()
     c.require(not any(after[k] for k in ('udp','udp6','unix')) and all(r[3]=='06' and r[9]=='0'
               for k in ('tcp','tcp6') for r in after[k]) and not any(os.path.lexists(p) for p in (SOCKET,LOCK)),

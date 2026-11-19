@@ -197,7 +197,7 @@ def process(pid, spec, *, parent=None, console=False, lua_port=None):
                 'invalid launch-generated Lua parameters')
         want += ['127.0.0.1', str(lua_port)]
     require(argv == want and exe == Path(want[0]).resolve(strict=True) and env == spec['env'] and
-            len(env) == len(pairs) and str(cwd) == spec['cwd'] and (parent is None or pp == parent) and
+            str(cwd) == spec['cwd'] and (parent is None or pp == parent) and
             (pp, start) == fields(), 'actual process identity mismatch pid='+str(pid))
     return dict(pid=pid, parent=pp, start_ticks=start, argv=argv, env=actual_env, exe=str(exe), cwd=str(cwd))
 

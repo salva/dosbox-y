@@ -33,7 +33,16 @@ PY
 "${D[@]}" cp -a - "$id:/" < "$patch"
 printf '%s\n' "$id" > "$out/allocation"
 tar -C "$out" --owner=0 --group=0 --mode=0444 -cf - allocation | "${D[@]}" cp -a - "$id:/proof/combined-effect/"
-"${D[@]}" start -a "$id" > "$out/effect-plan.json" 2> "$out/seal.stderr"
+if timeout -k 5s 180s "${D[@]}" start -a "$id" > "$out/effect-plan.json" 2> "$out/seal.stderr"; then
+    :
+else
+    status=$?
+    # A timed-out attach does not contain the guest. Never recover by rerunning.
+    printf 'seal attach failed (%s); exact allocation %s not normal\n' "$status" "$id" >&2
+    timeout -k 2s 15s "${D[@]}" kill "$id" || :
+    timeout -k 2s 10s "${D[@]}" inspect "$id" > "$out/contained.json" || :
+    exit "$status"
+fi
 "${D[@]}" inspect "$id" > "$out/stopped.json"
 [[ $("${D[@]}" inspect --format '{{.Id}}|{{.State.Status}}|{{.State.ExitCode}}' "$id") == "$id|exited|0" ]]
 python3 - "$out/effect-plan.json" "$id" "$image" <<'PY'
