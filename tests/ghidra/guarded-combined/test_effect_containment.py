@@ -86,7 +86,10 @@ class Containment(unittest.TestCase):
         p.communicate.side_effect = sp.TimeoutExpired('inert', 10)
         p.poll.return_value = None
         p.wait.return_value = -9
-        with patch.object(s, 'child', return_value=p), patch.object(s, 'record'), self.assertRaises(sp.TimeoutExpired):
+        with patch.object(s, 'child', return_value=p), patch.object(s, 'record'), \
+                patch.object(c, 'process', return_value={'start_ticks':'1', 'exe':'/inert'}), \
+                patch.object(s, 'fds', return_value={'0':'pipe:[1]', '1':'/dev/null', '2':'/dev/null'}), \
+                self.assertRaises(sp.TimeoutExpired):
             s.helper({}, b'inert')
         p.wait.assert_called_once_with(timeout=10)
         p.stdin.close.assert_called_once_with()

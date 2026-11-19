@@ -4,6 +4,10 @@ import sys
 
 if len(sys.argv) != 2 or sys.argv[1] not in ('allow','deny'):
     raise SystemExit(2)
+# The parent checks identity and inherited FDs while this exact helper waits.
+# No X operation before release; EOF is a refusal.
+if sys.stdin.buffer.read(2) != b'X':
+    raise SystemExit(2)
 x = C.CDLL('/usr/lib/x86_64-linux-gnu/libX11.so.6')
 x.XOpenDisplay.argtypes = [C.c_char_p]
 x.XOpenDisplay.restype = C.c_void_p

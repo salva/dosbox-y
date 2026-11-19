@@ -2,6 +2,7 @@
 import java.nio.file.*;
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicInteger;
 import ghidra.app.services.ProgramManager;
 import ghidra.program.model.listing.*;
 import ghidra.program.model.data.Structure;
@@ -18,13 +19,17 @@ public final class GuardedInstalledWitness extends CombinedInstalledWitness {
     private static void qualify(String[] args) throws Exception {
         if (!Arrays.equals(args, new String[]{"--descriptor", ROOT.resolve("effect-plan.json").toString()}))
             throw new IllegalArgumentException("combined successor descriptor required");
-        runCombined(boot(args, GuardedInstalledWitness::verifyEffectDescriptor));
+        var phase = new AtomicInteger();
+        runCombined(boot(args, a -> verifyEffectDescriptor(a, phase.getAndIncrement())));
     }
 
     // Interpreter and parser paths never come from unverified JSON.
-    private static com.google.gson.JsonObject verifyEffectDescriptor(String[] args) throws Exception {
+    private static com.google.gson.JsonObject verifyEffectDescriptor(String[] args, int phase) throws Exception {
+        if (phase != 0 && phase != 1) throw new IllegalStateException("descriptor handoff already consumed");
         var builder = new ProcessBuilder(ROOT.resolve("installed/bin/python").toString(), "-IB",
-            ROOT.resolve("inputs/effect_admission.py").toString(), "--jvm", args[1]);
+            ROOT.resolve("inputs/effect_admission.py").toString(), phase == 0 ? "--jvm-consume" : "--jvm-recheck", args[1]);
+        if (phase == 0) builder.redirectInput(ProcessBuilder.Redirect.INHERIT);
+        else builder.redirectInput(new java.io.File("/dev/null"));
         builder.directory(ROOT.toFile());
         builder.environment().clear();
         builder.environment().put("LANG", "C.UTF-8");

@@ -150,7 +150,8 @@ def command(argv, env, cwd=R):
 def commands(classpath):
     return dict(
         supervisor=command([PY, '-IB', INPUT/'effect_supervisor.py', '--descriptor', PLAN], BASE),
-        verifier=command([PY, '-IB', INPUT/'effect_admission.py', '--jvm', PLAN], {'LANG':'C.UTF-8'}),
+        verifier=command([PY, '-IB', INPUT/'effect_admission.py', '--jvm-consume', PLAN], {'LANG':'C.UTF-8'}),
+        verifier_recheck=command([PY, '-IB', INPUT/'effect_admission.py', '--jvm-recheck', PLAN], {'LANG':'C.UTF-8'}),
         x=command(['/usr/bin/Xvfb', ':292', '-screen', '0', '1280x900x24', '-auth', AUTH,
                    '-nolisten', 'tcp', '-noreset'], dict(BASE, **DISPLAY)),
         xauth=command(['/usr/bin/xauth', '-q', '-f', AUTH], BASE),

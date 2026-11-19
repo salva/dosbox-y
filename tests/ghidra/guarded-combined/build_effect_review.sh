@@ -27,7 +27,7 @@ for name in "${guard_java[@]}"; do
 done
 cp "$a/inputs/OwnedClosure.java" "$stock/CombinedInstalledWitness.java" "$out/src/"
 (cd "$out/src"; sha256sum -- *.java) > "$out/java-sources.sha256"
-cp "$out/src/"*.java "$guard/"effect_{contract,admission,supervisor,xprobe,bridge}.py "$inputs/"
+cp "$out/src/"*.java "$guard/"effect_{contract,admission,supervisor,xprobe,bridge,channels,terminal}.py "$inputs/"
 cp "$guard/seal_effect_review.sh" "$out/patch/proof/combined-effect/seal.sh"
 find "$a/consumer/Ghidra" -name '*.jar' | sort > "$out/classpath-build.txt"
 [[ $(wc -l < "$out/classpath-build.txt") == 203 ]]

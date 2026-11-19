@@ -1,5 +1,8 @@
 """Canonical review plan and authorized JVM handshake; sealing never starts effects."""
 import os
+import socket
+import struct
+import time
 from pathlib import Path
 import sys
 
@@ -42,6 +45,31 @@ def admission():
     return d, digest
 
 
+def lineage(pid):
+    fields = (Path('/proc') / str(pid) / 'stat').read_text().rsplit(') ', 1)[1].split()
+    c.require(fields[0] not in ('Z', 'X', 'x'), 'handoff process not live')
+    return dict(pid=pid, parent=int(fields[1]), start_ticks=fields[19])
+
+
+def consume_handoff(channel, owner, supervisor, digest, allocation):
+    # Linux SO_PEERCRED on an anonymous socketpair reports its creator. Unlike
+    # a pipe or regular file, a socket cannot be reopened through /proc/pid/fd.
+    pid, uid, gid = struct.unpack('3i', channel.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+    c.require((pid, uid, gid) == (supervisor['pid'], c.UID, c.UID), 'wrong JVM handoff peer')
+    expected = f"{allocation} {digest} {pid} {supervisor['start_ticks']} {owner['pid']} {owner['start_ticks']}\n".encode('ascii')
+    data = bytearray()
+    deadline = time.monotonic() + 2
+    while len(data) <= len(expected):
+        left = deadline - time.monotonic()
+        c.require(left > 0, 'JVM handoff deadline expired')
+        channel.settimeout(left)
+        part = channel.recv(len(expected) + 1 - len(data))
+        if not part:
+            break
+        data.extend(part)
+    c.require(data == expected, 'missing, stale or repeated JVM handoff')
+
+
 def main(args):
     if args == ['--seal']:
         # An inert sealing guest receives no authorize.json; stdout is a bounded
@@ -54,15 +82,20 @@ def main(args):
         c.require(len(data) <= c.CAP, 'descriptor exceeds export cap')
         sys.stdout.buffer.write(data)
         return
-    c.require(args == ['--jvm',str(c.PLAN)], 'wrong verifier entry')
+    modes = {'--jvm-consume', '--jvm-recheck'}
+    c.require(len(args) == 2 and args[0] in modes and args[1] == str(c.PLAN), 'wrong verifier entry')
     d, digest = admission()
     parent = os.getppid()
-    owner = c.process(parent, d['commands']['jvm'])
-    c.process(owner['parent'], d['commands']['supervisor'])
-    c.process(os.getpid(), d['commands']['verifier'], parent=parent)
-    claim, _ = c.load(c.GATES/'EFFECT_CLAIM.json', 4096)
-    c.require(claim == {'plan_sha256':digest, 'supervisor_pid':owner['parent'], 'guest':d['guest']},
-              'wrong one-shot claim')
+    owner = lineage(parent)
+    supervisor = lineage(owner['parent'])
+    c.require(supervisor['parent'] == 0, 'handoff supervisor is not guest init')
+    spec = d['commands']['verifier' if args[0] == '--jvm-consume' else 'verifier_recheck']
+    c.process(os.getpid(), spec, parent=parent)
+    if args[0] == '--jvm-consume':
+        with socket.socket(fileno=0) as channel:
+            consume_handoff(channel, owner, supervisor, digest, d['guest'])
+        c.require(owner == lineage(parent) and supervisor == lineage(owner['parent']),
+                  'JVM handoff identity shifted at consumption')
     print(c.encode({'paths': d['paths'], 'manifest': d['manifest']}).decode(), end='')
 
 
